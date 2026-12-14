@@ -33,16 +33,30 @@ const (
 	redactedPlaceholder = "[REDACTED]"
 )
 
+const (
+	// Shared sensitive-key fragments for assignment and CLI flag redaction.
+	// "sid" requires a word-segment boundary so benign keys like inside=, outside=, or sidebar= are untouched.
+	sensitiveKeyEqPart         = `(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?|session|sessid|csrf|jwt)[A-Za-z0-9_-]*|(?:[A-Za-z0-9_.-]*[_.-])?sid(?:[_-][A-Za-z0-9_-]*)?)`
+	sensitiveKeyColonQuoted    = `(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?|session|sessid|csrf|jwt)|(?:[A-Za-z0-9_.-]*[_.-])?sid)`
+	sensitiveKeyColonPlainPart = `(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|credentials?|session|sessid|csrf|jwt)|(?:[A-Za-z0-9_.-]*[_.-])?sid)`
+)
+
 var (
 	commandExitCodeRE = regexp.MustCompile(`(?i)(?:(?:command\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)\s*[:=]?)\s*(-?\d+)`)
 
-	// Quoted sensitive HTTP header flags: -H "Authorization: ..." / --header='X-API-Key: ...'
-	redactHeaderDoubleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-H|--header)(?:\s+|=)")((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^"]+)(")`)
-	redactHeaderSingleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-H|--header)(?:\s+|=)')((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^']+)(')`)
+	// Quoted sensitive HTTP header flags: -H "Authorization: ..." / --header='Cookie: a=1; session=...'
+	redactHeaderDoubleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])(?:-H|--header)(?:\s+|=)")((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^"]+)(")`)
+	redactHeaderSingleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])(?:-H|--header)(?:\s+|=)')((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^']+)(')`)
 
-	// Standalone sensitive HTTP headers (e.g. Authorization: Bearer ..., Authorization: Basic ..., X-API-Key: ..., Cookie: ...).
+	// Cookie / Set-Cookie headers: mask the entire header value (including all ';'-delimited pairs
+	// and attributes) up to the enclosing quote or end-of-line.
+	redactCookieHeaderDQRE    = regexp.MustCompile(`(?im)("(?:set-cookie|cookie)\s*:\s*)([^"\r\n]+)("|$)`)
+	redactCookieHeaderSQRE    = regexp.MustCompile(`(?im)('(?:set-cookie|cookie)\s*:\s*)([^'\r\n]+)('|$)`)
+	redactCookieHeaderPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])(?:set-cookie|cookie)\s*:\s*)([^\r\n]+)`)
+
+	// Standalone sensitive HTTP headers (e.g. Authorization: Bearer ..., Authorization: Basic ..., X-API-Key: ...).
 	redactAuthHeaderRE = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey|oauth|bot)\s+)?)([^\s"',;)]+)`)
-	redactKeyHeaderRE  = regexp.MustCompile(`(?i)(\b(?:x-api-key|api-key|x-auth-token|x-access-token|x-session-token|set-cookie|cookie)\s*:\s*)([^\s"',;)]+)`)
+	redactKeyHeaderRE  = regexp.MustCompile(`(?i)(\b(?:x-api-key|api-key|x-auth-token|x-access-token|x-session-token)\s*:\s*)([^\s"',;)]+)`)
 
 	// Standalone "Bearer <tok>" and "Basic <tok>" tokens.
 	redactBearerBasicRE = regexp.MustCompile(`(?i)(\b(?:bearer|basic)\s+)([^\s"',;)]+)`)
@@ -51,20 +65,24 @@ var (
 	redactURLCredsRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)(@)`)
 
 	// Long CLI flags taking a space-separated secret value (--token ..., --password ..., --api-key ...).
-	redactCLIFlagDQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+")([^"]+)(")`)
-	redactCLIFlagSQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+')([^']+)(')`)
-	redactCLIFlagPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+)([^\s"';|&()]+)`)
+	redactCLIFlagDQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])--(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|session|sessid|csrf|jwt)|(?:[A-Za-z0-9_-]*[_-])?sid)\s+")([^"]+)(")`)
+	redactCLIFlagSQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])--(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|session|sessid|csrf|jwt)|(?:[A-Za-z0-9_-]*[_-])?sid)\s+')([^']+)(')`)
+	redactCLIFlagPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])--(?:[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|session|sessid|csrf|jwt)|(?:[A-Za-z0-9_-]*[_-])?sid)\s+)(\[REDACTED\]|[^\s"';|&()\]]+)`)
 
 	// curl-style user:pass flags (-u user:pass, --user user:pass); requires ':' so benign flags like `git push -u origin main` stay intact.
-	redactUserPassFlagRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-u|--user|--proxy-user)(?:\s+|=))(?:"[^":\s]+:[^"]*"|'[^':\s]+:[^']*'|[^\s"':;|&=]+:[^\s"';|&()]+)`)
+	redactUserPassFlagRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[])(?:-u|--user|--proxy-user)(?:\s+|=))(?:"[^":\s]+:[^"]*"|'[^':\s]+:[^']*'|[^\s"':;|&=]+:[^\s"';|&()]+)`)
+
+	// Whole-quoted KEY=value arguments (e.g. docker run -e 'API_KEY=sampleCanary' / -e "TOKEN=doubleCanary").
+	redactWholeQuotedAssignDQRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[?&{=]|-[A-Za-z])"(?:--)?` + sensitiveKeyEqPart + `\s*=\s*)([^"\r\n]+)(")`)
+	redactWholeQuotedAssignSQRE = regexp.MustCompile(`(?i)((?:^|[\s(,;\[?&{=]|-[A-Za-z])'(?:--)?` + sensitiveKeyEqPart + `\s*=\s*)([^'\r\n]+)(')`)
 
 	// Key=value / JSON "key": "value" / query-param assignments for sensitive keys.
 	// '=' assignments allow sensitive keywords anywhere in the identifier (e.g. API_KEY_PROD=...,
 	// SECRET_VAL=...); ':' assignments require the key to end with a sensitive suffix so file:line
 	// references like auth_test.go:42 are never altered.
-	redactKeyAssignDQRE    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*["']?\s*=\s*|["']?\s*:\s*)")([^"]+)(")`)
-	redactKeyAssignSQRE    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*["']?\s*=\s*|["']?\s*:\s*)')([^']+)(')`)
-	redactKeyAssignPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;?&{])(?:--)?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*\s*=\s*|\s*:\s*))([^\s"',;&|()}]+)`)
+	redactKeyAssignDQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;\[?&{=])["']?(?:--)?(?:` + sensitiveKeyEqPart + `["']?\s*=\s*|` + sensitiveKeyColonQuoted + `["']?\s*:\s*)")([^"]+)(")`)
+	redactKeyAssignSQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;\[?&{=])["']?(?:--)?(?:` + sensitiveKeyEqPart + `["']?\s*=\s*|` + sensitiveKeyColonQuoted + `["']?\s*:\s*)')([^']+)(')`)
+	redactKeyAssignPlainRE = regexp.MustCompile(`(?i)((?:^|[\s"'(\[,;?&{=])(?:--)?(?:` + sensitiveKeyEqPart + `\s*=\s*|` + sensitiveKeyColonPlainPart + `\s*:\s*))(\[REDACTED\]|[^\s"',;&|()}\]]+)`)
 
 	// Standalone high-signal secret token formats (GitHub, Google AIza, sk-, AWS, Slack, JWT).
 	redactKnownTokensRE = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AIza[0-9A-Za-z_-]{8,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b`)
@@ -79,6 +97,9 @@ func RedactSensitiveText(s string) string {
 	out := s
 	out = redactHeaderDoubleQuoteRE.ReplaceAllString(out, `${1}${2}${3}`+redactedPlaceholder+`${5}`)
 	out = redactHeaderSingleQuoteRE.ReplaceAllString(out, `${1}${2}${3}`+redactedPlaceholder+`${5}`)
+	out = redactCookieHeaderDQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactCookieHeaderSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactCookieHeaderPlainRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
 	out = redactAuthHeaderRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
 	out = redactKeyHeaderRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
 	out = redactBearerBasicRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
@@ -87,6 +108,8 @@ func RedactSensitiveText(s string) string {
 	out = redactCLIFlagSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
 	out = redactCLIFlagPlainRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
 	out = redactUserPassFlagRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactWholeQuotedAssignDQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactWholeQuotedAssignSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
 	out = redactKeyAssignDQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
 	out = redactKeyAssignSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
 	out = redactKeyAssignPlainRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)

@@ -637,10 +637,151 @@ func TestV02R3ProgressSecretRedactionAndLexicalPaths(t *testing.T) {
 		"go test ./...",
 		"git push -u origin main",
 		"--- FAIL: TestAuth (0.01s) | auth_test.go:42: expected 401",
+		"--- FAIL: TestSession (0.01s) | session_test.go:42: expected 200",
 		"curl https://api.example.com/v1/health",
+		"echo inside=true outside=false sidebar=left residual=0.5",
 	} {
 		if got := RedactSensitiveText(benign); got != benign {
 			t.Fatalf("RedactSensitiveText altered benign text:\n  in:  %q\n  out: %q", benign, got)
+		}
+	}
+}
+
+func TestV02R4ProgressQuotedKeyValueAndFullCookieRedaction(t *testing.T) {
+	cwd := t.TempDir()
+	var lines []string
+	obs := newWaveProgressObserver(1, cwd, false, func(line string) {
+		lines = append(lines, line)
+	})
+
+	// 1. Quoted KEY=value run_command lines (single and double quotes, plus session/sid/csrf/jwt).
+	cmdSteps := []struct {
+		idx       int
+		cmd       string
+		output    string
+		forbidden []string
+	}{
+		{
+			idx:       1,
+			cmd:       `docker run -e 'API_KEY=sampleCanary' image`,
+			output:    "Command exited with code 0.\n",
+			forbidden: []string{"sampleCanary"},
+		},
+		{
+			idx:       2,
+			cmd:       `docker run -e "TOKEN=doubleCanary" image`,
+			output:    "Command exited with code 0.\n",
+			forbidden: []string{"doubleCanary"},
+		},
+		{
+			idx:       3,
+			cmd:       `docker run -e "API_KEY=sampleCanary" -e 'session=sessCanary' image`,
+			output:    "Command exited with code 0.\n",
+			forbidden: []string{"sampleCanary", "sessCanary"},
+		},
+		{
+			idx:       4,
+			cmd:       `curl https://api.example.com`,
+			output:    "Command exited with code 1.\n\nCommand output:\nCookie: a=1; session=tailCanary\n",
+			forbidden: []string{"a=1", "tailCanary"},
+		},
+		{
+			idx:       5,
+			cmd:       `curl -H 'Cookie: a=1; session=tailCanary' https://api.example.com`,
+			output:    "Command exited with code 1.\n\nCommand output:\nfailed request: -H 'Cookie: a=1; session=tailCanary' (HTTP 401)\n",
+			forbidden: []string{"a=1", "tailCanary"},
+		},
+		{
+			idx:       6,
+			cmd:       `curl -i https://api.example.com/login`,
+			output:    "Command exited with code 1.\n\nCommand output:\nSet-Cookie: sid=fooCanary; HttpOnly; Secure\n",
+			forbidden: []string{"fooCanary", "HttpOnly", "Secure"},
+		},
+	}
+
+	for _, tc := range cmdSteps {
+		before := len(lines)
+		obs.Observe(StreamEvent{
+			Event: "step_update",
+			StepUpdate: &StepUpdateEvent{
+				StepIndex:       tc.idx,
+				State:           "DONE",
+				StepType:        "tool",
+				ToolName:        "run_command",
+				DurationSeconds: 0.2,
+				ToolInfo: &ToolInfoPayload{
+					Name:       "run_command",
+					Parameters: map[string]any{"CommandLine": tc.cmd},
+					Output:     tc.output,
+				},
+			},
+		}, StreamSummary{})
+		emitted := strings.Join(lines[before:], "\n")
+		if !strings.Contains(emitted, "[REDACTED]") {
+			t.Fatalf("step %d: expected [REDACTED] in rendered lines, got:\n%s", tc.idx, emitted)
+		}
+		for _, secret := range tc.forbidden {
+			if strings.Contains(emitted, secret) {
+				t.Fatalf("step %d: SECRET LEAK: %q survived in rendered lines:\n%s", tc.idx, secret, emitted)
+			}
+		}
+	}
+
+	// 2. Direct unit checks for exact formatting, delimiter coverage, session/sid/csrf/jwt,
+	//    full Cookie/Set-Cookie masking, and idempotency.
+	exactCases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   `docker run -e 'API_KEY=sampleCanary' image`,
+			want: `docker run -e 'API_KEY=[REDACTED]' image`,
+		},
+		{
+			in:   `docker run -e "API_KEY=sampleCanary" image`,
+			want: `docker run -e "API_KEY=[REDACTED]" image`,
+		},
+		{
+			in:   `docker run -e "TOKEN=doubleCanary" image`,
+			want: `docker run -e "TOKEN=[REDACTED]" image`,
+		},
+		{
+			in:   `docker run -e 'API_KEY=secret with spaces; extra' image`,
+			want: `docker run -e 'API_KEY=[REDACTED]' image`,
+		},
+		{
+			in:   `[API_KEY=bracketVal] (TOKEN=parenVal) a,session=s1;sid=s2&csrf=c3;jwt=j4`,
+			want: `[API_KEY=[REDACTED]] (TOKEN=[REDACTED]) a,session=[REDACTED];sid=[REDACTED]&csrf=[REDACTED];jwt=[REDACTED]`,
+		},
+		{
+			in:   `Cookie: a=1; session=tailCanary`,
+			want: `Cookie: [REDACTED]`,
+		},
+		{
+			in:   `Set-Cookie: sid=foo; HttpOnly; Path=/`,
+			want: `Set-Cookie: [REDACTED]`,
+		},
+		{
+			in:   `curl -H 'Cookie: a=1; session=tailCanary' https://example.com`,
+			want: `curl -H 'Cookie: [REDACTED]' https://example.com`,
+		},
+		{
+			in:   `curl -H "Cookie: a=1; session=tailCanary" https://example.com`,
+			want: `curl -H "Cookie: [REDACTED]" https://example.com`,
+		},
+		{
+			in:   `Authorization: Bearer secretTok`,
+			want: `Authorization: Bearer [REDACTED]`,
+		},
+	}
+	for _, tc := range exactCases {
+		got := RedactSensitiveText(tc.in)
+		if got != tc.want {
+			t.Fatalf("RedactSensitiveText(%q):\n  got:  %q\n  want: %q", tc.in, got, tc.want)
+		}
+		// Must be idempotent when applied twice (no "[REDACTED]]" corruption).
+		if again := RedactSensitiveText(got); again != got {
+			t.Fatalf("RedactSensitiveText not idempotent:\n  once:  %q\n  twice: %q", got, again)
 		}
 	}
 }
