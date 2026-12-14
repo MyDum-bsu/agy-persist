@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -410,6 +411,10 @@ func (o *waveProgressObserver) formatDuration(sec float64) string {
 // formatDisplayPath computes a compact display path strictly lexically using filepath.Clean,
 // filepath.Rel, and filepath.Base with ZERO filesystem I/O (never calling os.Open, os.Stat,
 // filepath.EvalSymlinks, or store.NormalizeWorkspacePath inside the stream callback).
+func isPosixAbsPath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
+}
+
 func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
 	p := RedactSensitiveText(strings.TrimSpace(rawPath))
 	if p == "" {
@@ -427,6 +432,27 @@ func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
 	if filepath.IsAbs(cleanP) {
 		base := filepath.Base(cleanP)
 		if base != "" && base != "." && base != string(filepath.Separator) {
+			return TruncateSanitized(base, maxDisplayPathRunes)
+		}
+	}
+	// On Windows, filepath.IsAbs("/tmp/...") is false; also support POSIX-rooted paths lexically.
+	if isPosixAbsPath(p) {
+		posixP := path.Clean(p)
+		if isPosixAbsPath(o.cwd) {
+			posixCwd := path.Clean(o.cwd)
+			if posixP == posixCwd {
+				return "."
+			}
+			prefix := posixCwd + "/"
+			if posixCwd == "/" {
+				prefix = "/"
+			}
+			if strings.HasPrefix(posixP, prefix) {
+				return TruncateSanitized(strings.TrimPrefix(posixP, prefix), maxDisplayPathRunes)
+			}
+		}
+		base := path.Base(posixP)
+		if base != "" && base != "." && base != "/" {
 			return TruncateSanitized(base, maxDisplayPathRunes)
 		}
 	}

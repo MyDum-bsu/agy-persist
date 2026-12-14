@@ -44,6 +44,24 @@ type windowsACEEntry struct {
 	SID     string
 }
 
+// isAcceptedWindowsOwnerSID returns true ONLY when ownerSID matches either the current process
+// token user SID (TokenUser) or the current process default owner SID (TokenOwner). On elevated
+// Windows processes (including Administrators), Windows assigns TokenOwner (S-1-5-32-544) to
+// newly created files/directories such as TempDir or SQLite WAL sidecars; for standard
+// non-elevated users TokenOwner equals TokenUser, so Administrators-owned files remain rejected.
+func isAcceptedWindowsOwnerSID(ownerSIDStr, currentUserSIDStr, tokenOwnerSIDStr string) bool {
+	owner := strings.TrimSpace(ownerSIDStr)
+	cur := strings.TrimSpace(currentUserSIDStr)
+	if owner == "" || cur == "" {
+		return false
+	}
+	if strings.EqualFold(owner, cur) {
+		return true
+	}
+	tokOwner := strings.TrimSpace(tokenOwnerSIDStr)
+	return tokOwner != "" && strings.EqualFold(owner, tokOwner)
+}
+
 // isTrustedWindowsSID returns true ONLY for the strict allowlist of principals allowed to hold
 // access on private Windows state: current process user SID, Local SYSTEM (S-1-5-18), and
 // Built-in Administrators (S-1-5-32-544). Any other user or group SID is untrusted.

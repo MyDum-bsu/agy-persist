@@ -18,6 +18,10 @@ import (
 
 var errSymlinkNotAllowed = errors.New("symlink not allowed")
 
+type winTokenOwner struct {
+	Owner *windows.SID
+}
+
 func currentUserSID() (*windows.SID, error) {
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -27,6 +31,48 @@ func currentUserSID() (*windows.SID, error) {
 		return nil, errors.New("current process token user SID is nil")
 	}
 	return tu.User.Sid.Copy()
+}
+
+// currentTokenOwnerSID queries TokenOwner on the current process access token. Under elevated
+// Windows Administrator tokens, Windows assigns TokenOwner (typically BUILTIN\Administrators,
+// S-1-5-32-544) to newly created directories and SQLite WAL/SHM sidecars; under non-elevated
+// user tokens, TokenOwner equals TokenUser.
+func currentTokenOwnerSID() (*windows.SID, error) {
+	tok := windows.GetCurrentProcessToken()
+	var needed uint32
+	err := windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if err != nil && err != windows.ERROR_INSUFFICIENT_BUFFER {
+		return nil, fmt.Errorf("query current process token owner size: %w", err)
+	}
+	if needed < uint32(unsafe.Sizeof(winTokenOwner{})) {
+		return nil, fmt.Errorf("current process token owner buffer size %d too small", needed)
+	}
+	buf := make([]byte, needed)
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], needed, &needed); err != nil {
+		return nil, fmt.Errorf("query current process token owner: %w", err)
+	}
+	to := (*winTokenOwner)(unsafe.Pointer(&buf[0]))
+	if to == nil || to.Owner == nil || !to.Owner.IsValid() {
+		return nil, errors.New("current process token owner SID is nil or invalid")
+	}
+	return to.Owner.Copy()
+}
+
+func isAcceptedWindowsOwner(ownerSID, curSID, tokOwnerSID *windows.SID) bool {
+	if ownerSID == nil || curSID == nil {
+		return false
+	}
+	if ownerSID.Equals(curSID) {
+		return true
+	}
+	if tokOwnerSID != nil && ownerSID.Equals(tokOwnerSID) {
+		return true
+	}
+	tokOwnerStr := ""
+	if tokOwnerSID != nil {
+		tokOwnerStr = tokOwnerSID.String()
+	}
+	return isAcceptedWindowsOwnerSID(ownerSID.String(), curSID.String(), tokOwnerStr)
 }
 
 // buildPrivateWindowsDACL constructs a restricted DACL granting GENERIC_ALL ONLY to the current
@@ -403,8 +449,12 @@ func verifyWindowsOwnerAndDACL(path, label string, strictPrivate bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: query current user SID while validating %s %s: %v", ErrInvalidPath, label, path, err)
 	}
-	if !ownerSID.Equals(curSID) {
-		return fmt.Errorf("%w: %s %s is owned by %s (expected current user %s)", ErrInvalidPath, label, path, ownerSID.String(), curSID.String())
+	tokOwnerSID, err := currentTokenOwnerSID()
+	if err != nil {
+		return fmt.Errorf("%w: query current token owner SID while validating %s %s: %v", ErrInvalidPath, label, path, err)
+	}
+	if !isAcceptedWindowsOwner(ownerSID, curSID, tokOwnerSID) {
+		return fmt.Errorf("%w: %s %s is owned by %s (expected current user %s or token owner %s)", ErrInvalidPath, label, path, ownerSID.String(), curSID.String(), tokOwnerSID.String())
 	}
 
 	dacl, _, err := sd.DACL()
@@ -472,7 +522,11 @@ func tightenSidecarMode0600(path string) {
 		return
 	}
 	curSID, err := currentUserSID()
-	if err != nil || !ownerSID.Equals(curSID) {
+	if err != nil {
+		return
+	}
+	tokOwnerSID, err := currentTokenOwnerSID()
+	if err != nil || !isAcceptedWindowsOwner(ownerSID, curSID, tokOwnerSID) {
 		return
 	}
 	dacl, _, err := buildPrivateWindowsDACL(false)

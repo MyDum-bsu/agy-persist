@@ -1800,4 +1800,19 @@ func TestV02R2WorkspaceIdentityCanonicalizationAndCasePolicy(t *testing.T) {
 	if !isUnsupportedWindowsAllowACEType(winACEAccessAllowedCallback) || isUnsupportedWindowsAllowACEType(winACEAccessAllowed) {
 		t.Fatalf("unexpected allow ACE type classification")
 	}
+
+	// Elevated Windows processes assign TokenOwner (S-1-5-32-544) to newly created files/dirs,
+	// while standard non-elevated tokens have TokenOwner == TokenUser (so Admins-owned files stay rejected).
+	if !isAcceptedWindowsOwnerSID(curUserSID, curUserSID, curUserSID) {
+		t.Fatalf("expected TokenUser owner to be accepted")
+	}
+	if isAcceptedWindowsOwnerSID(winSIDBuiltinAdmins, curUserSID, curUserSID) {
+		t.Fatalf("expected BUILTIN\\Administrators owner to be REJECTED for non-elevated token")
+	}
+	if !isAcceptedWindowsOwnerSID(winSIDBuiltinAdmins, curUserSID, winSIDBuiltinAdmins) {
+		t.Fatalf("expected BUILTIN\\Administrators owner to be accepted when it matches elevated TokenOwner")
+	}
+	if isAcceptedWindowsOwnerSID(otherUserSID, curUserSID, winSIDBuiltinAdmins) {
+		t.Fatalf("expected another ordinary user owner SID to be REJECTED even when elevated")
+	}
 }
