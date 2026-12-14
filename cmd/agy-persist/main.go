@@ -198,15 +198,15 @@ func openExistingValidatedCLIStore(dbPath, goalID, explicitCwd string, forWrite,
 	if strings.TrimSpace(explicitCwd) != "" && store.PathWithinDir(absDB, explicitCwd) {
 		return nil, "", fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
 	}
-	if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
-		return nil, "", err
-	}
 	if forWrite {
+		if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
+			return nil, "", err
+		}
 		st, err := store.Open(absDB)
 		return st, absDB, err
 	}
 	if checkCallerWD {
-		st, err := store.OpenExisting(absDB)
+		st, err := store.OpenExistingReadOnly(absDB, goalID)
 		return st, absDB, err
 	}
 	st, err := store.OpenExistingForGoal(absDB, goalID)

@@ -134,7 +134,7 @@ function Install-FromSource {
     }
 
     $srcDir = ""
-    if ((Test-Path -Path ".\go.mod" -PathType Leaf) -and (Test-Path -Path ".\cmd\agy-persist\main.go" -PathType Leaf) -and (Test-Path -Path ".\plugin\plugin.json" -PathType Leaf)) {
+    if ([string]::IsNullOrWhiteSpace($Version) -and (Test-Path -Path ".\go.mod" -PathType Leaf) -and (Test-Path -Path ".\cmd\agy-persist\main.go" -PathType Leaf) -and (Test-Path -Path ".\plugin\plugin.json" -PathType Leaf)) {
         $srcDir = (Get-Location).Path
         Write-Host "[agy-persist] building from local checkout: $srcDir"
     } else {
@@ -196,45 +196,33 @@ try {
         $binPath = Join-Path $TempDir $BinAsset
         $pluginZipPath = Join-Path $TempDir $PluginAsset
 
-        $downloaded = $false
         try {
             Write-Host "[agy-persist] downloading $BinAsset and $PluginAsset from $BaseUrl..."
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$ChecksumsAsset" -OutFile $checksumsPath
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$BinAsset" -OutFile $binPath
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$PluginAsset" -OutFile $pluginZipPath
-            $downloaded = $true
         } catch {
-            Write-Warning "Release download failed: $_"
+            throw "Failed to download release artifacts from $BaseUrl ($($_.Exception.Message)). Verify network connectivity and release tag, or pass -FromSource explicitly to build locally with Go."
         }
 
-        if ($downloaded) {
-            Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $BinAsset -FilePath $binPath
-            Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $PluginAsset -FilePath $pluginZipPath
+        Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $BinAsset -FilePath $binPath
+        Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $PluginAsset -FilePath $pluginZipPath
 
-            New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-            $targetExe = Join-Path $BinDir "agy-persist.exe"
-            Copy-Item -Force -Path $binPath -Destination $targetExe
-            Write-Host "[agy-persist] installed binary to $targetExe"
-            Add-ToUserPathIdempotent -Dir $BinDir
+        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+        $targetExe = Join-Path $BinDir "agy-persist.exe"
+        Copy-Item -Force -Path $binPath -Destination $targetExe
+        Write-Host "[agy-persist] installed binary to $targetExe"
+        Add-ToUserPathIdempotent -Dir $BinDir
 
-            $extractDir = Join-Path $TempDir "plugin-extract"
-            Expand-Archive -Path $pluginZipPath -DestinationPath $extractDir -Force
-            $nestedPlugin = Join-Path $extractDir "plugin"
-            if (Test-Path -Path (Join-Path $nestedPlugin "plugin.json") -PathType Leaf) {
-                Install-PluginBundle -PluginDir $nestedPlugin
-            } elseif (Test-Path -Path (Join-Path $extractDir "plugin.json") -PathType Leaf) {
-                Install-PluginBundle -PluginDir $extractDir
-            } else {
-                throw "Extracted $PluginAsset does not contain plugin.json"
-            }
+        $extractDir = Join-Path $TempDir "plugin-extract"
+        Expand-Archive -Path $pluginZipPath -DestinationPath $extractDir -Force
+        $nestedPlugin = Join-Path $extractDir "plugin"
+        if (Test-Path -Path (Join-Path $nestedPlugin "plugin.json") -PathType Leaf) {
+            Install-PluginBundle -PluginDir $nestedPlugin
+        } elseif (Test-Path -Path (Join-Path $extractDir "plugin.json") -PathType Leaf) {
+            Install-PluginBundle -PluginDir $extractDir
         } else {
-            $goCmd = Get-Command go -ErrorAction SilentlyContinue
-            if ($null -ne $goCmd) {
-                Write-Host "[agy-persist] attempting -FromSource fallback..."
-                Install-FromSource -TempDir $TempDir
-            } else {
-                throw "Failed to download release artifacts from $BaseUrl and Go is not installed for source fallback."
-            }
+            throw "Extracted $PluginAsset does not contain plugin.json"
         }
     }
 

@@ -29,6 +29,22 @@ func chmodFile0600(f *os.File) error {
 	return f.Chmod(0o600)
 }
 
+// ApplyPrivateFileACL enforces private owner-only permissions on an already-open file.
+func ApplyPrivateFileACL(f *os.File) error {
+	return chmodFile0600(f)
+}
+
+func workspaceIdentityKey(normPath string) (string, bool) {
+	info, err := os.Stat(normPath)
+	if err != nil {
+		return "", false
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
+		return fmt.Sprintf("unix-devino:%d:%d", uint64(st.Dev), uint64(st.Ino)), true
+	}
+	return "", false
+}
+
 func checkDirOwnerAndMode(dir string, info os.FileInfo, strictPrivate bool) error {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		if st.Uid != uint32(os.Geteuid()) {

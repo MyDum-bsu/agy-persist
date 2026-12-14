@@ -1003,8 +1003,9 @@ func TestCLIRunLiveProgressJSONPurityAndQuiet(t *testing.T) {
 	script := `#!/bin/sh
 set -eu
 printf '%s\n' '{"event":"init","conversation_id":"conv-prog","init":{"model":"gemini-4-neon"}}'
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"run_command\u001b[31m","duration_seconds":1.5,"usage":{"input_tokens":1000,"cache_read_tokens":9000,"output_tokens":500,"total_tokens":10500}}}'
-printf '%s\n' '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"assistant","duration_seconds":0.4,"text_delta":"\u001b]7501;state=error\u001b\\All checks pass cleanly\u0007"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo \u001b[31mok"}}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.5,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo \u001b[31mok"},"output":"Command exited with code 0.\n\nCommand output:\nok\n"}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","duration_seconds":0.4,"text_delta":"\u001b]7501;state=error\u001b\\All checks pass cleanly\u0007","usage":{"input_tokens":1000,"cache_read_tokens":9000,"output_tokens":500,"total_tokens":10500}}}'
 printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-prog","status":"SUCCESS","num_turns":2,"finished_reason":"NO_TOOL_CALL"}}'
 `
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
@@ -1020,11 +1021,17 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-prog","status
 	if code != 0 {
 		t.Fatalf("default run failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "[W1 · step 3 · 90.0% cache · 10.5k tok] ● run_command (1.5s)") {
+	if !strings.Contains(out.String(), "● run  echo ok  → ✓ exit 0 (1.5s)") {
 		t.Fatalf("expected live step progress on stdout, got:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "[W1 · step 4] › All checks pass cleanly") {
+	if strings.Count(out.String(), "echo ok") != 1 {
+		t.Fatalf("expected tool step printed once (no ACTIVE+DONE duplicate), got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "› All checks pass cleanly") {
 		t.Fatalf("expected sanitized assistant snippet on stdout, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "  ↳ W1 · step 4 · 90.0% cache · 10.5k tok · 0.4s") {
+		t.Fatalf("expected compact telemetry footer on stdout, got:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "\x07") || strings.Contains(out.String(), "7501") {
 		t.Fatalf("raw ANSI/OSC control characters leaked to stdout: %q", out.String())
@@ -1047,7 +1054,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-prog","status
 	if parsed.Status != store.StatusComplete {
 		t.Fatalf("expected complete status, got %q", parsed.Status)
 	}
-	if !strings.Contains(errBuf.String(), "[W1 · step 3 · 90.0% cache · 10.5k tok] ● run_command (1.5s)") {
+	if !strings.Contains(errBuf.String(), "● run  echo ok  → ✓ exit 0 (1.5s)") {
 		t.Fatalf("expected live progress routed to stderr under --json, got stderr:\n%s", errBuf.String())
 	}
 	if strings.Contains(errBuf.String(), "\x1b") || strings.Contains(out.String(), "\x1b") {

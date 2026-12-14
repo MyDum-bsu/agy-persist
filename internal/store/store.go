@@ -289,8 +289,11 @@ type StopFailOutcome struct {
 
 // Store wraps the SQLite WAL ledger.
 type Store struct {
-	db     *sql.DB
-	dbPath string
+	db         *sql.DB
+	dbPath     string
+	readOnly   bool
+	empty      bool
+	cleanupDir string
 }
 
 func hasDotDotSegment(p string) bool {
@@ -682,6 +685,55 @@ func statChanged(a, b os.FileInfo) bool {
 	return statChangedPlatform(a, b)
 }
 
+func inspectSQLiteWorkspacesAndMeta(db *sql.DB, absDB, goalID string) (hasGoalsTable bool, schemaVer int, err error) {
+	var tbl string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='goals'`).Scan(&tbl); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if strings.TrimSpace(goalID) != "" {
+				return false, 0, ErrNotFound
+			}
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if strings.TrimSpace(goalID) != "" {
+		var cwd string
+		err := db.QueryRow(`SELECT cwd FROM goals WHERE id = ?`, goalID).Scan(&cwd)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, 0, ErrNotFound
+			}
+			return true, 0, err
+		}
+		if strings.TrimSpace(cwd) != "" && PathWithinDir(absDB, cwd) {
+			return true, 0, fmt.Errorf("%w: ledger path %q must be outside recorded goal workspace %q", ErrInvalidPath, absDB, cwd)
+		}
+	} else {
+		rows, err := db.Query(`SELECT DISTINCT cwd FROM goals WHERE cwd != ''`)
+		if err != nil {
+			return true, 0, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cwd string
+			if err := rows.Scan(&cwd); err != nil {
+				return true, 0, err
+			}
+			if PathWithinDir(absDB, cwd) {
+				return true, 0, fmt.Errorf("%w: ledger path %q must be outside recorded goal workspace %q", ErrInvalidPath, absDB, cwd)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return true, 0, err
+		}
+	}
+	var maxVer int
+	if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err == nil {
+		schemaVer = maxVer
+	}
+	return true, schemaVer, nil
+}
+
 func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) error {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -696,42 +748,8 @@ func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) er
 			return fmt.Errorf("set query_only: %w", err)
 		}
 	}
-	var tbl string
-	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='goals'`).Scan(&tbl); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	if strings.TrimSpace(goalID) != "" {
-		var cwd string
-		err := db.QueryRow(`SELECT cwd FROM goals WHERE id = ?`, goalID).Scan(&cwd)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if strings.TrimSpace(cwd) != "" && PathWithinDir(absDB, cwd) {
-			return fmt.Errorf("%w: ledger path %q must be outside recorded goal workspace %q", ErrInvalidPath, absDB, cwd)
-		}
-		return nil
-	}
-	rows, err := db.Query(`SELECT DISTINCT cwd FROM goals WHERE cwd != ''`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cwd string
-		if err := rows.Scan(&cwd); err != nil {
-			return err
-		}
-		if PathWithinDir(absDB, cwd) {
-			return fmt.Errorf("%w: ledger path %q must be outside recorded goal workspace %q", ErrInvalidPath, absDB, cwd)
-		}
-	}
-	return rows.Err()
+	_, _, err = inspectSQLiteWorkspacesAndMeta(db, absDB, goalID)
+	return err
 }
 
 func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
@@ -1081,6 +1099,367 @@ func Open(dbPath string) (*Store, error) {
 	return openSQLite(path, isMem, true, walPreExisted, shmPreExisted)
 }
 
+// openReadOnlyViaTempSnapshot copies absDB and any non-empty -wal/-journal sidecars into a
+// private 0700 disposable temp directory with full metadata + SHA-256 consistency verification,
+// replays WAL frames inside tmpDir without touching absDB's directory, checks workspace confinement,
+// migrates only the disposable copy if schema < latestSchemaVersion, and returns a query_only Store
+// that removes tmpDir on Close().
+func openReadOnlyViaTempSnapshot(absDB, goalID string) (*Store, error) {
+	tmpDir, err := os.MkdirTemp("", "agy-persist-ro-*")
+	if err != nil {
+		return nil, fmt.Errorf("%w: create read-only snapshot dir: %w", ErrStorageIO, err)
+	}
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+	if err := chmodDir0700(tmpDir); err != nil {
+		return nil, fmt.Errorf("%w: chmod read-only snapshot dir: %w", ErrStorageIO, err)
+	}
+
+	tmpDB := filepath.Join(tmpDir, "ledger.db")
+	walSrc := absDB + "-wal"
+	journalSrc := absDB + "-journal"
+	tmpWAL := tmpDB + "-wal"
+	tmpSHM := tmpDB + "-shm"
+	tmpJournal := tmpDB + "-journal"
+
+	var lastErr error
+	for attempt := 0; attempt < preflightSnapshotMaxAttempts; attempt++ {
+		dbBefore, err := lstatRegularDB(absDB)
+		if err != nil {
+			return nil, err
+		}
+		walBefore, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return nil, err
+		}
+		jBefore, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return nil, err
+		}
+
+		_ = os.Remove(tmpSHM)
+		_ = os.Remove(tmpWAL)
+		_ = os.Remove(tmpJournal)
+
+		dbHash, err := copyRegularNoFollowWithHash(absDB, tmpDB)
+		if err != nil {
+			if errors.Is(err, ErrInvalidPath) {
+				return nil, err
+			}
+			if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
+				return nil, fmt.Errorf("%w: copy db %s: %w", ErrInvalidPath, absDB, err)
+			}
+			return nil, fmt.Errorf("%w: copy db for read-only snapshot: %w", ErrStorageIO, err)
+		}
+
+		if preflightAfterMainCopyHook != nil {
+			preflightAfterMainCopyHook(attempt, absDB)
+		}
+
+		copiedWAL := false
+		var walHash [sha256.Size]byte
+		if walBefore != nil && walBefore.Size() > 0 {
+			walHash, err = copyRegularNoFollowWithHash(walSrc, tmpWAL)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if attempt+1 < preflightSnapshotMaxAttempts {
+						time.Sleep(15 * time.Millisecond)
+						continue
+					}
+					return nil, fmt.Errorf("%w: read-only snapshot unstable (wal %s vanished during copy after %d attempts): %v", ErrStorageIO, walSrc, preflightSnapshotMaxAttempts, err)
+				}
+				if errors.Is(err, ErrInvalidPath) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: copy wal for read-only snapshot: %w", ErrStorageIO, err)
+			}
+			copiedWAL = true
+		}
+
+		copiedJournal := false
+		var jHash [sha256.Size]byte
+		if jBefore != nil && jBefore.Size() > 0 {
+			jHash, err = copyRegularNoFollowWithHash(journalSrc, tmpJournal)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if attempt+1 < preflightSnapshotMaxAttempts {
+						time.Sleep(15 * time.Millisecond)
+						continue
+					}
+					return nil, fmt.Errorf("%w: read-only snapshot unstable (journal %s vanished during copy after %d attempts): %v", ErrStorageIO, journalSrc, preflightSnapshotMaxAttempts, err)
+				}
+				if errors.Is(err, ErrInvalidPath) {
+					return nil, err
+				}
+				return nil, fmt.Errorf("%w: copy journal for read-only snapshot: %w", ErrStorageIO, err)
+			}
+			copiedJournal = true
+		}
+
+		dbAfter, err := lstatRegularDB(absDB)
+		if err != nil {
+			return nil, err
+		}
+		walAfter, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return nil, err
+		}
+		jAfter, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return nil, err
+		}
+
+		snapshotChanged := statChanged(dbBefore, dbAfter) || statChanged(walBefore, walAfter) || statChanged(jBefore, jAfter)
+		if !snapshotChanged {
+			dbHashAfter, hErr := hashRegularNoFollow(absDB)
+			if hErr != nil {
+				if errors.Is(hErr, ErrInvalidPath) {
+					return nil, hErr
+				}
+				if errors.Is(hErr, os.ErrNotExist) || isNotDirError(hErr) {
+					return nil, fmt.Errorf("%w: verify db digest %s: %w", ErrInvalidPath, absDB, hErr)
+				}
+				return nil, fmt.Errorf("%w: verify db digest for read-only snapshot: %w", ErrStorageIO, hErr)
+			}
+			if dbHashAfter != dbHash {
+				snapshotChanged = true
+			}
+		}
+		if !snapshotChanged && copiedWAL {
+			walHashAfter, hErr := hashRegularNoFollow(walSrc)
+			if hErr != nil {
+				if errors.Is(hErr, os.ErrNotExist) {
+					snapshotChanged = true
+				} else if errors.Is(hErr, ErrInvalidPath) {
+					return nil, hErr
+				} else {
+					return nil, fmt.Errorf("%w: verify wal digest for read-only snapshot: %w", ErrStorageIO, hErr)
+				}
+			} else if walHashAfter != walHash {
+				snapshotChanged = true
+			}
+		}
+		if !snapshotChanged && copiedJournal {
+			jHashAfter, hErr := hashRegularNoFollow(journalSrc)
+			if hErr != nil {
+				if errors.Is(hErr, os.ErrNotExist) {
+					snapshotChanged = true
+				} else if errors.Is(hErr, ErrInvalidPath) {
+					return nil, hErr
+				} else {
+					return nil, fmt.Errorf("%w: verify journal digest for read-only snapshot: %w", ErrStorageIO, hErr)
+				}
+			} else if jHashAfter != jHash {
+				snapshotChanged = true
+			}
+		}
+
+		if snapshotChanged {
+			if attempt+1 < preflightSnapshotMaxAttempts {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
+			return nil, fmt.Errorf("%w: read-only snapshot unstable (db or sidecar changed concurrently on all %d attempts)", ErrStorageIO, preflightSnapshotMaxAttempts)
+		}
+
+		db, openErr := sql.Open("sqlite", sqliteSnapshotInspectDSN(tmpDB))
+		if openErr != nil {
+			return nil, fmt.Errorf("open read-only snapshot sqlite: %w", openErr)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+
+		hasGoals, schemaVer, inspectErr := inspectSQLiteWorkspacesAndMeta(db, absDB, goalID)
+		if inspectErr != nil {
+			_ = db.Close()
+			if errors.Is(inspectErr, ErrInvalidPath) || errors.Is(inspectErr, ErrNotFound) {
+				return nil, inspectErr
+			}
+			lastErr = inspectErr
+			if attempt+1 < preflightSnapshotMaxAttempts {
+				dbNow, e1 := lstatRegularDB(absDB)
+				if e1 != nil {
+					return nil, e1
+				}
+				walNow, e2 := lstatOptionalSidecar(walSrc)
+				if e2 != nil {
+					return nil, e2
+				}
+				jNow, e3 := lstatOptionalSidecar(journalSrc)
+				if e3 != nil {
+					return nil, e3
+				}
+				if statChanged(dbAfter, dbNow) || statChanged(walAfter, walNow) || statChanged(jAfter, jNow) {
+					time.Sleep(15 * time.Millisecond)
+					continue
+				}
+			}
+			return nil, lastErr
+		}
+		if !hasGoals {
+			_ = db.Close()
+			return &Store{dbPath: absDB, readOnly: true, empty: true}, nil
+		}
+		if schemaVer < latestSchemaVersion {
+			tmpStore := &Store{db: db, dbPath: tmpDB}
+			if migErr := tmpStore.migrate(); migErr != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("migrate disposable read-only snapshot: %w", migErr)
+			}
+		}
+		if _, qErr := db.Exec("PRAGMA query_only=ON;"); qErr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set query_only on snapshot: %w", qErr)
+		}
+		keepTmp = true
+		return &Store{
+			db:         db,
+			dbPath:     absDB,
+			readOnly:   true,
+			cleanupDir: tmpDir,
+		}, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w: read-only snapshot exhausted %d attempts", ErrStorageIO, preflightSnapshotMaxAttempts)
+}
+
+// openExistingReadOnlyValidated opens an already-validated disk ledger strictly read-only with
+// ZERO filesystem writes, ZERO schema migrations on disk, and ZERO -wal/-shm creation in absDB's
+// directory, while remaining WAL-aware and compatible with 0-byte or legacy-schema ledgers.
+func openExistingReadOnlyValidated(absDB, goalID string) (*Store, error) {
+	walSrc := absDB + "-wal"
+	shmSrc := absDB + "-shm"
+	journalSrc := absDB + "-journal"
+
+	dbBefore, err := lstatRegularDB(absDB)
+	if err != nil {
+		return nil, err
+	}
+	walInfo, err := lstatOptionalSidecar(walSrc)
+	if err != nil {
+		return nil, err
+	}
+	jInfo, err := lstatOptionalSidecar(journalSrc)
+	if err != nil {
+		return nil, err
+	}
+	shmInfo, err := lstatOptionalSidecar(shmSrc)
+	if err != nil {
+		return nil, err
+	}
+
+	hasWAL := walInfo != nil && walInfo.Size() > 0
+	hasJournal := jInfo != nil && jInfo.Size() > 0
+	hasSHM := shmInfo != nil
+
+	// Fast path 1: 0-byte uninitialized ledger file with no active WAL/journal.
+	// Never open SQLite read-write or migrate; keep file strictly 0 bytes with zero sidecars!
+	if dbBefore.Size() == 0 && !hasWAL && !hasJournal {
+		dbAfter, err := lstatRegularDB(absDB)
+		if err != nil {
+			return nil, err
+		}
+		postWAL, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return nil, err
+		}
+		postJ, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return nil, err
+		}
+		if !statChanged(dbBefore, dbAfter) && !statChanged(walInfo, postWAL) && !statChanged(jInfo, postJ) &&
+			(postWAL == nil || postWAL.Size() == 0) && (postJ == nil || postJ.Size() == 0) {
+			if strings.TrimSpace(goalID) != "" {
+				return nil, ErrNotFound
+			}
+			return &Store{dbPath: absDB, readOnly: true, empty: true}, nil
+		}
+		return openReadOnlyViaTempSnapshot(absDB, goalID)
+	}
+
+	// Fast path 2: quiescent initialized DB with no uncheckpointed WAL/journal and no active -shm.
+	if !hasWAL && !hasJournal && !hasSHM {
+		hdrBefore, err := readDBHeaderNoFollow(absDB)
+		if err != nil {
+			return nil, err
+		}
+		db, err := sql.Open("sqlite", sqliteReadOnlyDSN(absDB))
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite read-only: %w", err)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if _, err := db.Exec("PRAGMA query_only=ON;"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set query_only: %w", err)
+		}
+
+		hasGoals, schemaVer, readErr := inspectSQLiteWorkspacesAndMeta(db, absDB, goalID)
+
+		dbAfter, err := lstatRegularDB(absDB)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		postWAL, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		postJ, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		postSHM, err := lstatOptionalSidecar(shmSrc)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		hdrAfter, err := readDBHeaderNoFollow(absDB)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+
+		changed := statChanged(dbBefore, dbAfter) ||
+			statChanged(walInfo, postWAL) ||
+			statChanged(jInfo, postJ) ||
+			statChanged(shmInfo, postSHM) ||
+			!bytes.Equal(hdrBefore, hdrAfter) ||
+			(postWAL != nil && postWAL.Size() > 0) ||
+			(postJ != nil && postJ.Size() > 0) ||
+			postSHM != nil
+		if changed {
+			_ = db.Close()
+			return openReadOnlyViaTempSnapshot(absDB, goalID)
+		}
+		if readErr != nil {
+			_ = db.Close()
+			return nil, readErr
+		}
+		if !hasGoals {
+			_ = db.Close()
+			return &Store{dbPath: absDB, readOnly: true, empty: true}, nil
+		}
+		if schemaVer >= latestSchemaVersion {
+			return &Store{db: db, dbPath: absDB, readOnly: true}, nil
+		}
+		// Legacy schema (< latestSchemaVersion): read via disposable temp snapshot so we NEVER
+		// mutate or migrate the source DB on disk during inspection!
+		_ = db.Close()
+		return openReadOnlyViaTempSnapshot(absDB, goalID)
+	}
+
+	return openReadOnlyViaTempSnapshot(absDB, goalID)
+}
+
 // OpenExisting opens an already-created SQLite ledger after validating path ownership/permissions,
 // verifying it resides outside both the invocation cwd and any recorded goal workspace (strictly
 // read-only BEFORE any SQLite write or migration). Never creates directories/files or chmods them.
@@ -1098,13 +1477,38 @@ func OpenExisting(dbPath string) (*Store, error) {
 	return openSQLite(abs, false, false, true, true)
 }
 
-// OpenExistingForGoal opens an already-created SQLite ledger after validating strict path safety
-// (absolute, no '..', non-symlink, private 0600/owner on Unix, safe sidecars) and running the
-// WAL-aware read-only workspace preflight against goalID (or all recorded goals when goalID == "").
-// Unlike OpenExisting, it does not reject the caller's shell working directory (e.g., running
-// `list`, `status`, `report`, `pause`, or `cancel` from $HOME) while still rejecting any ledger
-// inside a recorded goal.Cwd.
+// OpenExistingReadOnly opens an already-created SQLite ledger strictly read-only (zero disk writes,
+// zero schema migrations, zero -wal/-shm creation) after validating path safety, caller working-dir
+// confinement, and recorded goal workspace confinement.
+func OpenExistingReadOnly(dbPath, goalID string) (*Store, error) {
+	abs, err := ValidateDBPath(dbPath, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateDBOutsideWorkingDir(abs); err != nil {
+		return nil, err
+	}
+	return openExistingReadOnlyValidated(abs, goalID)
+}
+
+// OpenExistingForGoal opens an already-created SQLite ledger strictly read-only (zero disk writes,
+// zero schema migrations, zero -wal/-shm creation, WAL-aware) after validating strict path safety
+// and recorded goal workspace confinement. Unlike OpenExistingReadOnly, it does not reject the
+// caller's shell working directory (e.g., running `list`, `status`, `report` from $HOME) while still
+// rejecting any ledger inside a recorded goal.Cwd.
 func OpenExistingForGoal(dbPath, goalID string) (*Store, error) {
+	abs, err := ValidateDBPath(dbPath, true)
+	if err != nil {
+		return nil, err
+	}
+	return openExistingReadOnlyValidated(abs, goalID)
+}
+
+// OpenExistingForGoalWrite opens an already-created SQLite ledger for writes after validating
+// strict path safety and running the WAL-aware read-only workspace preflight against goalID
+// (failing with ErrNotFound before any SQLite write/migration on 0-byte or missing-goal DBs).
+// Used by in-session hooks that must mutate an authenticated active goal even when invoked from $HOME.
+func OpenExistingForGoalWrite(dbPath, goalID string) (*Store, error) {
 	abs, err := ValidateDBPath(dbPath, true)
 	if err != nil {
 		return nil, err
@@ -1160,12 +1564,21 @@ func openSQLite(path string, isMem bool, setWAL bool, walPreExisted, shmPreExist
 	return s, nil
 }
 
-// Close closes the underlying SQLite connection.
+// Close closes the underlying SQLite connection and removes any disposable read-only snapshot dir.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
+		s.db = nil
+	}
+	if s.cleanupDir != "" {
+		_ = os.RemoveAll(s.cleanupDir)
+		s.cleanupDir = ""
+	}
+	return err
 }
 
 // DBPath returns the resolved ledger path.
@@ -1249,6 +1662,9 @@ func (s *Store) withWriteTx(fn func(ctx context.Context, conn *sql.Conn) error) 
 // busy_timeout is dynamically capped to short slices (<=150ms or remaining deadline) so live
 // cancellation and pipe shutdown never stall behind 6x5s busy windows.
 func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context, conn *sql.Conn) error) error {
+	if s.readOnly {
+		return errors.New("cannot execute write transaction on read-only store")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1942,18 +2358,27 @@ func scanGoal(scanner interface{ Scan(dest ...any) error }) (*Goal, error) {
 
 // GetGoal loads a goal by ID.
 func (s *Store) GetGoal(id string) (*Goal, error) {
+	if s.empty {
+		return nil, ErrNotFound
+	}
 	row := s.db.QueryRow(`SELECT `+goalColumns+` FROM goals WHERE id = ?`, id)
 	return scanGoal(row)
 }
 
 // LatestGoal returns the most recently created goal.
 func (s *Store) LatestGoal() (*Goal, error) {
+	if s.empty {
+		return nil, ErrNotFound
+	}
 	row := s.db.QueryRow(`SELECT ` + goalColumns + ` FROM goals ORDER BY created_at DESC LIMIT 1`)
 	return scanGoal(row)
 }
 
 // LatestGoalForCwd returns the most recently created goal whose normalized cwd matches cwd.
 func (s *Store) LatestGoalForCwd(cwd string) (*Goal, error) {
+	if s.empty {
+		return nil, ErrNotFound
+	}
 	normCwd, err := NormalizeWorkspacePath(cwd)
 	if err != nil {
 		return nil, err
@@ -1964,6 +2389,9 @@ func (s *Store) LatestGoalForCwd(cwd string) (*Goal, error) {
 
 // ListGoals returns recent goals ordered newest-first.
 func (s *Store) ListGoals(limit int) ([]*Goal, error) {
+	if s.empty {
+		return nil, nil
+	}
 	if limit <= 0 {
 		limit = 20
 	}
@@ -2167,12 +2595,18 @@ func scanWave(scanner interface{ Scan(dest ...any) error }) (*Wave, error) {
 
 // GetWave loads a specific wave by goal ID and wave number.
 func (s *Store) GetWave(goalID string, waveNum int) (*Wave, error) {
+	if s.empty {
+		return nil, ErrNotFound
+	}
 	row := s.db.QueryRow(`SELECT `+waveColumns+` FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum)
 	return scanWave(row)
 }
 
 // GetActiveWave loads the latest active wave for a goal, or (nil, nil) if none is active.
 func (s *Store) GetActiveWave(goalID string) (*Wave, error) {
+	if s.empty {
+		return nil, nil
+	}
 	row := s.db.QueryRow(`SELECT `+waveColumns+` FROM waves WHERE goal_id = ? AND status = ? ORDER BY wave_num DESC LIMIT 1`, goalID, WaveActive)
 	w, err := scanWave(row)
 	if errors.Is(err, ErrNotFound) {
@@ -2183,6 +2617,9 @@ func (s *Store) GetActiveWave(goalID string) (*Wave, error) {
 
 // ListWaves returns all waves for a goal ordered ascending by wave_num.
 func (s *Store) ListWaves(goalID string) ([]*Wave, error) {
+	if s.empty {
+		return nil, nil
+	}
 	rows, err := s.db.Query(`SELECT `+waveColumns+` FROM waves WHERE goal_id = ? ORDER BY wave_num ASC`, goalID)
 	if err != nil {
 		return nil, err
@@ -2201,6 +2638,9 @@ func (s *Store) ListWaves(goalID string) ([]*Wave, error) {
 
 // CountWorkWaves counts waves that actually executed work (excluding usage_limited backoff attempts).
 func (s *Store) CountWorkWaves(goalID string) (int, error) {
+	if s.empty {
+		return 0, nil
+	}
 	var count int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM waves WHERE goal_id = ? AND status != ?`, goalID, WaveUsageLimited).Scan(&count)
 	return count, err
@@ -4509,6 +4949,9 @@ func (s *Store) LogEvent(goalID string, waveNum int, eventType, message string, 
 
 // ListEvents returns events for a goal ordered chronologically (or latest N if limit > 0).
 func (s *Store) ListEvents(goalID string, limit int) ([]*Event, error) {
+	if s.empty {
+		return nil, nil
+	}
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {

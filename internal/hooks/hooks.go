@@ -209,7 +209,7 @@ func (a *authenticatedHookCtx) close() {
 
 func (a *authenticatedHookCtx) disarmIfInSession() {
 	if a != nil && a.inSession && a.stateDir != "" && a.conversationID != "" {
-		_ = store.RemoveArmedSession(a.stateDir, a.conversationID)
+		_, _ = store.RemoveArmedSessionIfMatch(a.stateDir, a.conversationID, a.auth.goalID, a.auth.runGen, a.auth.token)
 	}
 }
 
@@ -219,6 +219,29 @@ func resolvePayloadCwd(cwd string, workspacePaths []string) string {
 		c = strings.TrimSpace(workspacePaths[0])
 	}
 	return c
+}
+
+// matchArmedWorkspace requires a present, non-empty workspace (cwd or workspacePaths)
+// resolving to normTarget. Rejects fail-closed when both cwd and workspacePaths are absent/empty.
+func matchArmedWorkspace(normTarget, rawCwd string, workspacePaths []string) (string, bool) {
+	if c := strings.TrimSpace(rawCwd); c != "" {
+		normC, err := store.NormalizeWorkspacePath(c)
+		if err != nil || !store.SameWorkspacePath(normTarget, normC) {
+			return "", false
+		}
+		return normC, true
+	}
+	for _, wp := range workspacePaths {
+		p := strings.TrimSpace(wp)
+		if p == "" {
+			continue
+		}
+		normP, err := store.NormalizeWorkspacePath(p)
+		if err == nil && store.SameWorkspacePath(normTarget, normP) {
+			return normP, true
+		}
+	}
+	return "", false
 }
 
 // openAuthenticatedContext validates DB location/ownership, opens the existing ledger,
@@ -313,18 +336,18 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 // authenticates (goal_id, run_token, run_gen, wave, conversation_id, status=active), and
 // cleans up stale armed files when the referenced goal is no longer active.
 func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool, error) {
-	convID := strings.TrimSpace(conversationID)
-	if convID == "" {
+	// Require exact byte-for-byte conversationId match (never trim whitespace).
+	if conversationID == "" {
 		return nil, false, nil
 	}
-	armed, err := store.LoadArmedSession(stateDir, convID)
+	armed, err := store.LoadArmedSession(stateDir, conversationID)
 	if err != nil {
 		if errors.Is(err, store.ErrStorageIO) {
 			return nil, false, fmt.Errorf("load armed session: %w", err)
 		}
 		return nil, false, nil
 	}
-	if armed.Mode != store.ModeInSession {
+	if armed.Mode != store.ModeInSession || armed.ConversationID != conversationID {
 		return nil, false, nil
 	}
 
@@ -333,20 +356,16 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 		return nil, false, nil
 	}
 
-	inCwd := resolvePayloadCwd(rawCwd, workspacePaths)
-	var normInCwd string
-	if inCwd != "" {
-		var cErr error
-		normInCwd, cErr = store.NormalizeWorkspacePath(inCwd)
-		if cErr != nil || !store.SameWorkspacePath(normArmedCwd, normInCwd) {
-			return nil, false, nil
-		}
+	// Require a present, non-empty workspace (cwd or workspacePaths) matching armed.Cwd.
+	normInCwd, wsMatched := matchArmedWorkspace(normArmedCwd, rawCwd, workspacePaths)
+	if !wsMatched {
+		return nil, false, nil
 	}
 
 	validDB, err := store.ValidateDBPath(armed.DBPath, true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			_ = store.RemoveArmedSession(stateDir, convID)
+			_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 			return nil, false, nil
 		}
 		if !errors.Is(err, store.ErrStorageIO) && errors.Is(err, store.ErrInvalidPath) {
@@ -355,17 +374,14 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 		return nil, false, fmt.Errorf("validate armed ledger %s: %w", armed.DBPath, err)
 	}
 	// Defense in depth: ledger MUST reside outside both armed.Cwd and hook payload cwd.
-	if store.PathWithinDir(validDB, normArmedCwd) {
-		return nil, false, nil
-	}
-	if normInCwd != "" && store.PathWithinDir(validDB, normInCwd) {
+	if store.PathWithinDir(validDB, normArmedCwd) || store.PathWithinDir(validDB, normInCwd) {
 		return nil, false, nil
 	}
 
-	st, err := store.OpenExistingForGoal(validDB, armed.GoalID)
+	st, err := store.OpenExistingForGoalWrite(validDB, armed.GoalID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
-			_ = store.RemoveArmedSession(stateDir, convID)
+			_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 			return nil, false, nil
 		}
 		if !errors.Is(err, store.ErrStorageIO) && errors.Is(err, store.ErrInvalidPath) {
@@ -378,14 +394,14 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 	if err != nil {
 		_ = st.Close()
 		if errors.Is(err, store.ErrNotFound) {
-			_ = store.RemoveArmedSession(stateDir, convID)
+			_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("load armed goal %s: %w", armed.GoalID, err)
 	}
 	if goal.Status != store.StatusActive {
 		_ = st.Close()
-		_ = store.RemoveArmedSession(stateDir, convID)
+		_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 		return nil, false, nil
 	}
 	if goal.RunToken == "" || subtle.ConstantTimeCompare([]byte(goal.RunToken), []byte(armed.RunToken)) != 1 {
@@ -394,16 +410,12 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 	}
 	if goal.RunGen <= 0 || goal.RunGen != armed.RunGen || goal.CurrentWave != armed.Wave {
 		_ = st.Close()
-		_ = store.RemoveArmedSession(stateDir, convID)
+		_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 		return nil, false, nil
 	}
 
 	normGoalCwd, err := store.NormalizeWorkspacePath(goal.Cwd)
-	if err != nil || !store.SameWorkspacePath(normGoalCwd, normArmedCwd) {
-		_ = st.Close()
-		return nil, false, nil
-	}
-	if normInCwd != "" && !store.SameWorkspacePath(normGoalCwd, normInCwd) {
+	if err != nil || !store.SameWorkspacePath(normGoalCwd, normArmedCwd) || !store.SameWorkspacePath(normGoalCwd, normInCwd) {
 		_ = st.Close()
 		return nil, false, nil
 	}
@@ -412,17 +424,17 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 	if err != nil {
 		_ = st.Close()
 		if errors.Is(err, store.ErrNotFound) {
-			_ = store.RemoveArmedSession(stateDir, convID)
+			_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("load armed wave %d: %w", armed.Wave, err)
 	}
 	if wave == nil || wave.Status != store.WaveActive || wave.RunGen != armed.RunGen {
 		_ = st.Close()
-		_ = store.RemoveArmedSession(stateDir, convID)
+		_, _ = store.RemoveArmedSessionIfMatch(stateDir, conversationID, armed.GoalID, armed.RunGen, armed.RunToken)
 		return nil, false, nil
 	}
-	if wave.ConversationID == "" || wave.ConversationID != convID {
+	if wave.ConversationID == "" || wave.ConversationID != conversationID {
 		_ = st.Close()
 		return nil, false, nil
 	}
@@ -441,7 +453,7 @@ func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []
 		cwd:            normGoalCwd,
 		inSession:      true,
 		stateDir:       stateDir,
-		conversationID: convID,
+		conversationID: conversationID,
 	}, true, nil
 }
 

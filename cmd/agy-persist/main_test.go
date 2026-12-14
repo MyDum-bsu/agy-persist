@@ -359,3 +359,87 @@ func TestListStatusFromHomeDirAllowedWhileGoalCwdStillConfined(t *testing.T) {
 		}
 	}
 }
+
+func TestV02R2CLIReadOnlyInspectionKeepsZeroByteDBUntouched(t *testing.T) {
+	fakeHome := t.TempDir()
+	stateRoot := filepath.Join(fakeHome, ".local", "state")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("LOCALAPPDATA", stateRoot)
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvDBPath, "")
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateMissingDirs0700(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	zeroDB := filepath.Join(stateDir, "ledger.db")
+	f, err := os.OpenFile(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.ApplyPrivateFileACL(f)
+	_ = f.Close()
+
+	// Run CLI list, list --json, status, status <id>, report <id> from fakeHome!
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(fakeHome); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI(context.Background(), []string{"list"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("list on 0-byte DB failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "No goals recorded.") {
+		t.Fatalf("expected 'No goals recorded.' on 0-byte DB, got %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"list", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("list --json on 0-byte DB failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("expected [] from list --json on 0-byte DB, got %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"status"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("expected status on 0-byte DB to exit non-zero")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"status", "g-missing"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("expected status g-missing on 0-byte DB to exit non-zero")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"report", "g-missing"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("expected report g-missing on 0-byte DB to exit non-zero")
+	}
+
+	info, err := os.Stat(zeroDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("P1 REGRESSION: CLI list/status/report grew 0-byte DB to %d bytes!", info.Size())
+	}
+	for _, sc := range []string{zeroDB + "-wal", zeroDB + "-shm", zeroDB + "-journal"} {
+		if _, err := os.Lstat(sc); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("P1 REGRESSION: CLI inspection created sidecar %s", sc)
+		}
+	}
+}

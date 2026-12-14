@@ -1107,7 +1107,8 @@ func (s *Supervisor) runWaveProcess(
 			var lastConvID string
 			var onEvent func(StreamEvent, StreamSummary)
 			if s.Logger != nil {
-				obs := newWaveProgressObserver(w.WaveNum, s.writeLine)
+				isTTY := IsTerminal(s.Logger) && os.Getenv("NO_COLOR") == ""
+				obs := newWaveProgressObserver(w.WaveNum, g.Cwd, isTTY, s.writeLine)
 				onEvent = obs.Observe
 			}
 			summary, scanErr = ParseStreamWithObserver(stdoutR, func(sum StreamSummary) {

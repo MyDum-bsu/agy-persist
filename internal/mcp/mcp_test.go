@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -950,5 +952,502 @@ func TestPersistArmDisarmInSessionLifecycle(t *testing.T) {
 	}
 	if store.HasAnyArmedSessions(stateDir) {
 		t.Fatalf("expected zero armed sessions remaining after disarming both")
+	}
+}
+
+// TestHelperConcurrentArmProcess runs one MCP stdio server in a separate OS process for
+// cross-process concurrency regression testing of persist_arm.
+func TestHelperConcurrentArmProcess(t *testing.T) {
+	if os.Getenv("MCP_CONCURRENT_ARM_HELPER") != "1" {
+		return
+	}
+	srv := NewServer("0.2.0", nil)
+	srv.Getenv = func(k string) string {
+		if k == hooks.EnvGoalID {
+			return ""
+		}
+		return os.Getenv(k)
+	}
+	if err := srv.Serve(context.Background(), os.Stdin, os.Stdout); err != nil {
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func TestV02R2ConcurrentCrossProcessArmingOnlyOneWins(t *testing.T) {
+	stateRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("LOCALAPPDATA", stateRoot)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvDBPath, "")
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatalf("ResolveStateDir: %v", err)
+	}
+	dbPath := filepath.Join(stateDir, "ledger.db")
+	cwd := t.TempDir()
+	convID := "conv-concurrent-4way"
+
+	reqBytes, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "persist_arm",
+			"arguments": map[string]any{
+				"conversation_id": convID,
+				"goal":            "concurrent arm race test",
+				"cwd":             cwd,
+				"verify":          platformPassCmd(),
+				"db":              dbPath,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqLine := append(reqBytes, '\n')
+
+	const workers = 4
+	type workerRes struct {
+		isErr  bool
+		goalID string
+		errMsg string
+		raw    string
+	}
+	results := make([]workerRes, workers)
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperConcurrentArmProcess$")
+			cmd.Env = append(cleanDetachedEnv(),
+				"MCP_CONCURRENT_ARM_HELPER=1",
+				"XDG_STATE_HOME="+stateRoot,
+				"LOCALAPPDATA="+stateRoot,
+			)
+			cmd.Stdin = bytes.NewReader(reqLine)
+			out, runErr := cmd.CombinedOutput()
+			rawStr := strings.TrimSpace(string(out))
+			if runErr != nil {
+				results[idx] = workerRes{isErr: true, errMsg: fmt.Sprintf("process err: %v (%s)", runErr, rawStr), raw: rawStr}
+				return
+			}
+			// Find the JSON-RPC line in stdout (go test may emit nothing because os.Exit(0)).
+			var resp struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			for _, line := range strings.Split(rawStr, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &resp) == nil && len(resp.Result.Content) > 0 {
+					var body map[string]any
+					_ = json.Unmarshal([]byte(resp.Result.Content[0].Text), &body)
+					gid, _ := body["goal_id"].(string)
+					emsg, _ := body["error"].(string)
+					results[idx] = workerRes{
+						isErr:  resp.Result.IsError,
+						goalID: gid,
+						errMsg: emsg,
+						raw:    rawStr,
+					}
+					return
+				}
+			}
+			results[idx] = workerRes{isErr: true, errMsg: "no JSON-RPC response parsed: " + rawStr, raw: rawStr}
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+
+	wins := 0
+	var winnerGoalID string
+	for i, r := range results {
+		if !r.isErr {
+			wins++
+			winnerGoalID = r.goalID
+		} else if !strings.Contains(r.errMsg, "already has an active armed goal") {
+			t.Fatalf("worker %d failed with unexpected error: %s (raw=%s)", i, r.errMsg, r.raw)
+		}
+	}
+	if wins != 1 || winnerGoalID == "" {
+		t.Fatalf("P1 REGRESSION: expected EXACTLY 1 winner across %d concurrent processes, got wins=%d results=%+v", workers, wins, results)
+	}
+
+	// Verify SQLite ledger contains ONLY ONE goal (zero orphan active goals!) and armed file matches winner.
+	st, err := store.OpenExistingForGoal(dbPath, "")
+	if err != nil {
+		t.Fatalf("OpenExistingForGoal: %v", err)
+	}
+	goals, err := st.ListGoals(20)
+	_ = st.Close()
+	if err != nil {
+		t.Fatalf("ListGoals: %v", err)
+	}
+	if len(goals) != 1 || goals[0].ID != winnerGoalID || goals[0].Status != store.StatusActive {
+		t.Fatalf("P1 REGRESSION: expected exactly 1 active goal (%s) with 0 orphans, got %d goals: %+v", winnerGoalID, len(goals), goals)
+	}
+	armed, err := store.LoadArmedSession(stateDir, convID)
+	if err != nil || armed.GoalID != winnerGoalID {
+		t.Fatalf("armed session mismatch: got=%+v err=%v want goal=%s", armed, err, winnerGoalID)
+	}
+}
+
+func TestV02R2StrictHookIdentityRejectsWhitespaceAndMissingWorkspace(t *testing.T) {
+	stateRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("LOCALAPPDATA", stateRoot)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvToken, "")
+	t.Setenv(hooks.EnvGen, "")
+	t.Setenv(hooks.EnvWave, "")
+	t.Setenv(hooks.EnvDBPath, "")
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(stateDir, "ledger.db")
+	cwdA := t.TempDir()
+	cwdOther := t.TempDir()
+
+	srv := NewServer("0.2.0", nil)
+	srv.Getenv = func(k string) string {
+		if k == hooks.EnvGoalID {
+			return ""
+		}
+		return os.Getenv(k)
+	}
+
+	// persist_arm itself must also reject whitespace-padded conversation_id.
+	if padArm, isErr := callToolJSON(t, srv, "persist_arm", map[string]any{
+		"conversation_id": " conv-strict ",
+		"goal":            "should reject whitespace",
+		"cwd":             cwdA,
+		"verify":          platformFailCmd(),
+		"db":              dbPath,
+	}); !isErr {
+		t.Fatalf("expected persist_arm to reject whitespace-padded conversation_id, got %+v", padArm)
+	}
+
+	armedRes, isErr := callToolJSON(t, srv, "persist_arm", map[string]any{
+		"conversation_id": "conv-strict",
+		"goal":            "strict identity test objective",
+		"cwd":             cwdA,
+		"verify":          platformFailCmd(),
+		"mask_bytes":      32,
+		"db":              dbPath,
+	})
+	if isErr {
+		t.Fatalf("persist_arm failed: %+v", armedRes)
+	}
+	goalID := armedRes["goal_id"].(string)
+
+	bigOut := strings.Repeat("noisy line\n", 80)
+
+	// 1. Whitespace-padded conversationId MUST be rejected on SessionStart, PostToolUse, and Stop (even with matching cwd).
+	for _, paddedID := range []string{" conv-strict", "conv-strict ", " conv-strict ", "\tconv-strict\n"} {
+		ssPayload, _ := json.Marshal(map[string]any{
+			"conversationId": paddedID,
+			"cwd":            cwdA,
+		})
+		var out bytes.Buffer
+		if err := hooks.HandleSessionStart(context.Background(), bytes.NewReader(ssPayload), &out); err != nil {
+			t.Fatalf("SessionStart padded error: %v", err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION: SessionStart accepted whitespace-padded conversationId %q: %s", paddedID, out.String())
+		}
+
+		ptPayload, _ := json.Marshal(map[string]any{
+			"conversationId": paddedID,
+			"cwd":            cwdA,
+			"stepIdx":        1,
+			"toolCall":       map[string]any{"id": "tc1", "name": "run_command"},
+			"result":         bigOut,
+		})
+		out.Reset()
+		if err := hooks.HandlePostToolUse(context.Background(), bytes.NewReader(ptPayload), &out); err != nil {
+			t.Fatalf("PostToolUse padded error: %v", err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION: PostToolUse accepted whitespace-padded conversationId %q: %s", paddedID, out.String())
+		}
+
+		stopPayload, _ := json.Marshal(map[string]any{
+			"conversationId":    paddedID,
+			"cwd":               cwdA,
+			"executionNum":      1,
+			"terminationReason": "NO_TOOL_CALL",
+			"fullyIdle":         true,
+		})
+		out.Reset()
+		if err := hooks.HandleStop(context.Background(), bytes.NewReader(stopPayload), &out); err != nil {
+			t.Fatalf("Stop padded error: %v", err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION: Stop accepted whitespace-padded conversationId %q: %s", paddedID, out.String())
+		}
+	}
+
+	// 2. Omitted BOTH cwd and workspacePaths (and empty/wrong workspace) MUST be rejected fail-closed on ALL 3 hooks!
+	badWorkspaces := []struct {
+		name           string
+		cwd            string
+		workspacePaths []string
+	}{
+		{"both_omitted", "", nil},
+		{"empty_slice", "", []string{}},
+		{"whitespace_only", "   ", []string{"  ", ""}},
+		{"wrong_cwd", cwdOther, nil},
+		{"wrong_workspacePaths", "", []string{cwdOther}},
+	}
+	for _, tc := range badWorkspaces {
+		ssPayload, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-strict",
+			"cwd":            tc.cwd,
+			"workspacePaths": tc.workspacePaths,
+		})
+		var out bytes.Buffer
+		if err := hooks.HandleSessionStart(context.Background(), bytes.NewReader(ssPayload), &out); err != nil {
+			t.Fatalf("%s SessionStart error: %v", tc.name, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION (%s): SessionStart injected objective without matching workspace: %s", tc.name, out.String())
+		}
+
+		ptPayload, _ := json.Marshal(map[string]any{
+			"conversationId": "conv-strict",
+			"cwd":            tc.cwd,
+			"workspacePaths": tc.workspacePaths,
+			"stepIdx":        2,
+			"toolCall":       map[string]any{"id": "tc2", "name": "run_command"},
+			"result":         bigOut,
+		})
+		out.Reset()
+		if err := hooks.HandlePostToolUse(context.Background(), bytes.NewReader(ptPayload), &out); err != nil {
+			t.Fatalf("%s PostToolUse error: %v", tc.name, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION (%s): PostToolUse masked output without matching workspace: %s", tc.name, out.String())
+		}
+
+		stopPayload, _ := json.Marshal(map[string]any{
+			"conversationId":    "conv-strict",
+			"cwd":               tc.cwd,
+			"workspacePaths":    tc.workspacePaths,
+			"executionNum":      2,
+			"terminationReason": "NO_TOOL_CALL",
+			"fullyIdle":         true,
+		})
+		out.Reset()
+		if err := hooks.HandleStop(context.Background(), bytes.NewReader(stopPayload), &out); err != nil {
+			t.Fatalf("%s Stop error: %v", tc.name, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("P1 REGRESSION (%s): Stop ran verification without matching workspace: %s", tc.name, out.String())
+		}
+	}
+
+	// 3. Exact conversationId + matching workspacePaths (when cwd is empty) MUST succeed!
+	validSS, _ := json.Marshal(map[string]any{
+		"conversationId": "conv-strict",
+		"workspacePaths": []string{cwdOther, cwdA},
+	})
+	var out bytes.Buffer
+	if err := hooks.HandleSessionStart(context.Background(), bytes.NewReader(validSS), &out); err != nil {
+		t.Fatalf("valid workspacePaths SessionStart error: %v", err)
+	}
+	if !strings.Contains(out.String(), goalID) {
+		t.Fatalf("expected SessionStart with exact ID and matching workspacePaths to inject goal %s, got %s", goalID, out.String())
+	}
+}
+
+func TestV02R2DisarmConflictingDBPreservesArmedBinding(t *testing.T) {
+	stateRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("LOCALAPPDATA", stateRoot)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvDBPath, "")
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDB := filepath.Join(stateDir, "ledger.db")
+	cwd := t.TempDir()
+
+	srv := NewServer("0.2.0", nil)
+	srv.Getenv = func(k string) string {
+		if k == hooks.EnvGoalID {
+			return ""
+		}
+		return os.Getenv(k)
+	}
+
+	armedRes, isErr := callToolJSON(t, srv, "persist_arm", map[string]any{
+		"conversation_id": "conv-disarm-safe",
+		"goal":            "protect armed state on db conflict",
+		"cwd":             cwd,
+		"verify":          platformPassCmd(),
+		"db":              realDB,
+	})
+	if isErr {
+		t.Fatalf("persist_arm failed: %+v", armedRes)
+	}
+	goalID := armedRes["goal_id"].(string)
+
+	// 1. Different, missing DB override MUST return error AND keep armed binding + active goal intact!
+	missingDB := filepath.Join(t.TempDir(), "does-not-exist.db")
+	resMissing, isErr := callToolJSON(t, srv, "persist_disarm", map[string]any{
+		"conversation_id": "conv-disarm-safe",
+		"db":              missingDB,
+	})
+	if !isErr || !strings.Contains(fmt.Sprint(resMissing["error"]), "conflicts") {
+		t.Fatalf("expected DB conflict error for missing override, got isErr=%v res=%+v", isErr, resMissing)
+	}
+	if loaded, loadErr := store.LoadArmedSession(stateDir, "conv-disarm-safe"); loadErr != nil || loaded.GoalID != goalID {
+		t.Fatalf("P1 REGRESSION: conflicting missing DB disarm destroyed armed binding: loaded=%+v err=%v", loaded, loadErr)
+	}
+
+	// 2. Different, existing DB override MUST also return error AND keep armed binding + active goal intact!
+	otherDB := filepath.Join(t.TempDir(), "other-state", "other.db")
+	otherSt, err := store.Open(otherDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = otherSt.Close()
+	resOther, isErr := callToolJSON(t, srv, "persist_disarm", map[string]any{
+		"conversation_id": "conv-disarm-safe",
+		"db":              otherDB,
+	})
+	if !isErr || !strings.Contains(fmt.Sprint(resOther["error"]), "conflicts") {
+		t.Fatalf("expected DB conflict error for different existing DB, got isErr=%v res=%+v", isErr, resOther)
+	}
+	if loaded, loadErr := store.LoadArmedSession(stateDir, "conv-disarm-safe"); loadErr != nil || loaded.GoalID != goalID {
+		t.Fatalf("P1 REGRESSION: conflicting existing DB disarm destroyed armed binding: loaded=%+v err=%v", loaded, loadErr)
+	}
+	stCheck, err := store.OpenExistingForGoal(realDB, goalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gCheck, err := stCheck.GetGoal(goalID)
+	_ = stCheck.Close()
+	if err != nil || gCheck.Status != store.StatusActive {
+		t.Fatalf("expected original goal to remain active after conflicting disarm, got status=%q err=%v", gCheck.Status, err)
+	}
+
+	// 3. Disarm with matching DB succeeds cleanly.
+	okRes, isErr := callToolJSON(t, srv, "persist_disarm", map[string]any{
+		"conversation_id": "conv-disarm-safe",
+		"db":              realDB,
+	})
+	if isErr || okRes["disarmed"] != true || okRes["status"] != store.StatusCanceled {
+		t.Fatalf("expected valid persist_disarm to succeed, got isErr=%v res=%+v", isErr, okRes)
+	}
+	if _, err := store.LoadArmedSession(stateDir, "conv-disarm-safe"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected armed binding removed after valid disarm, got err=%v", err)
+	}
+
+	// 4. Late stale-gen / old-goal cleanup cannot unlink a newly re-armed binding for the same conversation.
+	armFirst, isErr := callToolJSON(t, srv, "persist_arm", map[string]any{
+		"conversation_id": "conv-rearm-protect",
+		"goal":            "first binding",
+		"cwd":             cwd,
+		"verify":          platformPassCmd(),
+		"db":              realDB,
+	})
+	if isErr {
+		t.Fatalf("first arm failed: %+v", armFirst)
+	}
+	oldSess, err := store.LoadArmedSession(stateDir, "conv-rearm-protect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, isErr := callToolJSON(t, srv, "persist_disarm", map[string]any{
+		"conversation_id": "conv-rearm-protect",
+	}); isErr {
+		t.Fatalf("first disarm failed")
+	}
+	armSecond, isErr := callToolJSON(t, srv, "persist_arm", map[string]any{
+		"conversation_id": "conv-rearm-protect",
+		"goal":            "second binding",
+		"cwd":             cwd,
+		"verify":          platformPassCmd(),
+		"db":              realDB,
+	})
+	if isErr {
+		t.Fatalf("second arm failed: %+v", armSecond)
+	}
+	secondGoalID := armSecond["goal_id"].(string)
+	if removed, rmErr := store.RemoveArmedSessionIfMatch(stateDir, "conv-rearm-protect", oldSess.GoalID, oldSess.RunGen, oldSess.RunToken); rmErr != nil || removed {
+		t.Fatalf("late cleanup of old binding MUST NOT remove newer binding: removed=%v err=%v", removed, rmErr)
+	}
+	curSess, err := store.LoadArmedSession(stateDir, "conv-rearm-protect")
+	if err != nil || curSess.GoalID != secondGoalID {
+		t.Fatalf("newer armed binding lost after late old cleanup: cur=%+v err=%v", curSess, err)
+	}
+}
+
+func TestV02R2InspectZeroByteDBRemainsZeroBytes(t *testing.T) {
+	stateRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("LOCALAPPDATA", stateRoot)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvDBPath, "")
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateMissingDirs0700(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	zeroDB := filepath.Join(stateDir, "ledger.db")
+	f, err := os.OpenFile(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.ApplyPrivateFileACL(f)
+	_ = f.Close()
+
+	srv := NewServer("0.2.0", nil)
+	listRes, isErr := callToolJSON(t, srv, "persist_list", map[string]any{
+		"db": zeroDB,
+	})
+	if isErr {
+		t.Fatalf("persist_list on 0-byte DB failed: %+v", listRes)
+	}
+	if cnt, _ := listRes["count"].(float64); cnt != 0 {
+		t.Fatalf("expected count=0 from persist_list on 0-byte DB, got %+v", listRes)
+	}
+
+	statusRes, isErr := callToolJSON(t, srv, "persist_status", map[string]any{
+		"db": zeroDB,
+	})
+	if !isErr || !strings.Contains(fmt.Sprint(statusRes["error"]), "not found") {
+		t.Fatalf("expected not found error from persist_status on 0-byte DB, got isErr=%v res=%+v", isErr, statusRes)
+	}
+
+	info, err := os.Stat(zeroDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("P1 REGRESSION: persist_list/persist_status grew 0-byte DB from 0 to %d bytes!", info.Size())
+	}
+	for _, sc := range []string{zeroDB + "-wal", zeroDB + "-shm", zeroDB + "-journal"} {
+		if _, err := os.Lstat(sc); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("P1 REGRESSION: persist_list/persist_status created sidecar %s", sc)
+		}
 	}
 }

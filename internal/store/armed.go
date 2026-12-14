@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 const (
@@ -64,9 +66,156 @@ func ArmedDir(stateDir string) string {
 	return filepath.Join(filepath.Clean(stateDir), armedDirName)
 }
 
-func armedFilename(conversationID string) string {
+func armedHashHex(conversationID string) string {
 	sum := sha256.Sum256([]byte(conversationID))
-	return hex.EncodeToString(sum[:]) + ".json"
+	return hex.EncodeToString(sum[:])
+}
+
+func armedFilename(conversationID string) string {
+	return armedHashHex(conversationID) + ".json"
+}
+
+func armedLockFilename(conversationID string) string {
+	return armedHashHex(conversationID) + ".lock"
+}
+
+var (
+	armedProcMuMapMu sync.Mutex
+	armedProcMuMap   = make(map[string]*sync.Mutex)
+)
+
+func getArmedProcMutex(lockPath string) *sync.Mutex {
+	armedProcMuMapMu.Lock()
+	defer armedProcMuMapMu.Unlock()
+	mu, ok := armedProcMuMap[lockPath]
+	if !ok {
+		mu = &sync.Mutex{}
+		armedProcMuMap[lockPath] = mu
+	}
+	return mu
+}
+
+// ArmedLock holds an exclusive cross-process (and intra-process) lock for a single
+// conversation's armed session binding at <stateDir>/armed/<sha256_hex(conversationId)>.lock.
+type ArmedLock struct {
+	stateDir       string
+	conversationID string
+	lockPath       string
+	procMu         *sync.Mutex
+	file           *os.File
+}
+
+// AcquireArmedLock creates/validates <stateDir>/armed and acquires the exclusive per-conversation
+// lock file <stateDir>/armed/<sha256_hex(conversationId)>.lock.
+func AcquireArmedLock(stateDir, conversationID string) (*ArmedLock, error) {
+	return acquireArmedLock(stateDir, conversationID, true)
+}
+
+// AcquireArmedLockIfExists acquires the exclusive per-conversation lock file only if
+// <stateDir>/armed already exists (returning ErrNotFound without creating directories if absent).
+func AcquireArmedLockIfExists(stateDir, conversationID string) (*ArmedLock, error) {
+	return acquireArmedLock(stateDir, conversationID, false)
+}
+
+func acquireArmedLock(stateDir, conversationID string, createDir bool) (*ArmedLock, error) {
+	trimmedDir := strings.TrimSpace(stateDir)
+	if trimmedDir == "" || !filepath.IsAbs(trimmedDir) || hasDotDotSegment(trimmedDir) {
+		return nil, fmt.Errorf("%w: state dir must be a clean absolute path (%q)", ErrInvalidPath, stateDir)
+	}
+	if err := ValidateConversationID(conversationID); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPath, err)
+	}
+	cleanState := filepath.Clean(trimmedDir)
+	armedDir := ArmedDir(cleanState)
+
+	if createDir {
+		if err := CreateMissingDirs0700(cleanState); err != nil {
+			return nil, fmt.Errorf("create state dir: %w", err)
+		}
+		if err := ValidatePrivateDir(cleanState, true); err != nil {
+			return nil, fmt.Errorf("validate state dir: %w", err)
+		}
+		if err := CreateMissingDirs0700(armedDir); err != nil {
+			return nil, fmt.Errorf("create armed dir: %w", err)
+		}
+		if err := ValidatePrivateDir(armedDir, true); err != nil {
+			return nil, fmt.Errorf("validate armed dir: %w", err)
+		}
+	} else {
+		if _, err := os.Lstat(armedDir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, ErrNotFound
+			}
+			if isNotDirError(err) {
+				return nil, fmt.Errorf("%w: armed dir %s: %w", ErrInvalidPath, armedDir, err)
+			}
+			return nil, fmt.Errorf("%w: stat armed dir %s: %w", ErrStorageIO, armedDir, err)
+		}
+		if err := ValidatePrivateDir(armedDir, true); err != nil {
+			return nil, err
+		}
+	}
+
+	lockPath := filepath.Join(armedDir, armedLockFilename(conversationID))
+	muKey := lockPath
+	if normLock, err := NormalizeWorkspacePath(lockPath); err == nil {
+		muKey = normLock
+	}
+	procMu := getArmedProcMutex(muKey)
+	procMu.Lock()
+
+	f, err := openAndLockArmedFile(lockPath)
+	if err != nil {
+		procMu.Unlock()
+		return nil, err
+	}
+	return &ArmedLock{
+		stateDir:       cleanState,
+		conversationID: conversationID,
+		lockPath:       lockPath,
+		procMu:         procMu,
+		file:           f,
+	}, nil
+}
+
+// Release unlocks and closes the per-conversation armed lock without unlinking the lock file.
+func (l *ArmedLock) Release() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	f := l.file
+	procMu := l.procMu
+	l.file = nil
+	l.procMu = nil
+	unlockErr := unlockWorkspaceFile(f)
+	closeErr := f.Close()
+	if procMu != nil {
+		procMu.Unlock()
+	}
+	if unlockErr != nil {
+		return unlockErr
+	}
+	return closeErr
+}
+
+// Save atomically writes sess while holding this per-conversation ArmedLock.
+func (l *ArmedLock) Save(sess ArmedSession) (string, error) {
+	if l == nil || l.file == nil {
+		return "", errors.New("armed lock is not held")
+	}
+	if sess.ConversationID != l.conversationID {
+		return "", fmt.Errorf("%w: armed session conversation_id %q does not match held lock %q", ErrInvalidPath, sess.ConversationID, l.conversationID)
+	}
+	return saveArmedSessionUnlocked(l.stateDir, sess)
+}
+
+// RemoveIfMatch removes the armed session file under this held lock ONLY when the stored
+// binding matches (conversationID, goalID, runGen, runToken). Returns true if removed.
+func (l *ArmedLock) RemoveIfMatch(goalID string, runGen int64, runToken string) (bool, error) {
+	if l == nil || l.file == nil {
+		return false, errors.New("armed lock is not held")
+	}
+	return removeArmedSessionIfMatchUnlocked(l.stateDir, l.conversationID, goalID, runGen, runToken)
 }
 
 // ArmedSessionPath computes the private armed registry file path for conversationID.
@@ -101,9 +250,36 @@ func HasAnyArmedSessions(stateDir string) bool {
 	return false
 }
 
-// SaveArmedSession atomically writes <stateDir>/armed/<sha256_hex(conversationId)>.json
-// with strict 0700 dir / 0600 file permissions (Unix) and symlink rejection everywhere.
+// SaveArmedSession acquires the per-conversation exclusive lock and atomically writes
+// <stateDir>/armed/<sha256_hex(conversationId)>.json with strict permissions and symlink rejection.
 func SaveArmedSession(stateDir string, sess ArmedSession) (string, error) {
+	trimmedDir := strings.TrimSpace(stateDir)
+	if trimmedDir == "" || !filepath.IsAbs(trimmedDir) || hasDotDotSegment(trimmedDir) {
+		return "", fmt.Errorf("%w: state dir must be a clean absolute path (%q)", ErrInvalidPath, stateDir)
+	}
+	if err := ValidateConversationID(sess.ConversationID); err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(sess.Cwd) {
+		return "", fmt.Errorf("%w: armed session cwd must be absolute (%q)", ErrInvalidPath, sess.Cwd)
+	}
+	normCwd, err := NormalizeWorkspacePath(sess.Cwd)
+	if err != nil {
+		return "", err
+	}
+	cleanState := filepath.Clean(trimmedDir)
+	if PathWithinDir(ArmedDir(cleanState), normCwd) {
+		return "", fmt.Errorf("%w: armed registry %q must be outside workspace %q", ErrInvalidPath, ArmedDir(cleanState), normCwd)
+	}
+	lock, err := AcquireArmedLock(cleanState, sess.ConversationID)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Release()
+	return saveArmedSessionUnlocked(cleanState, sess)
+}
+
+func saveArmedSessionUnlocked(stateDir string, sess ArmedSession) (string, error) {
 	trimmedDir := strings.TrimSpace(stateDir)
 	if trimmedDir == "" || !filepath.IsAbs(trimmedDir) || hasDotDotSegment(trimmedDir) {
 		return "", fmt.Errorf("%w: state dir must be a clean absolute path (%q)", ErrInvalidPath, stateDir)
@@ -328,32 +504,62 @@ func loadArmedFileStrict(filePath string) (*ArmedSession, error) {
 	return &sess, nil
 }
 
-// RemoveArmedSession safely removes <stateDir>/armed/<sha256_hex(conversationId)>.json.
-// Ignores ENOENT cleanly and rejects symlinked armed directories.
-func RemoveArmedSession(stateDir, conversationID string) error {
-	trimmedDir := strings.TrimSpace(stateDir)
-	if trimmedDir == "" || !filepath.IsAbs(trimmedDir) || hasDotDotSegment(trimmedDir) {
-		return fmt.Errorf("%w: state dir must be a clean absolute path (%q)", ErrInvalidPath, stateDir)
+// RemoveArmedSessionIfMatch acquires the exclusive per-conversation lock and removes
+// <stateDir>/armed/<sha256_hex(conversationId)>.json ONLY when the stored binding matches
+// (conversationID, goalID, runGen, runToken). Returns (true, nil) if removed, (false, nil)
+// if absent or bound to a different/newer session. Never creates directories when armed dir is absent.
+func RemoveArmedSessionIfMatch(stateDir, conversationID, goalID string, runGen int64, runToken string) (bool, error) {
+	lock, err := AcquireArmedLockIfExists(stateDir, conversationID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
 	}
+	defer lock.Release()
+	return removeArmedSessionIfMatchUnlocked(lock.stateDir, conversationID, goalID, runGen, runToken)
+}
+
+func removeArmedSessionIfMatchUnlocked(stateDir, conversationID, goalID string, runGen int64, runToken string) (bool, error) {
 	if err := ValidateConversationID(conversationID); err != nil {
-		return err
+		return false, err
 	}
-	armedDir := ArmedDir(trimmedDir)
+	if strings.TrimSpace(goalID) == "" || strings.TrimSpace(runToken) == "" || runGen <= 0 {
+		return false, nil
+	}
+	armedDir := ArmedDir(filepath.Clean(stateDir))
 	info, err := os.Lstat(armedDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("%w: armed directory %s must not be a symlink", ErrInvalidPath, armedDir)
+		return false, fmt.Errorf("%w: armed directory %s must not be a symlink", ErrInvalidPath, armedDir)
 	}
+	if err := ValidatePrivateDir(armedDir, true); err != nil {
+		return false, err
+	}
+
 	target := filepath.Join(armedDir, armedFilename(conversationID))
-	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	cur, err := loadArmedFileStrict(target)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
 	}
-	return nil
+	if cur.ConversationID != conversationID ||
+		cur.GoalID != goalID ||
+		cur.RunGen != runGen ||
+		subtle.ConstantTimeCompare([]byte(cur.RunToken), []byte(runToken)) != 1 {
+		return false, nil
+	}
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
 }
 
 // FindArmedSessionByGoalID searches <stateDir>/armed/ for a valid armed session matching goalID.
@@ -401,7 +607,8 @@ func FindArmedSessionByGoalID(stateDir, goalID string) (*ArmedSession, error) {
 	return nil, ErrNotFound
 }
 
-// RemoveArmedSessionByGoalID removes any armed session file referencing goalID.
+// RemoveArmedSessionByGoalID removes any armed session file referencing goalID under the
+// per-conversation lock after verifying full binding identity (goal_id, run_gen, run_token).
 func RemoveArmedSessionByGoalID(stateDir, goalID string) error {
 	sess, err := FindArmedSessionByGoalID(stateDir, goalID)
 	if err != nil {
@@ -410,11 +617,13 @@ func RemoveArmedSessionByGoalID(stateDir, goalID string) error {
 		}
 		return err
 	}
-	return RemoveArmedSession(stateDir, sess.ConversationID)
+	_, err = RemoveArmedSessionIfMatch(stateDir, sess.ConversationID, sess.GoalID, sess.RunGen, sess.RunToken)
+	return err
 }
 
 // CleanupStaleArmedSessions removes armed files in <stateDir>/armed/ whose referenced goal
-// is confirmed missing or no longer active (or whose run_gen no longer matches).
+// is confirmed missing or no longer active (or whose run_gen no longer matches), comparing
+// the stored binding under the per-conversation lock before removal.
 // Never removes files on transient storage/IO errors.
 func CleanupStaleArmedSessions(stateDir string) int {
 	trimmedDir := strings.TrimSpace(stateDir)
@@ -444,7 +653,7 @@ func CleanupStaleArmedSessions(stateDir string) int {
 			continue
 		}
 		if isArmedGoalConfirmedStale(sess) {
-			if rmErr := os.Remove(filePath); rmErr == nil {
+			if ok, rmErr := RemoveArmedSessionIfMatch(trimmedDir, sess.ConversationID, sess.GoalID, sess.RunGen, sess.RunToken); rmErr == nil && ok {
 				removed++
 			}
 		}

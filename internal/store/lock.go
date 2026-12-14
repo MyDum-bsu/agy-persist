@@ -21,15 +21,16 @@ type WorkspaceLock struct {
 	cwd  string
 }
 
-// NormalizeWorkspacePath resolves symlinks (including via deepest existing ancestor) and cleans
-// path into a canonical path for locking, containment checks, and matching.
+// NormalizeWorkspacePath resolves symlinks and canonical filesystem case (including via deepest
+// existing ancestor, using F_GETPATH on macOS) into a canonical path for locking, containment,
+// and workspace matching.
 func NormalizeWorkspacePath(cwd string) (string, error) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", fmt.Errorf("abs cwd: %w", err)
 	}
 	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	if resolved, err := canonicalizeExistingPath(abs); err == nil {
 		return filepath.Clean(resolved), nil
 	}
 	cur := abs
@@ -41,7 +42,7 @@ func NormalizeWorkspacePath(cwd string) (string, error) {
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, err := canonicalizeExistingPath(cur); err == nil {
 			parts := make([]string, 0, len(tail)+1)
 			parts = append(parts, resolved)
 			for i := len(tail) - 1; i >= 0; i-- {
@@ -52,30 +53,43 @@ func NormalizeWorkspacePath(cwd string) (string, error) {
 	}
 }
 
-// SameWorkspacePath returns true when two normalized workspace paths refer to the same directory
-// (case-insensitive on Windows, exact match on Unix).
-func SameWorkspacePath(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+func sameNormalizedPath(a, b string, caseInsensitive bool) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if caseInsensitive {
+		return strings.EqualFold(ca, cb)
 	}
-	return filepath.Clean(a) == filepath.Clean(b)
+	return ca == cb
 }
 
-// PathWithinDir returns true when targetPath is equal to or inside dirPath after canonicalization.
-// Fails closed (returns true) if either path cannot be normalized.
-func PathWithinDir(targetPath, dirPath string) bool {
-	normTarget, err1 := NormalizeWorkspacePath(targetPath)
-	normDir, err2 := NormalizeWorkspacePath(dirPath)
-	if err1 != nil || err2 != nil {
-		return true
+// SameWorkspacePath returns true when two workspace paths refer to the same filesystem object
+// (via OS filesystem identity when both exist, falling back to canonicalized case-aware comparison).
+func SameWorkspacePath(a, b string) bool {
+	if ia, ea := os.Stat(a); ea == nil {
+		if ib, eb := os.Stat(b); eb == nil {
+			return os.SameFile(ia, ib)
+		}
 	}
+	na, ea := NormalizeWorkspacePath(a)
+	if ea != nil {
+		na = filepath.Clean(a)
+	}
+	nb, eb := NormalizeWorkspacePath(b)
+	if eb != nil {
+		nb = filepath.Clean(b)
+	}
+	caseInsensitive := runtime.GOOS == "windows" || isPathCaseInsensitive(na) || isPathCaseInsensitive(nb)
+	return sameNormalizedPath(na, nb, caseInsensitive)
+}
+
+func pathWithinNormalizedDir(normTarget, normDir string, caseInsensitive bool) bool {
 	volTarget := filepath.VolumeName(normTarget)
 	volDir := filepath.VolumeName(normDir)
 	if (volTarget != "" || volDir != "") && !strings.EqualFold(volTarget, volDir) {
 		return false
 	}
 	cmpDir, cmpTarget := normDir, normTarget
-	if runtime.GOOS == "windows" {
+	if caseInsensitive {
 		cmpDir = strings.ToLower(cmpDir)
 		cmpTarget = strings.ToLower(cmpTarget)
 	}
@@ -84,6 +98,43 @@ func PathWithinDir(targetPath, dirPath string) bool {
 		return true
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// PathWithinDir returns true when targetPath is equal to or inside dirPath after canonicalization
+// and filesystem-identity ancestor inspection (preventing case-insensitive or alias bypasses).
+// Fails closed (returns true) if either path cannot be normalized.
+func PathWithinDir(targetPath, dirPath string) bool {
+	normTarget, err1 := NormalizeWorkspacePath(targetPath)
+	normDir, err2 := NormalizeWorkspacePath(dirPath)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	// Primary check: walk targetPath ancestors comparing real OS filesystem identity (dev, ino / vol, file index).
+	if dirInfo, err := os.Stat(normDir); err == nil {
+		cur := normTarget
+		for {
+			if curInfo, cErr := os.Stat(cur); cErr == nil && os.SameFile(curInfo, dirInfo) {
+				return true
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	caseInsensitive := runtime.GOOS == "windows" || isPathCaseInsensitive(normDir) || isPathCaseInsensitive(normTarget)
+	return pathWithinNormalizedDir(normTarget, normDir, caseInsensitive)
+}
+
+func workspaceLockKey(normCwd string) string {
+	if idKey, ok := workspaceIdentityKey(normCwd); ok {
+		return idKey
+	}
+	if runtime.GOOS == "windows" || isPathCaseInsensitive(normCwd) {
+		return strings.ToLower(normCwd)
+	}
+	return normCwd
 }
 
 // AcquireWorkspaceLock acquires a non-blocking exclusive lock stored under the absolute private
@@ -121,10 +172,7 @@ func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 		return nil, fmt.Errorf("validate locks dir: %w", err)
 	}
 
-	hashInput := normCwd
-	if runtime.GOOS == "windows" {
-		hashInput = strings.ToLower(normCwd)
-	}
+	hashInput := workspaceLockKey(normCwd)
 	sum := sha256.Sum256([]byte(hashInput))
 	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
 

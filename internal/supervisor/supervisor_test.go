@@ -3,7 +3,6 @@ package supervisor
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -256,14 +255,20 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 		}
 	}
 
-	// 2. Real-time streaming observer fires BEFORE EOF on an active io.Pipe and strips ANSI/OSC injection!
+	// 2. Real-time streaming observer with ACTUAL agy stream-json schema:
+	//    - No duplicate ACTIVE+DONE tool spam
+	//    - Rich tool_name + tool_info.parameters + tool_info.output exit code & failure tail
+	//    - Crisp assistant text + muted telemetry footer (no blank `● agent_response`)
+	//    - Noisy zero-duration user_input / system_message skipped
+	//    - 100% ANSI/OSC/C1 escape sanitization on untrusted model & tool fields!
+	cwd := "/tmp/demo-project"
 	pr, pw := io.Pipe()
 	var (
 		mu       sync.Mutex
 		emitted  []string
 		firstHit = make(chan struct{}, 1)
 	)
-	obs := newWaveProgressObserver(1, func(line string) {
+	obs := newWaveProgressObserver(1, cwd, false, func(line string) {
 		mu.Lock()
 		emitted = append(emitted, line)
 		mu.Unlock()
@@ -279,9 +284,14 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 		done <- err
 	}()
 
-	// Emit step 14 with injected ANSI/OSC in step_type -> MUST fire immediately before pipe closes!
-	step14 := `{"event":"step_update","step_update":{"step_index":14,"state":"DONE","step_type":"run_command\u001b[31m\u001b]7501;state=error\u001b\\","duration_seconds":2.1,"usage":{"input_tokens":1200,"cache_read_tokens":45000,"output_tokens":2000,"total_tokens":48200}}}` + "\n"
-	if _, err := io.WriteString(pw, step14); err != nil {
+	// Noisy 0s internal events MUST be suppressed.
+	noisy := `{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"user_input","duration_seconds":0}}` + "\n" +
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"system_message","duration_seconds":0}}` + "\n"
+
+	// Step 3: ACTIVE + DONE run_command (success) with injected ANSI/OSC in CommandLine -> printed ONCE on DONE!
+	step3Active := `{"event":"step_update","step_update":{"conversation_id":"conv-live","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo \u001b[31mhello-probe\u001b]7501;state=error\u001b\\"}}}}` + "\n"
+	step3Done := `{"event":"step_update","step_update":{"conversation_id":"conv-live","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.434,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo \u001b[31mhello-probe\u001b]7501;state=error\u001b\\"},"output":"Command exited with code 0.\n\nCommand output:\nhello-probe\r\n"}}}` + "\n"
+	if _, err := io.WriteString(pw, noisy+step3Active+step3Done); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -290,12 +300,29 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 		t.Fatalf("observer did not fire in real time before stream EOF")
 	}
 
-	// Emit step 15 with malicious ANSI/OSC + >120 char text_delta across two chunks!
-	longClean := strings.Repeat("A", 140)
-	step15a := fmt.Sprintf(`{"event":"step_update","step_update":{"step_index":15,"state":"RUNNING","step_type":"assistant","text_delta":"\u001b]7501;state=error\u001b\\\u001b[31mFixed bug: %s"}}`, longClean[:70]) + "\n"
-	step15b := fmt.Sprintf(`{"event":"step_update","step_update":{"step_index":15,"state":"DONE","step_type":"assistant","duration_seconds":0.8,"text_delta":"%s\u0000\u007f\u009b2J"}}`, longClean[70:]) + "\n"
+	// Step 4: ACTIVE + DONE failing run_command -> exit 1 + 1 indented sanitized error tail line!
+	step4 := `{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"go test ./..."}}}}` + "\n" +
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.62,"tool_info":{"name":"run_command","parameters":{"CommandLine":"go test ./..."},"output":"Command exited with code 1.\n\nCommand output:\n--- FAIL: TestAuth (0.01s)\n    \u001b[31mauth_test.go:42: expected 401\u001b[0m\u001b]0;pwn\u0007\n"}}}` + "\n"
+
+	// Step 5: read_file with line range inside cwd -> relative path + :start-end.
+	step5 := `{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"/tmp/demo-project/internal/auth/handler.go","StartLine":10,"EndLine":45}}}}` + "\n" +
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"view_file","duration_seconds":0.11,"tool_info":{"name":"view_file","parameters":{"AbsolutePath":"/tmp/demo-project/internal/auth/handler.go","StartLine":10,"EndLine":45}}}}` + "\n"
+
+	// Step 6: edit tool (`replace_file_content`).
+	step6 := `{"event":"step_update","step_update":{"step_index":6,"state":"DONE","step_type":"tool","tool_name":"replace_file_content","duration_seconds":0.24,"tool_info":{"name":"replace_file_content","parameters":{"TargetFile":"/tmp/demo-project/internal/auth/handler.go"}}}}` + "\n"
+
+	// Step 7: search tool (`grep_search`).
+	step7 := `{"event":"step_update","step_update":{"step_index":7,"state":"DONE","step_type":"tool","tool_name":"grep_search","duration_seconds":0.09,"tool_info":{"name":"grep_search","parameters":{"Query":"ValidateToken","SearchPath":"/tmp/demo-project/internal/auth"}}}}` + "\n"
+
+	// Step 8: MCP/other tool (`persist_status`).
+	step8 := `{"event":"step_update","step_update":{"step_index":8,"state":"DONE","step_type":"tool","tool_name":"persist_status","duration_seconds":0.18,"tool_info":{"name":"persist_status","parameters":{"goal_id":"g-20261214-abc"}}}}` + "\n"
+
+	// Step 9: agent_response with multi-chunk sanitized text_delta + usage -> text + compact telemetry footer!
+	step9a := `{"event":"step_update","step_update":{"step_index":9,"state":"ACTIVE","step_type":"agent_response","text_delta":"\u001b]7501;state=error\u001b\\\u001b[31mFixed auth bug in handler.go.\n"}}` + "\n"
+	step9b := `{"event":"step_update","step_update":{"step_index":9,"state":"DONE","step_type":"agent_response","text_delta":"All tests now pass.\u0000\u007f\u009b2J\n","duration_seconds":1.967,"usage":{"input_tokens":2313,"output_tokens":17,"thinking_tokens":15,"cache_read_tokens":10781,"total_tokens":2330}}}` + "\n"
+
 	resultLine := `{"event":"result","result":{"conversation_id":"conv-live","status":"SUCCESS","num_turns":2,"finished_reason":"NO_TOOL_CALL"}}` + "\n"
-	_, _ = io.WriteString(pw, step15a+step15b+resultLine)
+	_, _ = io.WriteString(pw, step4+step5+step6+step7+step8+step9a+step9b+resultLine)
 	_ = pw.Close()
 
 	if err := <-done; err != nil {
@@ -307,28 +334,93 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 	linesCopy := append([]string(nil), emitted...)
 	mu.Unlock()
 
-	if !strings.Contains(joined, "[W1 · step 14 · 97.4% cache · 48.2k tok] ● run_command (2.1s)") {
-		t.Fatalf("expected formatted step 14 progress line, got:\n%s", joined)
-	}
+	// Security invariant: ZERO raw escape/control bytes in non-TTY output!
 	if strings.Contains(joined, "\x1b") || strings.Contains(joined, "7501") || strings.Contains(joined, "\x00") || strings.Contains(joined, "\x7f") {
 		t.Fatalf("SECURITY BREACH: raw escape/control bytes leaked into progress output:\n%q", joined)
 	}
-	foundSnippet := false
-	for _, l := range linesCopy {
-		if strings.HasPrefix(l, "[W1 · step 15] › ") {
-			foundSnippet = true
-			snippetBody := strings.TrimPrefix(l, "[W1 · step 15] › ")
-			if len([]rune(snippetBody)) > maxSnippetRunes {
-				t.Fatalf("assistant snippet exceeded 120 chars (%d): %q", len([]rune(snippetBody)), snippetBody)
-			}
-			if !strings.HasSuffix(snippetBody, "...") || !strings.HasPrefix(snippetBody, "Fixed bug:") {
-				t.Fatalf("unexpected truncated snippet: %q", snippetBody)
-			}
+	// No noisy user_input/system_message or blank agent_response!
+	for _, banned := range []string{"user_input", "system_message", "● tool", "● agent_response"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("found unwanted noisy/blank output %q in:\n%s", banned, joined)
 		}
 	}
-	if !foundSnippet {
-		t.Fatalf("expected truncated sanitized assistant snippet for step 15, got:\n%s", joined)
+	// No duplicate ACTIVE+DONE lines for step 3 (echo hello-probe) or step 4 (go test) or step 5 (view_file)!
+	if cnt := strings.Count(joined, "echo hello-probe"); cnt != 1 {
+		t.Fatalf("expected 'echo hello-probe' to appear ONCE (no ACTIVE+DONE duplicate), got %d in:\n%s", cnt, joined)
 	}
+	if cnt := strings.Count(joined, "go test ./..."); cnt != 1 {
+		t.Fatalf("expected 'go test ./...' to appear ONCE, got %d in:\n%s", cnt, joined)
+	}
+	if cnt := strings.Count(joined, "internal/auth/handler.go:10-45"); cnt != 1 {
+		t.Fatalf("expected 'internal/auth/handler.go:10-45' to appear ONCE, got %d in:\n%s", cnt, joined)
+	}
+
+	for _, want := range []string{
+		"● run  echo hello-probe  → ✓ exit 0 (0.4s)",
+		"● run  go test ./...  → ✗ exit 1 (1.6s)",
+		"  ↳ --- FAIL: TestAuth (0.01s) | auth_test.go:42: expected 401",
+		"● read internal/auth/handler.go:10-45 (0.1s)",
+		"● edit internal/auth/handler.go (0.2s)",
+		"● search ValidateToken in internal/auth (0.1s)",
+		"● persist_status g-20261214-abc (0.2s)",
+		"› Fixed auth bug in handler.go.",
+		"  All tests now pass.",
+		"  ↳ W1 · step 9 · 82.3% cache · 2.3k tok · 2.0s",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected progress line %q in output:\n%s", want, joined)
+		}
+	}
+
+	// Verify long assistant text is capped cleanly at <= 3 lines and <= 300 runes.
+	var capLines []string
+	capObs := newWaveProgressObserver(1, cwd, false, func(line string) { capLines = append(capLines, line) })
+	longResp := strings.Repeat("word ", 90)
+	capObs.Observe(StreamEvent{
+		Event: "step_update",
+		StepUpdate: &StepUpdateEvent{
+			StepIndex:       10,
+			State:           "DONE",
+			StepType:        "agent_response",
+			TextDelta:       longResp,
+			DurationSeconds: 1.0,
+		},
+	}, StreamSummary{})
+	if len(capLines) != 1 || !strings.HasPrefix(capLines[0], "› ") || !strings.HasSuffix(capLines[0], "...") {
+		t.Fatalf("expected single capped truncated assistant line, got %+v", capLines)
+	}
+	if gotRunes := len([]rune(strings.TrimPrefix(capLines[0], "› "))); gotRunes > maxAssistantRunes {
+		t.Fatalf("assistant text exceeded %d runes (%d): %q", maxAssistantRunes, gotRunes, capLines[0])
+	}
+
+	// Verify TTY mode applies ANSI styling ONLY when isTTY=true while still stripping untrusted model escapes!
+	var ttyLines []string
+	ttyObs := newWaveProgressObserver(1, cwd, true, func(line string) { ttyLines = append(ttyLines, line) })
+	ttyObs.Observe(StreamEvent{
+		Event: "step_update",
+		StepUpdate: &StepUpdateEvent{
+			StepIndex:       11,
+			State:           "DONE",
+			StepType:        "tool",
+			ToolName:        "run_command",
+			DurationSeconds: 0.5,
+			ToolInfo: &ToolInfoPayload{
+				Name:       "run_command",
+				Parameters: map[string]any{"CommandLine": "echo \x1b]7501;state=error\x1b\\ok"},
+				Output:     "Command exited with code 0.\n\nCommand output:\nok\n",
+			},
+		},
+	}, StreamSummary{})
+	if len(ttyLines) != 1 {
+		t.Fatalf("expected 1 TTY line, got %+v", ttyLines)
+	}
+	if !strings.Contains(ttyLines[0], ansiCyan) || !strings.Contains(ttyLines[0], ansiGreen) {
+		t.Fatalf("expected ANSI cyan/green styling when isTTY=true, got %q", ttyLines[0])
+	}
+	if strings.Contains(ttyLines[0], "7501") {
+		t.Fatalf("SECURITY BREACH: untrusted OSC 7501 survived into TTY output: %q", ttyLines[0])
+	}
+	_ = linesCopy
 
 	// 3. Verify OSC 7501 helper emits ONLY when EnableOSC=true and respects state mapping.
 	var oscBuf bytes.Buffer

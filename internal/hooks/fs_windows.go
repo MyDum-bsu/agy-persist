@@ -17,6 +17,5 @@ func openExclusivePrivateFile(path string) (*os.File, error) {
 }
 
 func chmodPrivateFile(f *os.File) error {
-	_ = f
-	return nil
+	return store.ApplyPrivateFileACL(f)
 }

@@ -2,6 +2,9 @@ package supervisor
 
 import (
 	"fmt"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -10,9 +13,25 @@ import (
 )
 
 const (
-	maxSnippetRunes    = 120
-	maxBufferedStepLen = 4096
+	maxCommandRunes      = 100
+	maxErrorTailRunes    = 140
+	maxSearchQueryRunes  = 60
+	maxDisplayPathRunes  = 90
+	maxGenericArgRunes   = 80
+	maxAssistantRunes    = 300
+	maxAssistantLines    = 3
+	maxBufferedStepLen   = 4096
+	maxBufferedOutputLen = 16384
+
+	ansiReset  = "\x1b[0m"
+	ansiDim    = "\x1b[2m"
+	ansiCyan   = "\x1b[36m"
+	ansiGreen  = "\x1b[32m"
+	ansiRed    = "\x1b[31m"
+	ansiDimRed = "\x1b[2;31m"
 )
+
+var commandExitCodeRE = regexp.MustCompile(`(?i)(?:(?:command\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)\s*[:=]?)\s*(-?\d+)`)
 
 // SanitizeTerminalText strips ANSI/OSC/CSI/DCS/APC/PM/SOS escape sequences and all ASCII C0
 // (\x00-\x1f), DEL (\x7f), and C1 (\x80-\x9f) control characters so untrusted model output,
@@ -165,6 +184,58 @@ func TruncateSanitized(s string, maxRunes int) string {
 	return string(runes[:maxRunes-3]) + "..."
 }
 
+// formatSanitizedMultiline preserves up to maxLines crisp non-empty lines capped at maxTotalRunes,
+// passing every line through SanitizeTerminalText so zero escape/control bytes can ever leak.
+func formatSanitizedMultiline(raw string, maxLines, maxTotalRunes int) []string {
+	if raw == "" || maxLines <= 0 || maxTotalRunes <= 0 {
+		return nil
+	}
+	// Strip escape sequences BEFORE splitting on newlines so multiline OSC/DCS payloads cannot sneak through.
+	normalized := strings.ReplaceAll(stripEscapeSequences(raw), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	rawLines := strings.Split(normalized, "\n")
+
+	var out []string
+	usedRunes := 0
+	truncated := false
+	for _, rl := range rawLines {
+		clean := SanitizeTerminalText(rl)
+		if clean == "" {
+			continue
+		}
+		if len(out) >= maxLines {
+			truncated = true
+			break
+		}
+		rem := maxTotalRunes - usedRunes
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		rc := utf8.RuneCountInString(clean)
+		if rc > rem {
+			out = append(out, TruncateSanitized(clean, rem))
+			usedRunes = maxTotalRunes
+			truncated = false // already ends with "..."
+			break
+		}
+		out = append(out, clean)
+		usedRunes += rc
+	}
+	if truncated && len(out) > 0 {
+		last := out[len(out)-1]
+		if !strings.HasSuffix(last, "...") {
+			lastRunes := []rune(last)
+			if usedRunes+3 <= maxTotalRunes {
+				out[len(out)-1] = last + "..."
+			} else if len(lastRunes) > 3 {
+				out[len(out)-1] = string(lastRunes[:len(lastRunes)-3]) + "..."
+			}
+		}
+	}
+	return out
+}
+
 func formatCompactTokens(n int64) string {
 	if n >= 1_000_000 {
 		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
@@ -184,50 +255,411 @@ func isTerminalStepState(state string) bool {
 	}
 }
 
-type stepProgressState struct {
-	stepType       string
-	startedLogged  bool
-	finishedLogged bool
-	snippetLogged  bool
-	textBuf        strings.Builder
+func isErrorStepState(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "ERROR", "FAILED":
+		return true
+	default:
+		return false
+	}
 }
 
-// waveProgressObserver translates real-time stream-json events into readable, non-spammy,
-// sanitized terminal progress lines.
+type stepProgressState struct {
+	stepType  string
+	toolName  string
+	params    map[string]any
+	output    string
+	duration  float64
+	usage     store.TokenUsage
+	rendered  bool
+	textBuf   strings.Builder
+	lastState string
+}
+
+// waveProgressObserver translates real-time stream-json events into crisp, non-duplicate,
+// sanitized terminal progress output (with tasteful ANSI styling ONLY when isTTY == true).
 type waveProgressObserver struct {
 	waveNum    int
+	cwd        string
+	isTTY      bool
 	emit       func(line string)
 	steps      map[int]*stepProgressState
-	activeStep int
 	anySnippet bool
 }
 
-func newWaveProgressObserver(waveNum int, emit func(line string)) *waveProgressObserver {
+func newWaveProgressObserver(waveNum int, cwd string, isTTY bool, emit func(line string)) *waveProgressObserver {
+	normCwd := ""
+	if strings.TrimSpace(cwd) != "" {
+		if n, err := store.NormalizeWorkspacePath(cwd); err == nil {
+			normCwd = n
+		} else {
+			normCwd = filepath.Clean(cwd)
+		}
+	}
 	return &waveProgressObserver{
 		waveNum: waveNum,
+		cwd:     normCwd,
+		isTTY:   isTTY,
 		emit:    emit,
 		steps:   make(map[int]*stepProgressState),
 	}
 }
 
-func (o *waveProgressObserver) formatStepHeader(stepIdx int, sum StreamSummary) string {
-	cachePct := store.CacheHitPct(sum.Usage.InputTokens, sum.Usage.CacheReadTokens)
-	tokStr := formatCompactTokens(sum.EffectiveTokens)
-	return fmt.Sprintf("[W%d · step %d · %.1f%% cache · %s tok]", o.waveNum, stepIdx, cachePct, tokStr)
+func (o *waveProgressObserver) style(code, s string) string {
+	if !o.isTTY || s == "" {
+		return s
+	}
+	return code + s + ansiReset
 }
 
-func (o *waveProgressObserver) flushStepSnippet(stepIdx int) {
-	st, ok := o.steps[stepIdx]
-	if !ok || st.snippetLogged || st.textBuf.Len() == 0 {
+func (o *waveProgressObserver) formatDuration(sec float64) string {
+	if sec <= 0 {
+		return ""
+	}
+	return o.style(ansiDim, fmt.Sprintf("(%.1fs)", sec))
+}
+
+func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	cleanP := filepath.Clean(p)
+	if o.cwd != "" && filepath.IsAbs(cleanP) {
+		if rel, err := filepath.Rel(o.cwd, cleanP); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if rel == "." {
+				return "."
+			}
+			return TruncateSanitized(filepath.ToSlash(rel), maxDisplayPathRunes)
+		}
+		if normP, err := store.NormalizeWorkspacePath(cleanP); err == nil {
+			if rel, err := filepath.Rel(o.cwd, normP); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if rel == "." {
+					return "."
+				}
+				return TruncateSanitized(filepath.ToSlash(rel), maxDisplayPathRunes)
+			}
+		}
+	}
+	if filepath.IsAbs(cleanP) {
+		base := filepath.Base(cleanP)
+		if base != "" && base != "." && base != string(filepath.Separator) {
+			return TruncateSanitized(base, maxDisplayPathRunes)
+		}
+	}
+	return TruncateSanitized(filepath.ToSlash(cleanP), maxDisplayPathRunes)
+}
+
+func paramString(params map[string]any, keys ...string) string {
+	if len(params) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := params[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case string:
+				if strings.TrimSpace(tv) != "" {
+					return tv
+				}
+			case float64:
+				return strconv.FormatInt(int64(tv), 10)
+			case int:
+				return strconv.Itoa(tv)
+			case int64:
+				return strconv.FormatInt(tv, 10)
+			case bool:
+				return strconv.FormatBool(tv)
+			}
+		}
+	}
+	return ""
+}
+
+func paramInt(params map[string]any, keys ...string) (int, bool) {
+	if len(params) == 0 {
+		return 0, false
+	}
+	for _, k := range keys {
+		if v, ok := params[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case float64:
+				return int(tv), true
+			case int:
+				return tv, true
+			case int64:
+				return int(tv), true
+			case string:
+				if n, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil {
+					return n, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func compactGenericArg(params map[string]any) string {
+	if len(params) == 0 {
+		return ""
+	}
+	preferred := []string{
+		"goal_id", "conversation_id", "query", "Query", "pattern", "Pattern",
+		"name", "Name", "path", "Path", "TargetFile", "AbsolutePath",
+		"url", "URL", "CommandLine", "command", "Action", "action", "id", "ID",
+	}
+	for _, k := range preferred {
+		if s := paramString(params, k); s != "" {
+			return TruncateSanitized(s, maxGenericArgRunes)
+		}
+	}
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if s := paramString(params, k); s != "" {
+			return TruncateSanitized(k+"="+s, maxGenericArgRunes)
+		}
+	}
+	return ""
+}
+
+func parseCommandExitCode(output string) (int, bool) {
+	if output == "" {
+		return 0, false
+	}
+	m := commandExitCodeRE.FindStringSubmatch(output)
+	if len(m) < 2 {
+		return 0, false
+	}
+	code, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func extractErrorTail(output string) string {
+	if strings.TrimSpace(output) == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(stripEscapeSequences(output), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	var meaningful []string
+	for _, l := range lines {
+		clean := SanitizeTerminalText(l)
+		if clean == "" {
+			continue
+		}
+		lower := strings.ToLower(clean)
+		if lower == "command output:" || lower == "output:" || lower == "stderr:" || lower == "stdout:" {
+			continue
+		}
+		if strings.HasPrefix(lower, "command exited with code ") && strings.HasSuffix(lower, ".") {
+			continue
+		}
+		meaningful = append(meaningful, clean)
+	}
+	if len(meaningful) == 0 {
+		return ""
+	}
+	// Take the last meaningful line (or last 2 short lines if very brief) for maximum diagnostic signal.
+	tail := meaningful[len(meaningful)-1]
+	if len(meaningful) >= 2 && utf8.RuneCountInString(tail) < 60 {
+		combined := meaningful[len(meaningful)-2] + " | " + tail
+		if utf8.RuneCountInString(combined) <= maxErrorTailRunes {
+			tail = combined
+		}
+	}
+	return TruncateSanitized(tail, maxErrorTailRunes)
+}
+
+func (o *waveProgressObserver) renderToolStep(st *stepProgressState) {
+	toolName := SanitizeTerminalText(st.toolName)
+	if toolName == "" {
+		toolName = SanitizeTerminalText(st.stepType)
+	}
+	if toolName == "" {
+		toolName = "tool"
+	}
+
+	durStr := o.formatDuration(st.duration)
+	stateFailed := isErrorStepState(st.lastState)
+	bullet := o.style(ansiDim, "●")
+
+	switch toolName {
+	case "run_command":
+		cmd := TruncateSanitized(paramString(st.params, "CommandLine", "command", "cmd", "Command"), maxCommandRunes)
+		exitCode, hasExit := parseCommandExitCode(st.output)
+		failed := stateFailed || (hasExit && exitCode != 0)
+		if !hasExit && !failed && strings.HasPrefix(strings.ToLower(strings.TrimSpace(st.output)), "error:") {
+			failed = true
+		}
+
+		var parts []string
+		parts = append(parts, bullet+" "+o.style(ansiCyan, "run"))
+		arrowPrefix := " → "
+		if cmd != "" {
+			parts[0] = parts[0] + "  " + cmd
+			arrowPrefix = "  → "
+		}
+		if hasExit {
+			if exitCode == 0 {
+				parts = append(parts, arrowPrefix+o.style(ansiGreen, "✓")+" exit 0")
+			} else {
+				parts = append(parts, arrowPrefix+o.style(ansiRed, fmt.Sprintf("✗ exit %d", exitCode)))
+			}
+		} else if failed {
+			parts = append(parts, arrowPrefix+o.style(ansiRed, "✗ failed"))
+		}
+		if durStr != "" {
+			parts = append(parts, " "+durStr)
+		}
+		o.emit(strings.Join(parts, ""))
+
+		if failed {
+			if tail := extractErrorTail(st.output); tail != "" {
+				o.emit(o.style(ansiDimRed, "  ↳ "+tail))
+			}
+		}
+
+	case "view_file", "read_file":
+		target := o.formatDisplayPath(paramString(st.params, "AbsolutePath", "Path", "path", "file_path", "TargetFile"))
+		startLine, hasStart := paramInt(st.params, "StartLine", "start_line")
+		endLine, hasEnd := paramInt(st.params, "EndLine", "end_line")
+		if target != "" && hasStart && startLine > 0 {
+			if hasEnd && endLine >= startLine {
+				target = fmt.Sprintf("%s:%d-%d", target, startLine, endLine)
+			} else {
+				target = fmt.Sprintf("%s:%d", target, startLine)
+			}
+		}
+		line := bullet + " " + o.style(ansiCyan, "read")
+		if target != "" {
+			line += " " + target
+		}
+		if durStr != "" {
+			line += " " + durStr
+		}
+		o.emit(line)
+		if stateFailed {
+			if tail := extractErrorTail(st.output); tail != "" {
+				o.emit(o.style(ansiDimRed, "  ↳ "+tail))
+			}
+		}
+
+	case "replace_file_content", "multi_replace_file_content", "write_to_file", "write_file", "edit_file", "sed_file":
+		target := o.formatDisplayPath(paramString(st.params, "TargetFile", "Path", "path", "AbsolutePath", "file_path"))
+		line := bullet + " " + o.style(ansiCyan, "edit")
+		if target != "" {
+			line += " " + target
+		}
+		if durStr != "" {
+			line += " " + durStr
+		}
+		o.emit(line)
+		if stateFailed {
+			if tail := extractErrorTail(st.output); tail != "" {
+				o.emit(o.style(ansiDimRed, "  ↳ "+tail))
+			}
+		}
+
+	case "grep_search", "find_by_name", "list_dir":
+		query := TruncateSanitized(paramString(st.params, "Query", "Pattern", "query", "pattern"), maxSearchQueryRunes)
+		searchPath := o.formatDisplayPath(paramString(st.params, "SearchPath", "SearchDirectory", "DirectoryPath", "Path", "path", "dir"))
+		line := bullet + " " + o.style(ansiCyan, "search")
+		switch {
+		case query != "" && searchPath != "":
+			line += " " + query + " in " + searchPath
+		case query != "":
+			line += " " + query
+		case searchPath != "":
+			line += " " + searchPath
+		}
+		if durStr != "" {
+			line += " " + durStr
+		}
+		o.emit(line)
+		if stateFailed {
+			if tail := extractErrorTail(st.output); tail != "" {
+				o.emit(o.style(ansiDimRed, "  ↳ "+tail))
+			}
+		}
+
+	default:
+		arg := compactGenericArg(st.params)
+		line := bullet + " " + o.style(ansiCyan, TruncateSanitized(toolName, 48))
+		if arg != "" {
+			line += " " + arg
+		}
+		if stateFailed {
+			line += " → " + o.style(ansiRed, "✗ failed")
+		}
+		if durStr != "" {
+			line += " " + durStr
+		}
+		o.emit(line)
+		if stateFailed {
+			if tail := extractErrorTail(st.output); tail != "" {
+				o.emit(o.style(ansiDimRed, "  ↳ "+tail))
+			}
+		}
+	}
+}
+
+func (o *waveProgressObserver) renderAssistantStep(stepIdx int, st *stepProgressState, sum StreamSummary) {
+	lines := formatSanitizedMultiline(st.textBuf.String(), maxAssistantLines, maxAssistantRunes)
+	hasStepUsage := hasUsage(st.usage)
+	if len(lines) == 0 && !hasStepUsage {
 		return
 	}
-	st.snippetLogged = true
-	snippet := TruncateSanitized(st.textBuf.String(), maxSnippetRunes)
-	if snippet == "" {
-		return
+	if len(lines) > 0 {
+		o.anySnippet = true
+		for i, l := range lines {
+			if i == 0 {
+				o.emit("› " + l)
+			} else {
+				o.emit("  " + l)
+			}
+		}
 	}
-	o.anySnippet = true
-	o.emit(fmt.Sprintf("[W%d · step %d] › %s", o.waveNum, stepIdx, snippet))
+
+	if hasStepUsage || hasUsage(sum.Usage) {
+		usage := sum.Usage
+		effTok := sum.EffectiveTokens
+		if !hasUsage(usage) {
+			usage = st.usage
+			effTok = EffectiveTokenCount(st.usage)
+		}
+		cachePct := store.CacheHitPct(usage.InputTokens, usage.CacheReadTokens)
+		tokStr := formatCompactTokens(effTok)
+		meta := fmt.Sprintf("  ↳ W%d · step %d · %.1f%% cache · %s tok", o.waveNum, stepIdx, cachePct, tokStr)
+		if st.duration > 0 {
+			meta += fmt.Sprintf(" · %.1fs", st.duration)
+		}
+		o.emit(o.style(ansiDim, meta))
+	}
+}
+
+func isNoisyInternalStep(stepType string, st *stepProgressState) bool {
+	switch strings.ToLower(strings.TrimSpace(stepType)) {
+	case "user_input", "system_message":
+		return st.duration <= 0 && !isErrorStepState(st.lastState)
+	default:
+		return false
+	}
+}
+
+func isAssistantStepType(stepType string) bool {
+	switch strings.ToLower(strings.TrimSpace(stepType)) {
+	case "agent_response", "assistant":
+		return true
+	default:
+		return false
+	}
 }
 
 func (o *waveProgressObserver) Observe(ev StreamEvent, sum StreamSummary) {
@@ -241,28 +673,43 @@ func (o *waveProgressObserver) Observe(ev StreamEvent, sum StreamSummary) {
 			return
 		}
 		idx := su.StepIndex
-		if o.activeStep > 0 && idx > o.activeStep {
-			o.flushStepSnippet(o.activeStep)
-		}
-		if idx > 0 {
-			o.activeStep = idx
-		}
-
 		st, ok := o.steps[idx]
 		if !ok {
 			st = &stepProgressState{}
 			o.steps[idx] = st
 		}
-
-		cleanType := SanitizeTerminalText(su.StepType)
-		if cleanType == "" {
-			cleanType = st.stepType
-		}
-		typeChanged := cleanType != "" && st.stepType != "" && cleanType != st.stepType
-		if cleanType != "" {
+		if cleanType := SanitizeTerminalText(su.StepType); cleanType != "" {
 			st.stepType = cleanType
 		}
-
+		if su.ToolName != "" {
+			st.toolName = su.ToolName
+		}
+		if su.ToolInfo != nil {
+			if su.ToolInfo.Name != "" && st.toolName == "" {
+				st.toolName = su.ToolInfo.Name
+			}
+			if len(su.ToolInfo.Parameters) > 0 {
+				if st.params == nil {
+					st.params = make(map[string]any, len(su.ToolInfo.Parameters))
+				}
+				for k, v := range su.ToolInfo.Parameters {
+					st.params[k] = v
+				}
+			}
+			if su.ToolInfo.Output != "" {
+				out := su.ToolInfo.Output
+				if len(out) > maxBufferedOutputLen {
+					out = out[len(out)-maxBufferedOutputLen:]
+				}
+				st.output = out
+			}
+		}
+		if su.DurationSeconds > st.duration {
+			st.duration = su.DurationSeconds
+		}
+		if hasUsage(su.Usage) {
+			st.usage = mergeUsage(st.usage, su.Usage)
+		}
 		if su.TextDelta != "" && st.textBuf.Len() < maxBufferedStepLen {
 			rem := maxBufferedStepLen - st.textBuf.Len()
 			if len(su.TextDelta) > rem {
@@ -271,43 +718,51 @@ func (o *waveProgressObserver) Observe(ev StreamEvent, sum StreamSummary) {
 				st.textBuf.WriteString(su.TextDelta)
 			}
 		}
+		st.lastState = su.State
 
-		terminal := isTerminalStepState(su.State)
-		label := st.stepType
-		if label == "" {
-			label = "step"
+		// Render each step cleanly ONCE on terminal state (DONE/ERROR/FAILED/etc.) — no ACTIVE+DONE duplicates!
+		if !isTerminalStepState(su.State) || st.rendered {
+			return
 		}
+		st.rendered = true
 
-		if terminal {
-			if !st.finishedLogged {
-				st.finishedLogged = true
-				st.startedLogged = true
-				hdr := o.formatStepHeader(idx, sum)
-				if su.DurationSeconds > 0 {
-					o.emit(fmt.Sprintf("%s ● %s (%.1fs)", hdr, label, su.DurationSeconds))
-				} else {
-					o.emit(fmt.Sprintf("%s ● %s", hdr, label))
-				}
-			}
-			o.flushStepSnippet(idx)
-		} else if (!st.startedLogged || typeChanged) && st.stepType != "" {
-			st.startedLogged = true
-			hdr := o.formatStepHeader(idx, sum)
-			if su.DurationSeconds > 0 {
-				o.emit(fmt.Sprintf("%s ● %s (%.1fs)", hdr, label, su.DurationSeconds))
-			} else {
-				o.emit(fmt.Sprintf("%s ● %s", hdr, label))
-			}
+		if isNoisyInternalStep(st.stepType, st) {
+			return
+		}
+		if isAssistantStepType(st.stepType) {
+			o.renderAssistantStep(idx, st, sum)
+			return
+		}
+		if strings.EqualFold(st.stepType, "tool") || st.toolName != "" || st.stepType != "" {
+			o.renderToolStep(st)
 		}
 
 	case "result":
-		if o.activeStep > 0 {
-			o.flushStepSnippet(o.activeStep)
+		// Flush any unrendered assistant text steps that never emitted a DONE state.
+		var idxs []int
+		for idx, st := range o.steps {
+			if !st.rendered && isAssistantStepType(st.stepType) && st.textBuf.Len() > 0 {
+				idxs = append(idxs, idx)
+			}
 		}
+		sort.Ints(idxs)
+		for _, idx := range idxs {
+			st := o.steps[idx]
+			st.rendered = true
+			o.renderAssistantStep(idx, st, sum)
+		}
+
 		if ev.Result != nil && !o.anySnippet && strings.TrimSpace(ev.Result.Response) != "" {
-			if snippet := TruncateSanitized(ev.Result.Response, maxSnippetRunes); snippet != "" {
+			lines := formatSanitizedMultiline(ev.Result.Response, maxAssistantLines, maxAssistantRunes)
+			if len(lines) > 0 {
 				o.anySnippet = true
-				o.emit(fmt.Sprintf("[W%d] › %s", o.waveNum, snippet))
+				for i, l := range lines {
+					if i == 0 {
+						o.emit("› " + l)
+					} else {
+						o.emit("  " + l)
+					}
+				}
 			}
 		}
 	}

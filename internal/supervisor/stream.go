@@ -33,12 +33,21 @@ type InitPayload struct {
 	PermissionMode string `json:"permission_mode"`
 }
 
+// ToolInfoPayload matches step_update.tool_info in `agy -p --output-format stream-json`.
+type ToolInfoPayload struct {
+	Name       string         `json:"name"`
+	Parameters map[string]any `json:"parameters,omitempty"`
+	Output     string         `json:"output,omitempty"`
+}
+
 // StepUpdateEvent matches the step_update event payload.
 type StepUpdateEvent struct {
 	ConversationID  string           `json:"conversation_id"`
 	StepIndex       int              `json:"step_index"`
 	State           string           `json:"state"`
 	StepType        string           `json:"step_type"`
+	ToolName        string           `json:"tool_name,omitempty"`
+	ToolInfo        *ToolInfoPayload `json:"tool_info,omitempty"`
 	TextDelta       string           `json:"text_delta"`
 	DurationSeconds float64          `json:"duration_seconds"`
 	Usage           store.TokenUsage `json:"usage"`

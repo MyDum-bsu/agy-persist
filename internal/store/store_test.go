@@ -1464,3 +1464,286 @@ func TestCrossPlatformProcessIdentityAndWorkspaceLock(t *testing.T) {
 	}
 	_ = lock2.Release()
 }
+
+func TestV02R2RemoveArmedSessionIfMatchProtectsNewerBinding(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	dbPath := filepath.Join(stateDir, "ledger.db")
+	cwd := t.TempDir()
+
+	if _, err := SaveArmedSession(stateDir, ArmedSession{
+		GoalID:         "g-old",
+		RunToken:       "tok-old-111",
+		RunGen:         1,
+		Wave:           1,
+		DBPath:         dbPath,
+		ConversationID: "conv-match",
+		Cwd:            cwd,
+		Mode:           ModeInSession,
+	}); err != nil {
+		t.Fatalf("SaveArmedSession old: %v", err)
+	}
+	// Replace with newer binding for the same conversation.
+	if _, err := SaveArmedSession(stateDir, ArmedSession{
+		GoalID:         "g-new",
+		RunToken:       "tok-new-222",
+		RunGen:         2,
+		Wave:           1,
+		DBPath:         dbPath,
+		ConversationID: "conv-match",
+		Cwd:            cwd,
+		Mode:           ModeInSession,
+	}); err != nil {
+		t.Fatalf("SaveArmedSession new: %v", err)
+	}
+
+	// Late stale removals (wrong goal, wrong gen, or wrong token) MUST NOT remove the newer binding!
+	for _, tc := range []struct {
+		name   string
+		goalID string
+		runGen int64
+		token  string
+	}{
+		{"old_goal_and_gen_and_token", "g-old", 1, "tok-old-111"},
+		{"mismatched_goal", "g-other", 2, "tok-new-222"},
+		{"mismatched_gen", "g-new", 1, "tok-new-222"},
+		{"mismatched_token", "g-new", 2, "tok-wrong"},
+	} {
+		removed, err := RemoveArmedSessionIfMatch(stateDir, "conv-match", tc.goalID, tc.runGen, tc.token)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if removed {
+			t.Fatalf("%s: stale RemoveArmedSessionIfMatch MUST NOT unlink newer armed binding", tc.name)
+		}
+		got, err := LoadArmedSession(stateDir, "conv-match")
+		if err != nil || got.GoalID != "g-new" || got.RunToken != "tok-new-222" {
+			t.Fatalf("%s: newer armed binding was corrupted/lost: got=%+v err=%v", tc.name, got, err)
+		}
+	}
+
+	// Exact match removes cleanly.
+	removed, err := RemoveArmedSessionIfMatch(stateDir, "conv-match", "g-new", 2, "tok-new-222")
+	if err != nil || !removed {
+		t.Fatalf("expected exact RemoveArmedSessionIfMatch to succeed, removed=%v err=%v", removed, err)
+	}
+	if _, err := LoadArmedSession(stateDir, "conv-match"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after exact removal, got %v", err)
+	}
+}
+
+func TestV02R2ReadOnlyInspectionNeverMutatesZeroByteOrLegacyDB(t *testing.T) {
+	// 1. 0-byte private DB remains strictly 0 bytes with zero -wal/-shm sidecars.
+	stateDir := filepath.Join(t.TempDir(), "private-state")
+	if err := CreateMissingDirs0700(stateDir); err != nil {
+		t.Fatalf("CreateMissingDirs0700: %v", err)
+	}
+	zeroDB := filepath.Join(stateDir, "ledger.db")
+	f, err := openNoFollow(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("create 0-byte db: %v", err)
+	}
+	_ = chmodFile0600(f)
+	_ = f.Close()
+
+	st, err := OpenExistingForGoal(zeroDB, "")
+	if err != nil {
+		t.Fatalf("OpenExistingForGoal on 0-byte db failed: %v", err)
+	}
+	goals, err := st.ListGoals(20)
+	if err != nil || len(goals) != 0 {
+		st.Close()
+		t.Fatalf("expected empty goals on 0-byte db, got goals=%+v err=%v", goals, err)
+	}
+	if _, err := st.LatestGoal(); !errors.Is(err, ErrNotFound) {
+		st.Close()
+		t.Fatalf("expected ErrNotFound from LatestGoal on 0-byte db, got %v", err)
+	}
+	if _, err := st.GetGoal("g-none"); !errors.Is(err, ErrNotFound) {
+		st.Close()
+		t.Fatalf("expected ErrNotFound from GetGoal on 0-byte db, got %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close read-only 0-byte store: %v", err)
+	}
+
+	if _, err := OpenExistingForGoal(zeroDB, "g-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for specific goal on 0-byte db, got %v", err)
+	}
+	if _, err := OpenExistingReadOnly(zeroDB, "g-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound from OpenExistingReadOnly for specific goal on 0-byte db, got %v", err)
+	}
+
+	info, err := os.Stat(zeroDB)
+	if err != nil {
+		t.Fatalf("stat zeroDB: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("P1 REGRESSION: read-only inspection grew 0-byte DB to %d bytes!", info.Size())
+	}
+	for _, sc := range []string{zeroDB + "-wal", zeroDB + "-shm", zeroDB + "-journal"} {
+		if _, err := os.Lstat(sc); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("P1 REGRESSION: read-only inspection created sidecar %s (err=%v)", sc, err)
+		}
+	}
+
+	// 2. Legacy v1 schema DB can be inspected read-only WITHOUT migrating the source DB on disk!
+	legacyDir := filepath.Join(t.TempDir(), "legacy-state")
+	if err := CreateMissingDirs0700(legacyDir); err != nil {
+		t.Fatalf("CreateMissingDirs0700 legacy: %v", err)
+	}
+	legacyDB := filepath.Join(legacyDir, "ledger.db")
+	lf, err := openNoFollow(legacyDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("create legacy db: %v", err)
+	}
+	_ = chmodFile0600(lf)
+	_ = lf.Close()
+
+	rawDB, err := sql.Open("sqlite", sqliteDSN(legacyDB, false))
+	if err != nil {
+		t.Fatalf("open raw legacy db: %v", err)
+	}
+	if _, err := rawDB.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(migrations[0].sql); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO schema_migrations(version, name, applied_at) VALUES(1, 'init_goals_waves_events', '2026-01-01T00:00:00Z')`); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	extCwd := t.TempDir()
+	if _, err := rawDB.Exec(`INSERT INTO goals(id, name, objective, cwd, verify_cmd, deliverables_json, created_at, updated_at) VALUES('g-v1', 'v1-goal', 'legacy objective', ?, 'exit 0', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, extCwd); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	roLegacy, err := OpenExistingForGoal(legacyDB, "g-v1")
+	if err != nil {
+		t.Fatalf("OpenExistingForGoal on legacy v1 DB failed: %v", err)
+	}
+	gotLegacy, err := roLegacy.GetGoal("g-v1")
+	_ = roLegacy.Close()
+	if err != nil || gotLegacy.ID != "g-v1" || gotLegacy.Name != "v1-goal" {
+		t.Fatalf("expected legacy v1 goal g-v1, got=%+v err=%v", gotLegacy, err)
+	}
+	// Verify source legacyDB was NEVER migrated past v1 on disk!
+	checkRaw, err := sql.Open("sqlite", sqliteReadOnlyDSN(legacyDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var maxVer int
+	if err := checkRaw.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); err != nil {
+		checkRaw.Close()
+		t.Fatal(err)
+	}
+	_ = checkRaw.Close()
+	if maxVer != 1 {
+		t.Fatalf("P1 REGRESSION: read-only OpenExistingForGoal migrated legacy DB on disk to version %d (want 1)", maxVer)
+	}
+
+	// 3. WAL-aware read-only inspection sees uncheckpointed WAL frames without mutating source dir.
+	walDir := filepath.Join(t.TempDir(), "wal-state")
+	walDB := filepath.Join(walDir, "ledger.db")
+	wSt, err := Open(walDB)
+	if err != nil {
+		t.Fatalf("Open walDB: %v", err)
+	}
+	defer wSt.Close()
+	_, _ = wSt.db.Exec("PRAGMA wal_autocheckpoint=0;")
+	walGoal, err := wSt.CreateGoal(CreateGoalParams{
+		Name:      "uncheckpointed-wal",
+		Objective: "visible via read-only WAL snapshot",
+		Cwd:       t.TempDir(),
+		VerifyCmd: "exit 0",
+	})
+	if err != nil {
+		t.Fatalf("CreateGoal in walDB: %v", err)
+	}
+	roWal, err := OpenExistingForGoal(walDB, walGoal.ID)
+	if err != nil {
+		t.Fatalf("OpenExistingForGoal on active WAL DB failed: %v", err)
+	}
+	gotWal, err := roWal.GetGoal(walGoal.ID)
+	_ = roWal.Close()
+	if err != nil || gotWal.ID != walGoal.ID {
+		t.Fatalf("expected WAL-aware read-only store to read uncheckpointed goal %s, got=%+v err=%v", walGoal.ID, gotWal, err)
+	}
+}
+
+func TestV02R2WorkspaceIdentityCanonicalizationAndCasePolicy(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	// 1. Filesystem identity lock keying & containment across symlink alias.
+	base := t.TempDir()
+	realWS := filepath.Join(base, "real-ws")
+	if err := os.MkdirAll(realWS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasWS := filepath.Join(base, "alias-ws")
+	if err := os.Symlink(realWS, aliasWS); err == nil {
+		idReal, ok1 := workspaceIdentityKey(realWS)
+		idAlias, ok2 := workspaceIdentityKey(aliasWS)
+		if !ok1 || !ok2 || idReal != idAlias {
+			t.Fatalf("expected identical workspaceIdentityKey across alias: real=(%q,%v) alias=(%q,%v)", idReal, ok1, idAlias, ok2)
+		}
+		if !SameWorkspacePath(realWS, aliasWS) {
+			t.Fatalf("expected SameWorkspacePath(realWS, aliasWS) == true")
+		}
+		if !PathWithinDir(filepath.Join(aliasWS, "sub", "ledger.db"), realWS) {
+			t.Fatalf("expected non-existent leaf inside aliasWS to be detected within realWS")
+		}
+		lock, err := AcquireWorkspaceLock(realWS)
+		if err != nil {
+			t.Fatalf("AcquireWorkspaceLock(realWS): %v", err)
+		}
+		defer lock.Release()
+		if _, err := AcquireWorkspaceLock(aliasWS); !errors.Is(err, ErrWorkspaceLocked) {
+			t.Fatalf("expected AcquireWorkspaceLock(aliasWS) to collide on same lock, got %v", err)
+		}
+	}
+
+	// 2. Case-insensitive path comparison & containment helper (macOS APFS/HFS+ and Windows semantics).
+	if !sameNormalizedPath("/tmp/Foo", "/tmp/foo", true) {
+		t.Fatalf("expected case-insensitive sameNormalizedPath(/tmp/Foo, /tmp/foo) == true")
+	}
+	if sameNormalizedPath("/tmp/Foo", "/tmp/foo", false) {
+		t.Fatalf("expected case-sensitive sameNormalizedPath(/tmp/Foo, /tmp/foo) == false")
+	}
+	if !pathWithinNormalizedDir("/tmp/FOO/sub/ledger.db", "/tmp/foo", true) {
+		t.Fatalf("expected /tmp/FOO/sub/ledger.db to be within /tmp/foo under case-insensitive policy")
+	}
+	if pathWithinNormalizedDir("/tmp/foobar/ledger.db", "/tmp/foo", true) {
+		t.Fatalf("expected sibling /tmp/foobar/ledger.db NOT to be within /tmp/foo")
+	}
+
+	// 3. Windows broad SID & access mask policy checks.
+	for _, sid := range []string{winSIDEveryone, winSIDAuthenticatedUsers, winSIDBuiltinUsers, winSIDAnonymousLogon, winSIDBuiltinGuests} {
+		if !isForbiddenWindowsBroadSID(sid) {
+			t.Fatalf("expected %s to be forbidden broad Windows SID", sid)
+		}
+	}
+	for _, safeSID := range []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-21-12345-67890-1001"} {
+		if isForbiddenWindowsBroadSID(safeSID) {
+			t.Fatalf("expected %s NOT to be flagged as forbidden broad SID", safeSID)
+		}
+	}
+	// Under strictPrivate, even read-only mask (0x120089) is forbidden for broad SIDs.
+	if !isForbiddenWindowsAccessMask(0x00120089, true) {
+		t.Fatalf("expected read mask to be forbidden under strictPrivate=true")
+	}
+	// Under non-strict parent dir, read-only is allowed while write/modify is forbidden.
+	if isForbiddenWindowsAccessMask(0x00120089, false) {
+		t.Fatalf("expected read-only mask to be permitted for non-strict custom parent dir")
+	}
+	if !isForbiddenWindowsAccessMask(0x00000002, false) {
+		t.Fatalf("expected FILE_WRITE_DATA to be forbidden even for non-strict parent dir")
+	}
+	if !isUnsupportedWindowsAllowACEType(winACEAccessAllowedCallback) || isUnsupportedWindowsAllowACEType(winACEAccessAllowed) {
+		t.Fatalf("unexpected allow ACE type classification")
+	}
+}

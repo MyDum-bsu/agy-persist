@@ -167,7 +167,7 @@ build_from_source() {
   fi
 
   src_dir=""
-  if [ -f "./go.mod" ] && [ -f "./cmd/agy-persist/main.go" ] && [ -f "./plugin/plugin.json" ]; then
+  if [ -z "$VERSION" ] && [ -f "./go.mod" ] && [ -f "./cmd/agy-persist/main.go" ] && [ -f "./plugin/plugin.json" ]; then
     src_dir="$(pwd)"
     echo "[agy-persist] building from local checkout: ${src_dir}"
   else
@@ -234,13 +234,9 @@ else
       exit 1
     fi
   else
-    echo "[agy-persist] release download failed; attempting --from-source fallback..." >&2
-    if command -v go >/dev/null 2>&1; then
-      build_from_source "$TMP_DIR"
-    else
-      echo "error: failed to download release artifacts from ${BASE_URL} and 'go' is not installed for source fallback" >&2
-      exit 1
-    fi
+    echo "error: failed to download release artifacts from ${BASE_URL}" >&2
+    echo "hint: verify network connectivity and release tag, or re-run with --from-source explicitly to build locally with Go" >&2
+    exit 1
   fi
 fi
 

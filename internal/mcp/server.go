@@ -839,15 +839,15 @@ func openExistingValidatedStore(dbPath, goalID, explicitCwd string, forWrite, ch
 	if strings.TrimSpace(explicitCwd) != "" && store.PathWithinDir(absDB, explicitCwd) {
 		return nil, "", fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
 	}
-	if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
-		return nil, "", err
-	}
 	if forWrite {
+		if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
+			return nil, "", err
+		}
 		st, err := store.Open(absDB)
 		return st, absDB, err
 	}
 	if checkCallerWD {
-		st, err := store.OpenExisting(absDB)
+		st, err := store.OpenExistingReadOnly(absDB, goalID)
 		return st, absDB, err
 	}
 	st, err := store.OpenExistingForGoal(absDB, goalID)
@@ -954,7 +954,7 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("invalid persist_arm arguments: %w", err)
 	}
 
-	convID := strings.TrimSpace(args.ConversationID)
+	convID := args.ConversationID
 	if err := store.ValidateConversationID(convID); err != nil {
 		return nil, err
 	}
@@ -1055,7 +1055,14 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("%w: armed registry directory %q must be outside workspace %q", store.ErrInvalidPath, store.ArmedDir(stateDir), normCwd)
 	}
 
-	// Refuse if this conversation already has an active armed goal (cleaning up stale files first).
+	// Serialize concurrent persist_arm / persist_disarm / hook cleanup per conversation across processes.
+	armedLock, err := store.AcquireArmedLock(stateDir, convID)
+	if err != nil {
+		return nil, err
+	}
+	defer armedLock.Release()
+
+	// Refuse if this conversation already has an active armed goal (cleaning up stale files under the lock).
 	if existing, loadErr := store.LoadArmedSession(stateDir, convID); loadErr == nil {
 		stillActive := false
 		if stCheck, openErr := store.OpenExistingForGoal(existing.DBPath, existing.GoalID); openErr == nil {
@@ -1078,7 +1085,7 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		if stillActive {
 			return nil, fmt.Errorf("conversation %q already has an active armed goal (%s); call persist_disarm first", convID, existing.GoalID)
 		}
-		_ = store.RemoveArmedSession(stateDir, convID)
+		_, _ = armedLock.RemoveIfMatch(existing.GoalID, existing.RunGen, existing.RunToken)
 	} else if !errors.Is(loadErr, store.ErrNotFound) {
 		return nil, loadErr
 	}
@@ -1105,7 +1112,7 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	armedPath, err := store.SaveArmedSession(stateDir, store.ArmedSession{
+	armedPath, err := armedLock.Save(store.ArmedSession{
 		GoalID:         goal.ID,
 		RunToken:       runToken,
 		RunGen:         goal.RunGen,
@@ -1147,7 +1154,7 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("invalid persist_disarm arguments: %w", err)
 	}
 
-	convID := strings.TrimSpace(args.ConversationID)
+	convID := args.ConversationID
 	goalID := strings.TrimSpace(args.GoalID)
 	if convID == "" && goalID == "" {
 		return nil, errors.New("at least one of conversation_id or goal_id is required")
@@ -1166,8 +1173,19 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	var armed *store.ArmedSession
+	var (
+		armed     *store.ArmedSession
+		armedLock *store.ArmedLock
+	)
 	if convID != "" {
+		lock, lErr := store.AcquireArmedLockIfExists(stateDir, convID)
+		if lErr != nil && !errors.Is(lErr, store.ErrNotFound) {
+			return nil, lErr
+		}
+		if lock != nil {
+			armedLock = lock
+			defer armedLock.Release()
+		}
 		loaded, loadErr := store.LoadArmedSession(stateDir, convID)
 		if loadErr != nil {
 			if !errors.Is(loadErr, store.ErrNotFound) {
@@ -1184,29 +1202,78 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 			goalID = armed.GoalID
 		}
 	} else {
-		loaded, loadErr := store.FindArmedSessionByGoalID(stateDir, goalID)
+		found, loadErr := store.FindArmedSessionByGoalID(stateDir, goalID)
 		if loadErr != nil && !errors.Is(loadErr, store.ErrNotFound) {
 			return nil, loadErr
 		}
-		if loaded != nil {
-			armed = loaded
-			convID = armed.ConversationID
+		if found != nil {
+			lock, lErr := store.AcquireArmedLockIfExists(stateDir, found.ConversationID)
+			if lErr != nil && !errors.Is(lErr, store.ErrNotFound) {
+				return nil, lErr
+			}
+			if lock != nil {
+				armedLock = lock
+				defer armedLock.Release()
+			}
+			reloaded, rErr := store.LoadArmedSession(stateDir, found.ConversationID)
+			if rErr != nil {
+				if !errors.Is(rErr, store.ErrNotFound) {
+					return nil, rErr
+				}
+			} else if reloaded.GoalID == goalID {
+				armed = reloaded
+				convID = armed.ConversationID
+			}
 		}
 	}
 
-	dbTarget := s.effectiveDB(args.DB)
-	if dbTarget == "" && armed != nil {
+	// Verify target DB matches armed.DBPath BEFORE opening or unlinking the armed binding.
+	explicitDB := s.effectiveDB(args.DB)
+	dbTarget := explicitDB
+	if armed != nil {
+		normArmedDB, nErr := store.NormalizeWorkspacePath(armed.DBPath)
+		if nErr != nil {
+			return nil, fmt.Errorf("normalize armed db path: %w", nErr)
+		}
+		if explicitDB != "" {
+			resolvedOverride, rErr := store.ResolveDBPath(explicitDB)
+			if rErr != nil {
+				return nil, rErr
+			}
+			if resolvedOverride == ":memory:" || strings.HasPrefix(resolvedOverride, "file::memory:") {
+				return nil, fmt.Errorf("%w: in-memory db is not permitted", store.ErrInvalidPath)
+			}
+			normOverride, oErr := store.NormalizeWorkspacePath(resolvedOverride)
+			if oErr != nil {
+				return nil, fmt.Errorf("normalize db override path: %w", oErr)
+			}
+			if !store.SameWorkspacePath(normOverride, normArmedDB) {
+				return nil, fmt.Errorf("%w: db override %q conflicts with armed session ledger %q for conversation %q",
+					store.ErrInvalidPath, resolvedOverride, armed.DBPath, armed.ConversationID)
+			}
+		}
 		dbTarget = armed.DBPath
 	}
 
 	st, absDB, err := openExistingValidatedStore(dbTarget, goalID, "", true, false)
 	if err != nil {
-		if armed != nil && (errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
-			_ = store.RemoveArmedSession(stateDir, armed.ConversationID)
-		}
+		// Fail closed without removing the armed binding when target DB cannot be validated/opened
+		// or does not contain the goal.
 		return nil, err
 	}
 	defer st.Close()
+
+	removeArmedIfBound := func() {
+		if armed != nil {
+			if armedLock != nil {
+				_, _ = armedLock.RemoveIfMatch(armed.GoalID, armed.RunGen, armed.RunToken)
+			} else {
+				_, _ = store.RemoveArmedSessionIfMatch(stateDir, armed.ConversationID, armed.GoalID, armed.RunGen, armed.RunToken)
+			}
+		} else if goalID != "" {
+			_ = store.RemoveArmedSessionByGoalID(stateDir, goalID)
+		}
+	}
 
 	var g *store.Goal
 	var snap store.ProcessSnapshot
@@ -1216,10 +1283,11 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 		g, snap, err = st.CancelGoalWithProcesses(goalID)
 	}
 	if err != nil {
-		// If the armed session file was stale (goal already terminal/paused), remove it cleanly.
+		// If the armed session file was stale (goal already terminal/paused in the verified matching DB),
+		// remove only the matching armed binding cleanly.
 		if cur, gErr := st.GetGoal(goalID); gErr == nil && armed != nil {
 			if cur.Status != store.StatusActive && cur.Status != store.StatusUsageLimited {
-				_ = store.RemoveArmedSession(stateDir, armed.ConversationID)
+				removeArmedIfBound()
 				return map[string]any{
 					"goal_id":         cur.ID,
 					"conversation_id": convID,
@@ -1233,11 +1301,7 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 		}
 		return nil, err
 	}
-	if convID != "" {
-		_ = store.RemoveArmedSession(stateDir, convID)
-	} else {
-		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
-	}
+	removeArmedIfBound()
 	signaled := store.SignalGoalProcesses(snap)
 
 	return map[string]any{
@@ -1489,7 +1553,7 @@ func tryLookupGoal(resolvedDB, goalID string) (*store.Goal, bool) {
 	if _, err := os.Lstat(resolvedDB); err != nil {
 		return nil, false
 	}
-	st, err := store.OpenExisting(resolvedDB)
+	st, err := store.OpenExistingReadOnly(resolvedDB, goalID)
 	if err != nil {
 		return nil, false
 	}

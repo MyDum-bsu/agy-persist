@@ -33,5 +33,9 @@ func openPrivateAppendLog(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: run log %s must be a regular non-symlink file", store.ErrInvalidPath, path)
 	}
+	if err := store.ApplyPrivateFileACL(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("apply private ACL to run log %s: %w", path, err)
+	}
 	return f, nil
 }

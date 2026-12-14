@@ -19,7 +19,7 @@ Paste this single prompt into Antigravity:
 
 ### Option B — One-Line Install (No Go Required)
 
-Downloads prebuilt static binaries + the native Antigravity plugin bundle from GitHub Releases, verifies SHA-256 checksums, installs `agy-persist`, and wires the plugin automatically (with automatic `--from-source` fallback if Go is installed):
+Downloads prebuilt static binaries + the native Antigravity plugin bundle from GitHub Releases, verifies SHA-256 checksums, installs `agy-persist`, and wires the plugin automatically (fails closed if download fails; pass `--from-source` / `-FromSource` explicitly to build locally with Go):
 
 **Linux & macOS:**
 ```sh
