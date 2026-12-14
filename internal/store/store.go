@@ -1219,9 +1219,9 @@ func (s *Store) PrepareResume(goalID string, opts ResumeOverrides) (*Goal, int, 
 		return nil, recovered, err
 	}
 	dataJSON, _ := json.Marshal(map[string]any{
-		"previous_status":  g.Status,
-		"recovered_waves":  recovered,
-		"previous_streak":  g.NoProgressStreak,
+		"previous_status": g.Status,
+		"recovered_waves": recovered,
+		"previous_streak": g.NoProgressStreak,
 	})
 	if _, err := tx.Exec(`
 		INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)

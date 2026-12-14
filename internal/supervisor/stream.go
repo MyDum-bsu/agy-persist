@@ -11,11 +11,11 @@ import (
 
 // StreamEvent matches one NDJSON line from `agy -p --output-format stream-json`.
 type StreamEvent struct {
-	Event          string            `json:"event"`
-	ConversationID string            `json:"conversation_id"`
-	Init           *InitPayload      `json:"init,omitempty"`
-	StepUpdate     *StepUpdateEvent  `json:"step_update,omitempty"`
-	Result         *ResultEvent      `json:"result,omitempty"`
+	Event          string           `json:"event"`
+	ConversationID string           `json:"conversation_id"`
+	Init           *InitPayload     `json:"init,omitempty"`
+	StepUpdate     *StepUpdateEvent `json:"step_update,omitempty"`
+	Result         *ResultEvent     `json:"result,omitempty"`
 }
 
 // InitPayload matches the init event payload.

@@ -69,17 +69,17 @@ func TestBuildAgyArgsAndModelValidation(t *testing.T) {
 func TestPromptCacheStaticPrefixIdenticalAcrossWaves(t *testing.T) {
 	cwd := t.TempDir()
 	g := &store.Goal{
-		ID:               "g-test",
-		Name:             "cache-test",
-		Objective:        "Build deterministic feature",
-		Cwd:              cwd,
-		VerifyCmd:        "go test ./...",
-		Deliverables:     []string{"b.go", "a.go"},
-		MaxWaves:         5,
-		MaxNoProgress:    3,
-		LastVerifyStatus: "fail",
+		ID:                "g-test",
+		Name:              "cache-test",
+		Objective:         "Build deterministic feature",
+		Cwd:               cwd,
+		VerifyCmd:         "go test ./...",
+		Deliverables:      []string{"b.go", "a.go"},
+		MaxWaves:          5,
+		MaxNoProgress:     3,
+		LastVerifyStatus:  "fail",
 		LastVerifySummary: "FAIL: exit 1",
-		LastErrorTail:    "--- FAIL: TestX",
+		LastErrorTail:     "--- FAIL: TestX",
 	}
 
 	p1 := BuildWavePrompt(g, 1, nil)
