@@ -19,6 +19,7 @@ import (
 	"agy-persist/internal/hooks"
 	"agy-persist/internal/store"
 	"agy-persist/internal/supervisor"
+	"agy-persist/internal/verify"
 )
 
 var (
@@ -33,9 +34,13 @@ func (s *stringSliceFlag) String() string {
 }
 
 func (s *stringSliceFlag) Set(val string) error {
-	if trimmed := strings.TrimSpace(val); trimmed != "" {
-		*s = append(*s, trimmed)
+	if strings.TrimSpace(val) == "" {
+		return errors.New("deliverable path cannot be empty or whitespace")
 	}
+	if val != strings.TrimSpace(val) {
+		return fmt.Errorf("deliverable path %q has leading or trailing whitespace", val)
+	}
+	*s = append(*s, val)
 	return nil
 }
 
@@ -91,11 +96,11 @@ Usage:
 
 Commands:
   run       Start a new persistent goal and execute the supervisor wave loop
-  resume    Resume a paused, crashed, usage_limited, or blocked goal
+  resume    Resume a paused, crashed, usage_limited, budget_limited, or blocked goal
   status    Show telemetry, token/cache breakdown, and verification state
   list      List recent persistent goals
-  pause     Safely pause an active goal
-  cancel    Cancel a non-complete goal and clean up active pointer
+  pause     Safely pause an active or usage_limited goal and signal running workers
+  cancel    Cancel a non-complete goal and signal running workers
   report    Emit a Markdown telemetry report suitable for A/B comparison
   hook      Antigravity lifecycle hook handler (session-start|post-tool-use|stop)
   version   Print version and build info`)
@@ -192,7 +197,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cwd, "cwd", "", "Working directory for the goal (defaults to current directory)")
 	fs.StringVar(&model, "model", "gemini-4-neon", "Antigravity model name")
 	fs.StringVar(&effort, "effort", "xhigh", "Reasoning effort (empty omits --effort)")
-	fs.Var(&deliverables, "deliverable", "Required non-empty deliverable path (repeatable)")
+	fs.Var(&deliverables, "deliverable", "Required non-empty deliverable path relative to cwd (repeatable)")
 	fs.IntVar(&maxWaves, "max-waves", 10, "Maximum fresh-context waves")
 	fs.IntVar(&maxContinuationsPerWave, "max-continuations-per-wave", 5, "Maximum Stop-hook continuations before rotating wave")
 	fs.IntVar(&maxNoProgress, "max-no-progress", 3, "Consecutive identical failures before tripping blocked circuit breaker")
@@ -207,7 +212,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
 	fs.StringVar(&agyBin, "agy-bin", "agy", "Path to agy binary")
 	fs.BoolVar(&useNativeGoal, "use-native-goal", false, "Prefix wave prompts with /goal")
-	fs.BoolVar(&yolo, "yolo", true, "Pass --dangerously-skip-permissions to agy")
+	fs.BoolVar(&yolo, "yolo", false, "Pass --dangerously-skip-permissions to agy (explicit opt-in)")
 	fs.BoolVar(&asJSON, "json", false, "Emit final goal status as JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -224,6 +229,14 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if strings.TrimSpace(goalText) == "" {
 		fmt.Fprintln(stderr, "error: --goal or --goal-file is required")
+		return 1
+	}
+	if strings.TrimSpace(verifyCmd) == "" && len(deliverables) == 0 {
+		fmt.Fprintln(stderr, "error: at least one verification gate is required (--verify or --deliverable)")
+		return 1
+	}
+	if err := verify.ValidateDeliverables(deliverables); err != nil {
+		fmt.Fprintf(stderr, "error: invalid --deliverable: %v\n", err)
 		return 1
 	}
 	if err := supervisor.ValidateModel(model); err != nil {
@@ -315,6 +328,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		verifyTimeout time.Duration
 		waveTimeout   time.Duration
 		wallBudget    time.Duration
+		tokenBudget   int64
 		asJSON        bool
 	)
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
@@ -324,6 +338,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.DurationVar(&verifyTimeout, "verify-timeout", 0, "Optional override for verify timeout")
 	fs.DurationVar(&waveTimeout, "wave-timeout", 0, "Optional override for wave timeout")
 	fs.DurationVar(&wallBudget, "wall-budget", 0, "Optional override for wall budget")
+	fs.Int64Var(&tokenBudget, "token-budget", 0, "Optional override for token budget")
 	fs.BoolVar(&asJSON, "json", false, "Emit final goal status as JSON")
 
 	reordered := reorderFlags(args, map[string]bool{"json": true})
@@ -350,14 +365,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		VerifyTimeoutSec: int(verifyTimeout / time.Second),
 		WaveTimeoutSec:   int(waveTimeout / time.Second),
 		WallBudgetSec:    int(wallBudget / time.Second),
-	}
-	resumed, recovered, err := st.PrepareResume(goalID, overrides)
-	if err != nil {
-		fmt.Fprintf(stderr, "error resuming goal %s: %v\n", goalID, err)
-		return 1
-	}
-	if !asJSON && recovered > 0 {
-		fmt.Fprintf(stderr, "[agy-persist] recovered %d orphaned active wave(s) for goal %s\n", recovered, resumed.ID)
+		TokenBudget:      tokenBudget,
 	}
 
 	var logger io.Writer = stderr
@@ -365,9 +373,12 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		logger = nil
 	}
 	sup := supervisor.New(st, logger)
-	finalGoal, err := sup.RunGoal(ctx, resumed.ID)
+	finalGoal, recovered, err := sup.ResumeGoal(ctx, goalID, overrides)
+	if !asJSON && recovered > 0 {
+		fmt.Fprintf(stderr, "[agy-persist] recovered %d orphaned active wave(s) for goal %s\n", recovered, goalID)
+	}
 	if err != nil {
-		fmt.Fprintf(stderr, "supervisor error: %v\n", err)
+		fmt.Fprintf(stderr, "error resuming goal %s: %v\n", goalID, err)
 		return 1
 	}
 
@@ -390,7 +401,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		asJSON bool
 	)
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
-	fs.StringVar(&cwd, "cwd", "", "Directory to check for .agy-persist/active.json when goal-id is omitted")
+	fs.StringVar(&cwd, "cwd", "", "Workspace directory to look up latest goal in private ledger when goal-id is omitted")
 	fs.BoolVar(&asJSON, "json", false, "Output JSON")
 
 	reordered := reorderFlags(args, map[string]bool{"json": true})
@@ -401,18 +412,6 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	goalID := ""
 	if fs.NArg() > 0 {
 		goalID = fs.Arg(0)
-	}
-	if goalID == "" {
-		checkDir := cwd
-		if checkDir == "" {
-			checkDir, _ = os.Getwd()
-		}
-		if ptr, err := hooks.ReadActivePointer(checkDir); err == nil && ptr.GoalID != "" {
-			goalID = ptr.GoalID
-			if dbPath == "" && ptr.DBPath != "" {
-				dbPath = ptr.DBPath
-			}
-		}
 	}
 
 	st, err := store.Open(dbPath)
@@ -425,8 +424,16 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	var g *store.Goal
 	if goalID != "" {
 		g, err = st.GetGoal(goalID)
+	} else if strings.TrimSpace(cwd) != "" {
+		g, err = st.LatestGoalForCwd(cwd)
 	} else {
-		g, err = st.LatestGoal()
+		wd, wdErr := os.Getwd()
+		if wdErr == nil {
+			g, err = st.LatestGoalForCwd(wd)
+		}
+		if g == nil && (wdErr != nil || errors.Is(err, store.ErrNotFound)) {
+			g, err = st.LatestGoal()
+		}
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -560,11 +567,12 @@ func cmdPause(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	g, err := st.PauseGoal(goalID)
+	g, snap, err := st.PauseGoalWithProcesses(goalID)
 	if err != nil {
 		fmt.Fprintf(stderr, "error pausing goal: %v\n", err)
 		return 1
 	}
+	store.SignalGoalProcesses(snap)
 	if asJSON {
 		return writeJSONOut(stdout, g)
 	}
@@ -600,12 +608,12 @@ func cmdCancel(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	g, err := st.CancelGoal(goalID)
+	g, snap, err := st.CancelGoalWithProcesses(goalID)
 	if err != nil {
 		fmt.Fprintf(stderr, "error canceling goal: %v\n", err)
 		return 1
 	}
-	_ = hooks.RemoveActivePointer(g.Cwd, g.ID)
+	store.SignalGoalProcesses(snap)
 	if asJSON {
 		return writeJSONOut(stdout, g)
 	}

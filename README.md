@@ -5,16 +5,17 @@ Two-layer persistent execution harness and native Antigravity plugin for `agy v1
 ## Architecture
 
 1. **Layer 1 — Native Antigravity Plugin (`plugin/`):**
+   - **Zero-overhead authenticated dispatch:** hooks NEVER read or trust files inside the target workspace checkout. All three hooks inspect `AGY_PERSIST_GOAL_ID`, `AGY_PERSIST_TOKEN`, `AGY_PERSIST_GEN`, and `AGY_PERSIST_WAVE` **before reading stdin**; when unset, they emit `{}` and exit `0` in `<5ms` (even on 1 MiB payloads) without opening SQLite or spawning subprocesses. When active, hooks validate `AGY_PERSIST_DB` ownership/permissions and verify `run_token` + `run_gen` + `wave` + `cwd` against the private SQLite ledger before taking any action.
    - `SessionStart`: injects the active goal mission, required deliverables, and verification contract (`{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`).
-   - `PostToolUse` (`run_command`): Observation Masking — writes oversized outputs (`> --mask-bytes`, default `6144`) to `<stateDir>/tool-logs/<goalId>-step-<stepIdx>-<toolId>.log` (`0600`) and replaces the inline result with the first 20 + last 35 lines plus the log path, tracking `masked_tool_outputs` and `masked_bytes_saved`.
-   - `Stop`: mechanical verification gate on `NO_TOOL_CALL` + `fullyIdle: true`, with git/non-git workspace fingerprinting, unchanged-worktree failure caching, a 3-turn identical-failure circuit breaker (`blocked`), and wave-rotation handoff after `--max-continuations-per-wave` (default `5`).
-   - **Zero-overhead no-op invariant:** when `AGY_PERSIST_GOAL_ID` is unset and `<cwd>/.agy-persist/active.json` does not exist, all hooks return `{}` in `<5ms` without opening SQLite or spawning subprocesses.
+   - `PostToolUse` (`run_command`): Observation Masking — writes oversized outputs (`> --mask-bytes`, default `6144`) to unique exclusive `0600` files (`O_CREATE|O_EXCL|O_WRONLY|O_NOFOLLOW`) inside `<stateDir>/tool-logs/` (`0700`) and replaces the inline result with the first 20 + last 35 lines plus the log path, tracking `masked_tool_outputs` and `masked_bytes_saved`.
+   - `Stop`: mechanical verification gate on `NO_TOOL_CALL` + `fullyIdle: true`, with NUL-safe binary-aware git/non-git workspace fingerprinting, unchanged-worktree failure caching, exit-code-aware error hashing, atomic continuation reservation and `executionNum` deduplication, a 3-turn identical-failure circuit breaker (`blocked`), `USER_CANCELED` atomic cancellation, and wave-rotation handoff after `--max-continuations-per-wave` (default `5`). Passing checks in `Stop` are recorded **provisionally** only; terminal completion is committed solely by the outer supervisor.
 
 2. **Layer 2 — Outer Go Supervisor (`cmd/agy-persist` + `internal/`):**
-   - **SQLite WAL ledger (`internal/store`):** tracks `goals`, `waves`, and `events` with strict `0700`/`0600` permissions and atomic token/cache aggregation.
-   - **Cache-friendly Wave Shifting (`internal/supervisor/prompt.go`):** every wave reuses an identical static prompt prefix (maximizing prompt-cache hits) while starting a fresh context window with a concise git + verify-failure handoff tail.
-   - **Fail-closed outer verification (`internal/verify`):** runs deliverable checks and `verify_cmd` itself (with process-group kill on timeout) after every wave — even if the `Stop` hook failed open or timed out.
-   - **Quota resting (`usage_limited`) & Crash recovery:** detects 429/quota errors and rests with 0 tokens burned; pauses cleanly on `SIGINT`/`SIGTERM`; recovers orphaned `active` waves after `SIGKILL`/reboot via `agy-persist resume <goal-id>` (resetting the blocked streak to `0` on explicit human resume).
+   - **SQLite WAL ledger (`internal/store`):** pre-created `0600` DB with `PRAGMA busy_timeout=5000` before WAL, `BEGIN IMMEDIATE` write transactions with bounded retries, generation fencing (`run_gen` + 32-byte cryptographic `run_token`), and exclusive per-workspace `flock` under private `0700` `~/.local/state/agy-persist/locks/`.
+   - **Cache-friendly Wave Shifting (`internal/supervisor/prompt.go`):** every wave reuses an identical static prompt prefix while starting a fresh context window with a concise git + verify-failure handoff tail. Prompt cache hit percentage is computed consistently as `100 * cache_read / (input + cache_read)`.
+   - **Fail-closed outer verification (`internal/verify`):** requires at least one explicit verification gate (`--verify` or `--deliverable`), validates deliverables strictly inside `cwd` via `os.OpenRoot` **after** `verify_cmd` finishes (with process-group kill on timeout), and commits wave + goal `complete` atomically in one SQLite transaction.
+   - **Hard budgets, quota resting & crash recovery:** enforces hard wall-clock budgets (across child runtime, backoff, and outer verify) and live mid-wave token budgets (`budget_limited`), rests on bounded HTTP 429 / provider quota errors with 0 tokens burned, signals active process groups on `pause`/`cancel`, and terminates surviving orphaned child process groups before resuming crashed goals via `agy-persist resume <goal-id>`.
+   - **Explicit permission bypass opt-in:** `--yolo` defaults to **`false`**; pass `--yolo` explicitly to forward `--dangerously-skip-permissions` to `agy`.
 
 ## Build & Validate
 
@@ -35,7 +36,8 @@ agy-persist run \
   --verify "go test -race ./..." \
   --deliverable "internal/feature/x_test.go" \
   --model gemini-4-neon \
-  --effort xhigh
+  --effort xhigh \
+  --yolo
 
 agy-persist status [goal-id] [--json]
 agy-persist list [--json]

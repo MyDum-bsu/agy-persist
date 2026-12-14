@@ -2,13 +2,18 @@ package hooks
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -18,94 +23,15 @@ import (
 
 const (
 	EnvGoalID = "AGY_PERSIST_GOAL_ID"
-	EnvDBPath = "AGY_PERSIST_DB"
 	EnvWave   = "AGY_PERSIST_WAVE"
+	EnvGen    = "AGY_PERSIST_GEN"
+	EnvToken  = "AGY_PERSIST_TOKEN"
+	EnvDBPath = "AGY_PERSIST_DB"
 
-	activeDirName  = ".agy-persist"
-	activeFileName = "active.json"
-
-	maskHeadLines = 20
-	maskTailLines = 35
+	maxHookStdinBytes = 64 << 20 // 64 MiB hard cap when an active authenticated hook reads stdin
+	maskHeadLines     = 20
+	maskTailLines     = 35
 )
-
-// ActivePointer is stored at <cwd>/.agy-persist/active.json (mode 0600) while a goal runs.
-type ActivePointer struct {
-	GoalID   string `json:"goal_id"`
-	DBPath   string `json:"db_path"`
-	WaveNum  int    `json:"wave_num"`
-	StateDir string `json:"state_dir"`
-	PID      int    `json:"pid,omitempty"`
-}
-
-// ActivePointerPath returns <cwd>/.agy-persist/active.json.
-func ActivePointerPath(cwd string) string {
-	return filepath.Join(cwd, activeDirName, activeFileName)
-}
-
-// WriteActivePointer atomically writes <cwd>/.agy-persist/active.json with 0700/0600 permissions.
-func WriteActivePointer(cwd string, ptr ActivePointer) error {
-	dir := filepath.Join(cwd, activeDirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("chmod %s: %w", dir, err)
-	}
-	data, err := json.MarshalIndent(ptr, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal active pointer: %w", err)
-	}
-	data = append(data, '\n')
-	tmp := filepath.Join(dir, fmt.Sprintf(".active-%d.tmp", os.Getpid()))
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write temp active pointer: %w", err)
-	}
-	target := ActivePointerPath(cwd)
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename active pointer: %w", err)
-	}
-	return os.Chmod(target, 0o600)
-}
-
-// ReadActivePointer reads <cwd>/.agy-persist/active.json if present.
-func ReadActivePointer(cwd string) (*ActivePointer, error) {
-	data, err := os.ReadFile(ActivePointerPath(cwd))
-	if err != nil {
-		return nil, err
-	}
-	var ptr ActivePointer
-	if err := json.Unmarshal(data, &ptr); err != nil {
-		return nil, err
-	}
-	return &ptr, nil
-}
-
-// RemoveActivePointer deletes <cwd>/.agy-persist/active.json if it belongs to expectedGoalID (or always if empty).
-func RemoveActivePointer(cwd, expectedGoalID string) error {
-	if strings.TrimSpace(cwd) == "" {
-		return nil
-	}
-	path := ActivePointerPath(cwd)
-	if expectedGoalID != "" {
-		ptr, err := ReadActivePointer(cwd)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return nil
-		}
-		if ptr.GoalID != "" && ptr.GoalID != expectedGoalID {
-			return nil
-		}
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	// Best-effort cleanup of empty .agy-persist directory.
-	_ = os.Remove(filepath.Join(cwd, activeDirName))
-	return nil
-}
 
 // FlexString accepts a JSON string, null, or arbitrary JSON value as string.
 type FlexString string
@@ -195,72 +121,147 @@ type StopOutput struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-type resolvedContext struct {
-	goalID   string
-	dbPath   string
-	stateDir string
-	cwd      string
+type envAuth struct {
+	goalID  string
+	token   string
+	waveNum int
+	runGen  int64
+	dbPath  string
 }
 
-// resolveActiveContext enforces the <5ms no-op invariant:
-// if AGY_PERSIST_GOAL_ID is unset AND <cwd>/.agy-persist/active.json does not exist,
-// returns (zero, false) immediately without touching SQLite or spawning subprocesses.
-func resolveActiveContext(cwd string, workspacePaths []string) (resolvedContext, bool) {
-	resolvedCwd := strings.TrimSpace(cwd)
-	if resolvedCwd == "" && len(workspacePaths) > 0 {
-		resolvedCwd = strings.TrimSpace(workspacePaths[0])
+// checkEnvAuth inspects ONLY trusted supervisor-supplied environment variables BEFORE reading stdin.
+// Never reads or discovers anything from files inside the target workspace.
+func checkEnvAuth() (envAuth, bool) {
+	goalID := strings.TrimSpace(os.Getenv(EnvGoalID))
+	token := strings.TrimSpace(os.Getenv(EnvToken))
+	if goalID == "" || token == "" {
+		return envAuth{}, false
 	}
-
-	envGoal := strings.TrimSpace(os.Getenv(EnvGoalID))
-	envDB := strings.TrimSpace(os.Getenv(EnvDBPath))
-
-	if envGoal != "" {
-		ctx := resolvedContext{
-			goalID: envGoal,
-			dbPath: envDB,
-			cwd:    resolvedCwd,
-		}
-		if resolvedCwd != "" {
-			if ptr, err := ReadActivePointer(resolvedCwd); err == nil && ptr.GoalID == envGoal {
-				if ctx.dbPath == "" {
-					ctx.dbPath = ptr.DBPath
-				}
-				ctx.stateDir = ptr.StateDir
-			}
-		}
-		if ctx.dbPath == "" {
-			ctx.dbPath = store.DefaultDBPath()
-		}
-		if ctx.stateDir == "" {
-			ctx.stateDir = filepath.Dir(ctx.dbPath)
-		}
-		return ctx, true
+	waveStr := strings.TrimSpace(os.Getenv(EnvWave))
+	genStr := strings.TrimSpace(os.Getenv(EnvGen))
+	waveNum, err := strconv.Atoi(waveStr)
+	if err != nil || waveNum <= 0 {
+		return envAuth{}, false
 	}
-
-	if resolvedCwd == "" {
-		return resolvedContext{}, false
+	runGen, err := strconv.ParseInt(genStr, 10, 64)
+	if err != nil || runGen <= 0 {
+		return envAuth{}, false
 	}
-	if _, err := os.Stat(ActivePointerPath(resolvedCwd)); err != nil {
-		return resolvedContext{}, false
-	}
-	ptr, err := ReadActivePointer(resolvedCwd)
-	if err != nil || strings.TrimSpace(ptr.GoalID) == "" {
-		return resolvedContext{}, false
-	}
-	dbPath := strings.TrimSpace(ptr.DBPath)
+	dbPath := strings.TrimSpace(os.Getenv(EnvDBPath))
 	if dbPath == "" {
 		dbPath = store.DefaultDBPath()
 	}
-	stateDir := strings.TrimSpace(ptr.StateDir)
-	if stateDir == "" {
-		stateDir = filepath.Dir(dbPath)
-	}
-	return resolvedContext{
-		goalID:   ptr.GoalID,
-		dbPath:   dbPath,
-		stateDir: stateDir,
-		cwd:      resolvedCwd,
+	return envAuth{
+		goalID:  goalID,
+		token:   token,
+		waveNum: waveNum,
+		runGen:  runGen,
+		dbPath:  dbPath,
 	}, true
+}
+
+type authenticatedHookCtx struct {
+	auth  envAuth
+	store *store.Store
+	goal  *store.Goal
+	wave  *store.Wave
+	cwd   string
+}
+
+func (a *authenticatedHookCtx) close() {
+	if a != nil && a.store != nil {
+		_ = a.store.Close()
+	}
+}
+
+func resolvePayloadCwd(cwd string, workspacePaths []string) string {
+	c := strings.TrimSpace(cwd)
+	if c == "" && len(workspacePaths) > 0 {
+		c = strings.TrimSpace(workspacePaths[0])
+	}
+	return c
+}
+
+func pathWithinDir(targetPath, dirPath string) bool {
+	normTarget, err1 := store.NormalizeWorkspacePath(targetPath)
+	normDir, err2 := store.NormalizeWorkspacePath(dirPath)
+	if err1 != nil || err2 != nil {
+		return true // fail closed if paths cannot be normalized
+	}
+	rel, err := filepath.Rel(normDir, normTarget)
+	if err != nil {
+		return true
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// openAuthenticatedContext validates DB location/ownership, opens the existing ledger,
+// and cryptographically verifies run_token + run_gen + wave + active status + cwd match.
+func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool) {
+	inCwd := resolvePayloadCwd(rawCwd, workspacePaths)
+	if inCwd == "" {
+		return nil, false
+	}
+	normInCwd, err := store.NormalizeWorkspacePath(inCwd)
+	if err != nil {
+		return nil, false
+	}
+
+	validDB, err := store.ValidateDBPath(auth.dbPath, true)
+	if err != nil {
+		return nil, false
+	}
+	// Defense in depth: reject any ledger located inside the target workspace checkout.
+	if pathWithinDir(validDB, normInCwd) {
+		return nil, false
+	}
+
+	st, err := store.OpenExisting(validDB)
+	if err != nil {
+		return nil, false
+	}
+
+	goal, err := st.GetGoal(auth.goalID)
+	if err != nil || goal.Status != store.StatusActive {
+		_ = st.Close()
+		return nil, false
+	}
+	if goal.RunToken == "" || subtle.ConstantTimeCompare([]byte(goal.RunToken), []byte(auth.token)) != 1 {
+		_ = st.Close()
+		return nil, false
+	}
+	if goal.RunGen <= 0 || goal.RunGen != auth.runGen {
+		_ = st.Close()
+		return nil, false
+	}
+	if goal.CurrentWave != auth.waveNum {
+		_ = st.Close()
+		return nil, false
+	}
+
+	normGoalCwd, err := store.NormalizeWorkspacePath(goal.Cwd)
+	if err != nil || normGoalCwd != normInCwd {
+		_ = st.Close()
+		return nil, false
+	}
+
+	wave, err := st.GetWave(goal.ID, auth.waveNum)
+	if err != nil || wave == nil || wave.Status != store.WaveActive || wave.RunGen != auth.runGen {
+		_ = st.Close()
+		return nil, false
+	}
+
+	return &authenticatedHookCtx{
+		auth:  auth,
+		store: st,
+		goal:  goal,
+		wave:  wave,
+		cwd:   normGoalCwd,
+	}, true
+}
+
+func readBoundedStdin(r io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, maxHookStdinBytes))
 }
 
 func writeJSON(w io.Writer, v any) error {
@@ -281,7 +282,13 @@ func writeEmpty(w io.Writer) error {
 // HandleSessionStart processes the Antigravity SessionStart hook contract.
 func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 	_ = ctx
-	raw, err := io.ReadAll(r)
+	// Fast no-op BEFORE reading or decoding stdin.
+	auth, ok := checkEnvAuth()
+	if !ok {
+		return writeEmpty(w)
+	}
+
+	raw, err := readBoundedStdin(r)
 	if err != nil {
 		return writeEmpty(w)
 	}
@@ -292,35 +299,22 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	rc, active := resolveActiveContext(in.Cwd, in.WorkspacePaths)
-	if !active {
+	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if !ok {
 		return writeEmpty(w)
 	}
+	defer hc.close()
 
-	st, err := store.Open(rc.dbPath)
-	if err != nil {
-		return writeEmpty(w)
+	if in.ConversationID != "" && hc.wave.ConversationID == "" {
+		_ = hc.store.SetWaveConversationID(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ConversationID)
 	}
-	defer st.Close()
-
-	goal, err := st.GetGoal(rc.goalID)
-	if err != nil || goal.Status != store.StatusActive {
-		return writeEmpty(w)
-	}
-
-	waveNum := goal.CurrentWave
-	if activeWave, err := st.GetActiveWave(goal.ID); err == nil && activeWave != nil {
-		waveNum = activeWave.WaveNum
-		if in.ConversationID != "" && activeWave.ConversationID == "" {
-			_ = st.SetWaveConversationID(goal.ID, activeWave.WaveNum, in.ConversationID)
-		}
-	}
-	_ = st.LogEvent(goal.ID, waveNum, "session_start", "SessionStart hook injected persistent goal context", map[string]any{
+	_ = hc.store.LogEvent(hc.goal.ID, hc.wave.WaveNum, "session_start", "SessionStart hook injected persistent goal context", map[string]any{
 		"conversation_id": in.ConversationID,
 		"model_name":      in.ModelName,
+		"run_gen":         hc.auth.runGen,
 	})
 
-	msg := buildSessionStartMessage(goal, waveNum)
+	msg := buildSessionStartMessage(hc.goal, hc.wave.WaveNum)
 	out := SessionStartOutput{
 		InjectSteps: []InjectedStep{
 			{
@@ -357,7 +351,13 @@ func buildSessionStartMessage(g *store.Goal, waveNum int) string {
 // HandlePostToolUse processes the Antigravity PostToolUse hook contract (Observation Masking).
 func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 	_ = ctx
-	raw, err := io.ReadAll(r)
+	// Fast no-op BEFORE reading or decoding stdin (sub-ms even on 1 MiB payloads).
+	auth, ok := checkEnvAuth()
+	if !ok {
+		return writeEmpty(w)
+	}
+
+	raw, err := readBoundedStdin(r)
 	if err != nil {
 		return writeEmpty(w)
 	}
@@ -368,39 +368,28 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	rc, active := resolveActiveContext(in.Cwd, in.WorkspacePaths)
-	if !active {
-		return writeEmpty(w)
-	}
-
 	resultText := string(in.Result)
 	if resultText == "" {
 		return writeEmpty(w)
 	}
 
-	st, err := store.Open(rc.dbPath)
-	if err != nil {
+	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if !ok {
 		return writeEmpty(w)
 	}
-	defer st.Close()
+	defer hc.close()
 
-	goal, err := st.GetGoal(rc.goalID)
-	if err != nil || goal.Status != store.StatusActive {
-		return writeEmpty(w)
-	}
-	if goal.MaskBytes <= 0 || len(resultText) <= goal.MaskBytes {
+	if hc.goal.MaskBytes <= 0 || len(resultText) <= hc.goal.MaskBytes {
 		return writeEmpty(w)
 	}
 
-	stateDir := rc.stateDir
-	if stateDir == "" {
-		stateDir = st.StateDir()
-	}
-	logDir := filepath.Join(stateDir, "tool-logs")
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
+	logDir := filepath.Join(hc.store.StateDir(), "tool-logs")
+	if err := store.CreateMissingDirs0700(logDir); err != nil {
 		return writeEmpty(w)
 	}
-	_ = os.Chmod(logDir, 0o700)
+	if err := store.ValidatePrivateDir(logDir, true); err != nil {
+		return writeEmpty(w)
+	}
 
 	toolID := sanitizeFilenameComponent(in.ToolCall.ID)
 	if toolID == "" {
@@ -409,29 +398,64 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 	if toolID == "" {
 		toolID = "tool"
 	}
-	logName := fmt.Sprintf("%s-step-%d-%s.log", sanitizeFilenameComponent(goal.ID), in.StepIdx, toolID)
-	logPath := filepath.Join(logDir, logName)
-	if err := os.WriteFile(logPath, []byte(resultText), 0o600); err != nil {
+
+	logPath, err := writeUniqueMaskedLog(logDir, sanitizeFilenameComponent(hc.goal.ID), in.StepIdx, toolID, resultText)
+	if err != nil {
 		return writeEmpty(w)
 	}
-	_ = os.Chmod(logPath, 0o600)
 
-	masked := maskToolOutput(resultText, goal.MaskBytes, logPath)
+	masked := maskToolOutput(resultText, hc.goal.MaskBytes, logPath)
 	bytesSaved := int64(len(resultText) - len(masked))
 	if bytesSaved < 0 {
 		bytesSaved = 0
 	}
 
-	waveNum := goal.CurrentWave
-	if activeWave, err := st.GetActiveWave(goal.ID); err == nil && activeWave != nil {
-		waveNum = activeWave.WaveNum
+	if err := hc.store.RecordToolMask(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, bytesSaved, in.ToolCall.Name, logPath); err != nil {
+		if errors.Is(err, store.ErrStaleGeneration) {
+			return writeEmpty(w)
+		}
+		return err
 	}
-	_ = st.RecordToolMask(goal.ID, waveNum, bytesSaved, in.ToolCall.Name, logPath)
 
 	out := PostToolUseOutput{
 		OverwriteResult: &masked,
 	}
 	return writeJSON(w, out)
+}
+
+func writeUniqueMaskedLog(logDir, goalPart string, stepIdx int, toolID, content string) (string, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", err
+		}
+		logName := fmt.Sprintf("%s-step-%d-%s-%s.log", goalPart, stepIdx, toolID, hex.EncodeToString(rnd[:]))
+		logPath := filepath.Join(logDir, logName)
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		_, writeErr := io.WriteString(f, content)
+		chmodErr := f.Chmod(0o600)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(logPath)
+			return "", writeErr
+		}
+		if chmodErr != nil {
+			_ = os.Remove(logPath)
+			return "", chmodErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(logPath)
+			return "", closeErr
+		}
+		return logPath, nil
+	}
+	return "", errors.New("failed to allocate unique masked log filename")
 }
 
 func sanitizeFilenameComponent(s string) string {
@@ -520,9 +544,16 @@ func trimSuffixUTF8(s string, maxBytes int) string {
 }
 
 // HandleStop processes the Antigravity Stop hook contract:
-// mechanical verification gate + workspace fingerprint cache + 3-turn no-progress circuit breaker + wave rotation.
+// mechanical verification gate + workspace fingerprint cache + circuit breaker + atomic wave rotation.
+// Stop NEVER marks a goal complete; passing checks are recorded provisionally for the outer supervisor.
 func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
-	raw, err := io.ReadAll(r)
+	// Fast no-op BEFORE reading or decoding stdin.
+	auth, ok := checkEnvAuth()
+	if !ok {
+		return writeEmpty(w)
+	}
+
+	raw, err := readBoundedStdin(r)
 	if err != nil {
 		return writeEmpty(w)
 	}
@@ -533,169 +564,123 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	rc, active := resolveActiveContext(in.Cwd, in.WorkspacePaths)
-	if !active {
+	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if !ok {
 		return writeEmpty(w)
 	}
-
-	st, err := store.Open(rc.dbPath)
-	if err != nil {
-		return writeEmpty(w)
-	}
-	defer st.Close()
-
-	goal, err := st.GetGoal(rc.goalID)
-	if err != nil || goal.Status != store.StatusActive {
-		return writeEmpty(w)
-	}
+	defer hc.close()
 
 	// Rule (b): never interrupt while background tasks are still running.
 	if !in.FullyIdle {
 		return writeEmpty(w)
 	}
 
-	activeWave, _ := st.GetActiveWave(goal.ID)
-	waveNum := goal.CurrentWave
-	if activeWave != nil {
-		waveNum = activeWave.WaveNum
-	}
-
-	// Rule (c): only gate normal completion (NO_TOOL_CALL); record non-normal terminations and allow stop.
-	if in.TerminationReason != "NO_TOOL_CALL" {
-		if waveNum > 0 {
-			_ = st.SetWaveTerminationReason(goal.ID, waveNum, in.TerminationReason, in.Error)
+	// Rule (c): USER_CANCELED atomically transitions active goal to canceled so supervisor stops cleanly.
+	if in.TerminationReason == "USER_CANCELED" {
+		if _, err := hc.store.CancelGoalFromHook(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.Error, in.ExecutionNum); err != nil {
+			return err
 		}
-		_ = st.LogEvent(goal.ID, waveNum, "stop_termination",
-			fmt.Sprintf("Allowing stop on terminationReason=%s", in.TerminationReason),
-			map[string]any{
-				"termination_reason": in.TerminationReason,
-				"error":              in.Error,
-				"execution_num":      in.ExecutionNum,
-			})
 		return writeEmpty(w)
 	}
 
-	workDir := goal.Cwd
-	if strings.TrimSpace(workDir) == "" {
-		workDir = rc.cwd
+	// Only gate normal completion (NO_TOOL_CALL); record non-normal terminations fenced by run_gen and allow stop.
+	if in.TerminationReason != "NO_TOOL_CALL" {
+		if err := hc.store.RecordStopNonNormalTermination(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.TerminationReason, in.Error, in.ExecutionNum); err != nil {
+			if errors.Is(err, store.ErrStaleGeneration) {
+				return writeEmpty(w)
+			}
+			return err
+		}
+		return writeEmpty(w)
 	}
 
-	fp, _ := verify.WorkspaceFingerprint(workDir)
-	var res verify.Result
+	workDir := hc.cwd
+	fp, fpErr := verify.WorkspaceFingerprintWithDeliverables(workDir, hc.goal.Deliverables)
+	if fpErr != nil {
+		// Invalidate/skip cache on any fingerprinting error.
+		fp = ""
+	}
 
-	// Reuse cached failing verify result when workspace is completely unchanged.
-	if fp != "" && goal.LastWorkspaceFP == fp && goal.LastVerifyStatus == "fail" {
-		normTail := verify.NormalizeErrorTail(goal.LastErrorTail)
-		errHash := goal.LastErrorHash
-		if errHash == "" {
-			errHash = verify.ErrorHash(fp, normTail)
+	var res verify.Result
+	useCached := false
+	if fp != "" && hc.goal.LastWorkspaceFP != "" && hc.goal.LastWorkspaceFP == fp && hc.goal.LastVerifyStatus == "fail" {
+		missing, empty, delivErr := verify.CheckDeliverables(workDir, hc.goal.Deliverables)
+		if delivErr == nil {
+			normTail := verify.NormalizeErrorTail(hc.goal.LastErrorTail)
+			errHash := hc.goal.LastErrorHash
+			if errHash == "" {
+				errHash = verify.ErrorHash(fp, hc.goal.LastVerifyExitCode, normTail)
+			}
+			res = verify.Result{
+				Passed:              false,
+				ExitCode:            hc.goal.LastVerifyExitCode,
+				MissingDeliverables: missing,
+				EmptyDeliverables:   empty,
+				Tail:                hc.goal.LastErrorTail,
+				NormalizedTail:      normTail,
+				ErrorHash:           errHash,
+				WorkspaceFP:         fp,
+				Summary:             hc.goal.LastVerifySummary,
+				Cached:              true,
+			}
+			useCached = true
 		}
-		missing, empty, _ := verify.CheckDeliverables(workDir, goal.Deliverables)
-		res = verify.Result{
-			Passed:              false,
-			ExitCode:            goal.LastVerifyExitCode,
-			MissingDeliverables: missing,
-			EmptyDeliverables:   empty,
-			Tail:                goal.LastErrorTail,
-			NormalizedTail:      normTail,
-			ErrorHash:           errHash,
-			WorkspaceFP:         fp,
-			Summary:             goal.LastVerifySummary,
-			Cached:              true,
-		}
-	} else {
-		verifyTimeout := time.Duration(goal.VerifyTimeoutSec) * time.Second
+	}
+
+	if !useCached {
+		verifyTimeout := time.Duration(hc.goal.VerifyTimeoutSec) * time.Second
 		if verifyTimeout <= 0 {
 			verifyTimeout = 120 * time.Second
 		}
 		res = verify.Run(ctx, verify.Options{
 			Cwd:          workDir,
-			VerifyCmd:    goal.VerifyCmd,
-			Deliverables: goal.Deliverables,
+			VerifyCmd:    hc.goal.VerifyCmd,
+			Deliverables: hc.goal.Deliverables,
 			Timeout:      verifyTimeout,
 			WorkspaceFP:  fp,
 		})
 	}
 
 	if res.Passed {
-		_ = st.RecordVerifyPass(goal.ID, waveNum, res.WorkspaceFP, "stop_verify_pass")
-		if waveNum > 0 {
-			_ = st.SetWaveTerminationReason(goal.ID, waveNum, "NO_TOOL_CALL", "")
+		// Record provisional pass ONLY; outer supervisor performs fresh fail-closed verification and terminal commit.
+		if _, err := hc.store.RecordHookVerifyPass(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, res.WorkspaceFP); err != nil {
+			if errors.Is(err, store.ErrStaleGeneration) {
+				return writeEmpty(w)
+			}
+			return err
 		}
 		return writeEmpty(w)
 	}
 
-	// Verify failed or deliverable missing/empty.
-	newStreak, err := st.RecordVerifyFail(
-		goal.ID,
-		waveNum,
-		res.WorkspaceFP,
-		res.ErrorHash,
-		res.Tail,
-		res.Summary,
-		res.ExitCode,
-		true, // increment false_done_intercepts
-		true, // update no_progress_streak
-	)
-	if err != nil {
-		return writeEmpty(w)
-	}
-
-	// Circuit breaker: identical failures >= max_no_progress -> blocked!
-	if newStreak >= goal.MaxNoProgress {
-		_ = st.UpdateGoalStatus(goal.ID, store.StatusBlocked)
-		if waveNum > 0 {
-			_ = st.SetWaveHandoffReason(goal.ID, waveNum, "blocked")
-		}
-		_ = st.LogEvent(goal.ID, waveNum, "stop_blocked",
-			fmt.Sprintf("Circuit breaker tripped: identical failure %d/%d", newStreak, goal.MaxNoProgress),
-			map[string]any{
-				"error_hash": res.ErrorHash,
-				"streak":     newStreak,
-				"cached":     res.Cached,
-			})
-		return writeEmpty(w)
-	}
-
-	// Wave rotation: max hook continuations per wave reached -> hand off to outer supervisor for fresh context.
-	currentConts := 0
-	if activeWave != nil {
-		currentConts = activeWave.HookContinuations
-	}
-	if currentConts >= goal.MaxContinuationsPerWave {
-		if waveNum > 0 {
-			_ = st.SetWaveHandoffReason(goal.ID, waveNum, "wave_rotation")
-		}
-		_ = st.LogEvent(goal.ID, waveNum, "stop_wave_rotation",
-			fmt.Sprintf("Wave %d reached %d/%d hook continuations; requesting outer wave rotation", waveNum, currentConts, goal.MaxContinuationsPerWave),
-			map[string]any{
-				"continuations": currentConts,
-				"streak":        newStreak,
-			})
-		return writeEmpty(w)
-	}
-
-	// Force continuation within current wave.
-	nextCont := currentConts + 1
-	if waveNum > 0 {
-		if c, err := st.IncrementWaveContinuations(goal.ID, waveNum); err == nil {
-			nextCont = c
-		}
-	}
-	_ = st.LogEvent(goal.ID, waveNum, "stop_continue",
-		fmt.Sprintf("Intercepted premature stop (continuation %d/%d, streak %d/%d)", nextCont, goal.MaxContinuationsPerWave, newStreak, goal.MaxNoProgress),
-		map[string]any{
-			"error_hash":    res.ErrorHash,
-			"streak":        newStreak,
-			"continuations": nextCont,
-			"cached":        res.Cached,
-		})
-
-	reason := buildStopContinueReason(goal, res, newStreak, nextCont)
-	return writeJSON(w, StopOutput{
-		Decision: "continue",
-		Reason:   reason,
+	outcome, err := hc.store.ProcessStopFailure(store.StopFailParams{
+		GoalID:       hc.goal.ID,
+		WaveNum:      hc.wave.WaveNum,
+		RunGen:       hc.auth.runGen,
+		ExecutionNum: in.ExecutionNum,
+		WorkspaceFP:  res.WorkspaceFP,
+		ErrorHash:    res.ErrorHash,
+		ErrorTail:    res.Tail,
+		Summary:      res.Summary,
+		ExitCode:     res.ExitCode,
+		Cached:       res.Cached,
+		BuildReason: func(streak, contNum int) string {
+			return buildStopContinueReason(hc.goal, res, streak, contNum)
+		},
 	})
+	if err != nil {
+		if errors.Is(err, store.ErrStaleGeneration) {
+			return writeEmpty(w)
+		}
+		return err
+	}
+
+	if outcome.Decision == "continue" {
+		return writeJSON(w, StopOutput{
+			Decision: "continue",
+			Reason:   outcome.Reason,
+		})
+	}
+	return writeEmpty(w)
 }
 
 func buildStopContinueReason(g *store.Goal, res verify.Result, streak, contNum int) string {
@@ -725,6 +710,7 @@ func buildStopContinueReason(g *store.Goal, res verify.Result, streak, contNum i
 }
 
 // Dispatch routes a hook subcommand name ("session-start", "post-tool-use", "stop").
+// Performs the env fast-path check before reading stdin.
 func Dispatch(ctx context.Context, hookName string, r io.Reader, w io.Writer) error {
 	switch hookName {
 	case "session-start":

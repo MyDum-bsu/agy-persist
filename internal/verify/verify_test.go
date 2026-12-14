@@ -11,7 +11,7 @@ import (
 )
 
 func TestWorkspaceFingerprintGitAndNonGit(t *testing.T) {
-	// Non-git directory fingerprint changes when file content changes, ignores .agy-persist.
+	// Non-git directory fingerprint changes when file content changes.
 	nonGitDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(nonGitDir, "a.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
@@ -19,20 +19,6 @@ func TestWorkspaceFingerprintGitAndNonGit(t *testing.T) {
 	fp1, err := WorkspaceFingerprint(nonGitDir)
 	if err != nil {
 		t.Fatalf("non-git fp1: %v", err)
-	}
-	// Adding .agy-persist/active.json must NOT alter workspace fingerprint.
-	if err := os.MkdirAll(filepath.Join(nonGitDir, ".agy-persist"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(nonGitDir, ".agy-persist", "active.json"), []byte(`{"goal_id":"g1"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fp1b, err := WorkspaceFingerprint(nonGitDir)
-	if err != nil {
-		t.Fatalf("non-git fp1b: %v", err)
-	}
-	if fp1 != fp1b {
-		t.Fatalf("expected .agy-persist to be ignored in non-git fingerprint: %s != %s", fp1, fp1b)
 	}
 	// Modifying a.txt must alter fingerprint.
 	if err := os.WriteFile(filepath.Join(nonGitDir, "a.txt"), []byte("world"), 0o600); err != nil {
@@ -46,7 +32,7 @@ func TestWorkspaceFingerprintGitAndNonGit(t *testing.T) {
 		t.Fatalf("expected non-git fingerprint to change after file edit")
 	}
 
-	// Git repository fingerprint.
+	// Git repository fingerprint (including binary diffs, quoted/spaced names, and gitignored deliverables).
 	gitDir := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -62,90 +48,190 @@ func TestWorkspaceFingerprintGitAndNonGit(t *testing.T) {
 		}
 	}
 	runGit("init")
+	if err := os.WriteFile(filepath.Join(gitDir, ".gitignore"), []byte("ignored.bin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(gitDir, "tracked.txt"), []byte("v1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit("add", "tracked.txt")
+	if err := os.WriteFile(filepath.Join(gitDir, "data.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore", "tracked.txt", "data.bin")
 	runGit("commit", "-m", "init")
 
 	gfp1, err := WorkspaceFingerprint(gitDir)
 	if err != nil {
 		t.Fatalf("git fp1: %v", err)
 	}
-	// Editing tracked file changes fp.
-	if err := os.WriteFile(filepath.Join(gitDir, "tracked.txt"), []byte("v2\n"), 0o600); err != nil {
+
+	// Editing tracked binary file MUST alter fingerprint (P2 #3: binary-safe git diff --binary + content hash).
+	if err := os.WriteFile(filepath.Join(gitDir, "data.bin"), []byte{0x00, 0x01, 0x03, 0xfe}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gfp2, err := WorkspaceFingerprint(gitDir)
+	gfpBin1, err := WorkspaceFingerprint(gitDir)
 	if err != nil {
-		t.Fatalf("git fp2: %v", err)
+		t.Fatalf("git fp bin1: %v", err)
 	}
-	if gfp1 == gfp2 {
-		t.Fatalf("expected git fingerprint to change after editing tracked file")
-	}
-	// Creating and then modifying an untracked file changes fp both times.
-	if err := os.WriteFile(filepath.Join(gitDir, "new.txt"), []byte("a"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(gitDir, "data.bin"), []byte{0x00, 0x01, 0x04, 0xfd}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gfp3, err := WorkspaceFingerprint(gitDir)
+	gfpBin2, err := WorkspaceFingerprint(gitDir)
 	if err != nil {
-		t.Fatalf("git fp3: %v", err)
+		t.Fatalf("git fp bin2: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, "new.txt"), []byte("b"), 0o600); err != nil {
+	if gfp1 == gfpBin1 || gfpBin1 == gfpBin2 {
+		t.Fatalf("expected binary file edits to change git fingerprint")
+	}
+
+	// Untracked file with spaces and quotes (P2 #3: git status -z without C-quoting corruption).
+	oddName := `odd "quoted" name.txt`
+	if err := os.WriteFile(filepath.Join(gitDir, oddName), []byte("first"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gfp4, err := WorkspaceFingerprint(gitDir)
+	gfpOdd1, err := WorkspaceFingerprint(gitDir)
 	if err != nil {
-		t.Fatalf("git fp4: %v", err)
+		t.Fatalf("git fp odd1: %v", err)
 	}
-	if gfp2 == gfp3 || gfp3 == gfp4 {
-		t.Fatalf("expected git fingerprint to track untracked file creation and edits")
+	if err := os.WriteFile(filepath.Join(gitDir, oddName), []byte("second"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gfpOdd2, err := WorkspaceFingerprint(gitDir)
+	if err != nil {
+		t.Fatalf("git fp odd2: %v", err)
+	}
+	if gfpBin2 == gfpOdd1 || gfpOdd1 == gfpOdd2 {
+		t.Fatalf("expected quoted/spaced untracked filename edits to alter fingerprint")
+	}
+
+	// Gitignored deliverable artifact changes MUST alter WorkspaceFingerprintWithDeliverables.
+	dfp1, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"ignored.bin"})
+	if err != nil {
+		t.Fatalf("dfp1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "ignored.bin"), []byte("build-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dfp2, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"ignored.bin"})
+	if err != nil {
+		t.Fatalf("dfp2: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "ignored.bin"), []byte("build-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dfp3, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"ignored.bin"})
+	if err != nil {
+		t.Fatalf("dfp3: %v", err)
+	}
+	if dfp1 == dfp2 || dfp2 == dfp3 {
+		t.Fatalf("expected gitignored deliverable changes to alter fingerprint")
 	}
 }
 
-func TestRunDeliverablesAndVerifyCommand(t *testing.T) {
-	dir := t.TempDir()
+func TestRunDeliverablesRootedConfinementAndPostVerifyCheck(t *testing.T) {
+	parent := t.TempDir()
+	cwd := filepath.Join(parent, "work")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(parent, "sibling.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	// Missing deliverable fails even when verify_cmd succeeds.
+	// P1 #1: No verify_cmd and no deliverables MUST fail closed.
+	noGate := Run(context.Background(), Options{Cwd: cwd, Timeout: 5 * time.Second})
+	if noGate.Passed {
+		t.Fatalf("expected gateless verify.Run to fail closed")
+	}
+
+	// P1 #2: Reject ../ sibling traversal even if sibling exists.
 	res := Run(context.Background(), Options{
-		Cwd:          dir,
-		VerifyCmd:    "echo ok",
-		Deliverables: []string{"report.md"},
-		Timeout:      10 * time.Second,
+		Cwd:          cwd,
+		VerifyCmd:    "true",
+		Deliverables: []string{"../sibling.txt"},
+		Timeout:      5 * time.Second,
 	})
 	if res.Passed {
-		t.Fatalf("expected failure when deliverable missing")
+		t.Fatalf("expected ../ deliverable escape to be rejected")
 	}
-	if len(res.MissingDeliverables) != 1 || res.MissingDeliverables[0] != "report.md" {
-		t.Fatalf("expected missing report.md, got %v", res.MissingDeliverables)
+
+	// P1 #2: Reject absolute path deliverables.
+	res = Run(context.Background(), Options{
+		Cwd:          cwd,
+		VerifyCmd:    "true",
+		Deliverables: []string{outsideFile},
+		Timeout:      5 * time.Second,
+	})
+	if res.Passed {
+		t.Fatalf("expected absolute deliverable path to be rejected")
+	}
+
+	// P1 #2: Reject empty / whitespace deliverable entries.
+	for _, bad := range []string{"", "   ", "\t"} {
+		res = Run(context.Background(), Options{
+			Cwd:          cwd,
+			VerifyCmd:    "true",
+			Deliverables: []string{bad},
+			Timeout:      5 * time.Second,
+		})
+		if res.Passed {
+			t.Fatalf("expected whitespace/empty deliverable %q to be rejected", bad)
+		}
+	}
+
+	// P1 #2: Reject symlink inside cwd escaping outside cwd (via os.OpenRoot).
+	escapeLink := filepath.Join(cwd, "escape.txt")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	res = Run(context.Background(), Options{
+		Cwd:          cwd,
+		VerifyCmd:    "true",
+		Deliverables: []string{"escape.txt"},
+		Timeout:      5 * time.Second,
+	})
+	if res.Passed {
+		t.Fatalf("expected escaping symlink deliverable to be rejected, got %+v", res)
+	}
+
+	// P1 #2: Deliverables checked AFTER verify_cmd — if verify_cmd deletes the deliverable, it MUST fail!
+	if err := os.WriteFile(filepath.Join(cwd, "vanish.txt"), []byte("present before verify"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = Run(context.Background(), Options{
+		Cwd:          cwd,
+		VerifyCmd:    "rm -f vanish.txt",
+		Deliverables: []string{"vanish.txt"},
+		Timeout:      5 * time.Second,
+	})
+	if res.Passed || len(res.MissingDeliverables) != 1 || res.MissingDeliverables[0] != "vanish.txt" {
+		t.Fatalf("expected post-verify check to catch deleted deliverable, got %+v", res)
+	}
+
+	// P1 #2: Deliverable created by verify_cmd passes post-verify check!
+	res = Run(context.Background(), Options{
+		Cwd:          cwd,
+		VerifyCmd:    "echo built > created.txt",
+		Deliverables: []string{"created.txt"},
+		Timeout:      5 * time.Second,
+	})
+	if !res.Passed || res.ExitCode != 0 {
+		t.Fatalf("expected post-verify created deliverable to pass, got %+v", res)
 	}
 
 	// Empty deliverable fails.
-	if err := os.WriteFile(filepath.Join(dir, "report.md"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cwd, "empty.txt"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res = Run(context.Background(), Options{
-		Cwd:          dir,
-		VerifyCmd:    "echo ok",
-		Deliverables: []string{"report.md"},
-		Timeout:      10 * time.Second,
+		Cwd:          cwd,
+		VerifyCmd:    "true",
+		Deliverables: []string{"empty.txt"},
+		Timeout:      5 * time.Second,
 	})
 	if res.Passed || len(res.EmptyDeliverables) != 1 {
 		t.Fatalf("expected empty deliverable failure, got %+v", res)
-	}
-
-	// Non-empty deliverable + exit 0 passes.
-	if err := os.WriteFile(filepath.Join(dir, "report.md"), []byte("# Done\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	res = Run(context.Background(), Options{
-		Cwd:          dir,
-		VerifyCmd:    "echo ok",
-		Deliverables: []string{"report.md"},
-		Timeout:      10 * time.Second,
-	})
-	if !res.Passed || res.ExitCode != 0 {
-		t.Fatalf("expected pass, got %+v", res)
 	}
 }
 
@@ -166,7 +252,7 @@ func TestRunTimeoutKillsProcessGroup(t *testing.T) {
 	}
 }
 
-func TestNormalizeErrorTailDeterminism(t *testing.T) {
+func TestNormalizeErrorTailAndExitCodeErrorHash(t *testing.T) {
 	a := "\x1b[31mFAIL\x1b[0m 2026-12-14T06:42:27Z TestFoo (0.123s) ptr=0x7f12ab34"
 	b := "FAIL 2026-12-14T09:11:02.456Z TestFoo (1.987s) ptr=0xdeadbeef01"
 	na := NormalizeErrorTail(a)
@@ -174,8 +260,12 @@ func TestNormalizeErrorTailDeterminism(t *testing.T) {
 	if na != nb {
 		t.Fatalf("expected identical normalized tails:\nA: %q\nB: %q", na, nb)
 	}
-	if ErrorHash("fp1", na) != ErrorHash("fp1", nb) {
-		t.Fatalf("expected identical error hashes")
+	if ErrorHash("fp1", 1, na) != ErrorHash("fp1", 1, nb) {
+		t.Fatalf("expected identical error hashes for same exit code")
+	}
+	// P2 #3: Distinct exit codes with identical (even silent empty) tail MUST NOT collide!
+	if ErrorHash("fp1", 1, "") == ErrorHash("fp1", 2, "") {
+		t.Fatalf("expected distinct error hashes for silent failures with exit 1 vs exit 2")
 	}
 	if strings.Contains(na, "0x") || strings.Contains(na, "2026") {
 		t.Fatalf("unexpected unnormalized token in %q", na)

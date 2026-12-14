@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,10 +19,13 @@ import (
 	"agy-persist/internal/verify"
 )
 
-const maxStderrCapture = 64 * 1024
+const (
+	maxStderrCapture = 64 * 1024
+	pipeDrainTimeout = 2 * time.Second
+)
 
 // Supervisor orchestrates multi-wave execution, fail-closed verification, quota resting,
-// and crash/signal recovery for persistent goals.
+// hard budgets, workspace locking, and crash/signal recovery for persistent goals.
 type Supervisor struct {
 	Store  *store.Store
 	Logger io.Writer
@@ -44,6 +48,10 @@ func (s *Supervisor) logf(format string, args ...any) {
 
 // BuildAgyArgs constructs the exact `agy` CLI flags verified for agy v1.5.30.
 func BuildAgyArgs(g *store.Goal, prompt, resumeConvID string) []string {
+	return buildAgyArgsWithTimeout(g, prompt, resumeConvID, time.Duration(g.WaveTimeoutSec)*time.Second)
+}
+
+func buildAgyArgsWithTimeout(g *store.Goal, prompt, resumeConvID string, waveTimeout time.Duration) []string {
 	model := g.Model
 	if model == "" {
 		model = "gemini-4-neon"
@@ -62,13 +70,45 @@ func BuildAgyArgs(g *store.Goal, prompt, resumeConvID string) []string {
 	if strings.TrimSpace(resumeConvID) != "" {
 		args = append(args, "--resume", strings.TrimSpace(resumeConvID))
 	}
-	if g.WaveTimeoutSec > 0 {
-		args = append(args, "--print-timeout", (time.Duration(g.WaveTimeoutSec) * time.Second).String())
+	if waveTimeout > 0 {
+		rounded := waveTimeout.Round(time.Second)
+		if rounded <= 0 {
+			rounded = time.Second
+		}
+		args = append(args, "--print-timeout", rounded.String())
 	}
 	return args
 }
 
-// RunGoal drives a goal until completion, block, pause/cancel, budget exhaustion, or quota wait exhaustion.
+// ResumeGoal acquires the exclusive per-workspace lock FIRST, reconciles & terminates any surviving
+// orphaned child process groups, prepares resume in SQLite, and drives the supervisor loop while
+// holding the same lock.
+func (s *Supervisor) ResumeGoal(ctx context.Context, goalID string, overrides store.ResumeOverrides) (*store.Goal, int, error) {
+	goal, err := s.Store.GetGoal(goalID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := ValidateModel(goal.Model); err != nil {
+		return nil, 0, err
+	}
+	lock, err := store.AcquireWorkspaceLock(goal.Cwd)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() {
+		_ = lock.Release()
+	}()
+
+	resumed, recovered, err := s.Store.PrepareResume(goalID, overrides)
+	if err != nil {
+		return nil, recovered, err
+	}
+	finalGoal, runErr := s.runGoalLocked(ctx, resumed.ID)
+	return finalGoal, recovered, runErr
+}
+
+// RunGoal acquires the exclusive per-workspace lock and drives a goal until completion, block,
+// pause/cancel, budget exhaustion, launch failure, or quota wait exhaustion.
 func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, error) {
 	goal, err := s.Store.GetGoal(goalID)
 	if err != nil {
@@ -77,40 +117,91 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 	if err := ValidateModel(goal.Model); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(goal.VerifyCmd) == "" && len(goal.Deliverables) == 0 {
+		return nil, errors.New("goal has neither verify_cmd nor deliverables configured")
+	}
+	if err := verify.ValidateDeliverables(goal.Deliverables); err != nil {
+		return nil, fmt.Errorf("invalid goal deliverables: %w", err)
+	}
 
+	lock, err := store.AcquireWorkspaceLock(goal.Cwd)
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
-		_ = hooks.RemoveActivePointer(goal.Cwd, goalID)
+		_ = lock.Release()
+	}()
+
+	return s.runGoalLocked(ctx, goalID)
+}
+
+func remainingWallBudget(g *store.Goal) (time.Duration, bool) {
+	if g.WallBudgetSec <= 0 {
+		return 0, false
+	}
+	remSec := float64(g.WallBudgetSec) - g.WallSeconds
+	if remSec <= 0 {
+		return 0, true
+	}
+	return time.Duration(remSec * float64(time.Second)), true
+}
+
+func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.Goal, error) {
+	supPID := os.Getpid()
+	supPGID := syscall.Getpgrp()
+	supTicks := store.ProcessStartTicks(supPID)
+
+	runGen, runToken, err := s.Store.StartSupervisorRun(goalID, supPID, supPGID, supTicks)
+	if err != nil {
+		if errors.Is(err, store.ErrGoalNotActive) {
+			return s.Store.GetGoal(goalID)
+		}
+		return nil, err
+	}
+	defer func() {
+		_ = s.Store.ClearSupervisorProcess(goalID, runGen)
 	}()
 
 	for {
 		if ctx.Err() != nil {
-			s.handleInterruptPause(goalID, 0)
+			s.handleInterruptPause(goalID, 0, runGen, 0)
 			return s.Store.GetGoal(goalID)
 		}
 
-		goal, err = s.Store.GetGoal(goalID)
+		goal, err := s.Store.GetGoal(goalID)
 		if err != nil {
 			return nil, err
 		}
 
-		// Stop if terminal or externally paused/canceled/blocked.
-		if goal.Status != store.StatusActive {
+		// Stop immediately if terminal or externally paused/canceled/blocked.
+		if goal.Status != store.StatusActive || goal.RunGen != runGen {
 			return goal, nil
 		}
 
-		// Enforce budgets before starting a new wave.
-		if goal.WallBudgetSec > 0 && goal.WallSeconds >= float64(goal.WallBudgetSec) {
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusFailed)
-			_ = s.Store.LogEvent(goalID, goal.CurrentWave, "wall_budget_exceeded",
-				fmt.Sprintf("Wall budget exhausted (%.1fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec), nil)
-			s.logf("goal %s reached wall budget (%ds); stopping", goalID, goal.WallBudgetSec)
+		// Enforce hard wall & token budgets before launching a wave.
+		remWall, hasWallBudget := remainingWallBudget(goal)
+		if hasWallBudget && remWall <= 0 {
+			_, err := s.Store.TransitionToBudgetLimited(
+				goalID, 0, runGen, "", "", "", 0,
+				"wall_budget_exceeded",
+				fmt.Sprintf("Wall budget exhausted (%.1fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec),
+			)
+			if err != nil {
+				return nil, err
+			}
+			s.logf("goal %s reached wall budget (%ds); stopping as budget_limited", goalID, goal.WallBudgetSec)
 			return s.Store.GetGoal(goalID)
 		}
 		if goal.TokenBudget > 0 && goal.TotalTokens >= goal.TokenBudget {
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusFailed)
-			_ = s.Store.LogEvent(goalID, goal.CurrentWave, "token_budget_exceeded",
-				fmt.Sprintf("Token budget exhausted (%d >= %d)", goal.TotalTokens, goal.TokenBudget), nil)
-			s.logf("goal %s reached token budget (%d); stopping", goalID, goal.TokenBudget)
+			_, err := s.Store.TransitionToBudgetLimited(
+				goalID, 0, runGen, "", "", "", 0,
+				"token_budget_exceeded",
+				fmt.Sprintf("Token budget exhausted (%d >= %d)", goal.TotalTokens, goal.TokenBudget),
+			)
+			if err != nil {
+				return nil, err
+			}
+			s.logf("goal %s reached token budget (%d); stopping as budget_limited", goalID, goal.TokenBudget)
 			return s.Store.GetGoal(goalID)
 		}
 
@@ -119,36 +210,60 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 			return nil, err
 		}
 		if workWaves >= goal.MaxWaves {
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusBlocked)
+			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusBlocked); err != nil {
+				return nil, err
+			}
 			_ = s.Store.LogEvent(goalID, goal.CurrentWave, "max_waves_reached",
 				fmt.Sprintf("Reached max waves limit (%d/%d) without passing verification", workWaves, goal.MaxWaves), nil)
 			s.logf("goal %s reached max waves (%d); marking blocked", goalID, goal.MaxWaves)
 			return s.Store.GetGoal(goalID)
 		}
 
-		prevWaves, _ := s.Store.ListWaves(goalID)
-		wave, err := s.Store.StartWave(goalID)
+		prevWaves, err := s.Store.ListWaves(goalID)
 		if err != nil {
 			return nil, err
 		}
-
-		if err := hooks.WriteActivePointer(goal.Cwd, hooks.ActivePointer{
-			GoalID:   goal.ID,
-			DBPath:   s.Store.DBPath(),
-			WaveNum:  wave.WaveNum,
-			StateDir: s.Store.StateDir(),
-			PID:      os.Getpid(),
-		}); err != nil {
-			return nil, fmt.Errorf("write active pointer: %w", err)
+		wave, err := s.Store.StartWave(goalID, runGen)
+		if err != nil {
+			if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
+				return s.Store.GetGoal(goalID)
+			}
+			return nil, err
 		}
 
+		// Derive per-wave timeout as min(wave_timeout, remaining_wall_budget).
+		effWaveTimeout := time.Duration(goal.WaveTimeoutSec) * time.Second
+		cappedByWallBudget := false
+		if hasWallBudget {
+			if effWaveTimeout <= 0 || remWall <= effWaveTimeout {
+				effWaveTimeout = remWall
+				cappedByWallBudget = true
+			}
+		}
+
+		priorTokens := goal.TotalTokens
 		prompt := BuildWavePrompt(goal, wave.WaveNum, prevWaves)
-		s.logf("goal %s: starting wave %d/%d (model=%s effort=%s)", goal.ID, wave.WaveNum, goal.MaxWaves, goal.Model, goal.Effort)
+		s.logf("goal %s: starting wave %d/%d (gen=%d model=%s effort=%s)", goal.ID, wave.WaveNum, goal.MaxWaves, runGen, goal.Model, goal.Effort)
 
 		waveStart := time.Now()
-		execRes := s.runWaveProcess(ctx, goal, wave, prompt, "")
+		execRes := s.runWaveProcess(ctx, goal, wave, runGen, runToken, prompt, "", effWaveTimeout, cappedByWallBudget, priorTokens)
 		wallDelta := time.Since(waveStart).Seconds()
-		_ = s.Store.AddWallSeconds(goal.ID, wallDelta)
+		if err := s.Store.AddWallSeconds(goal.ID, wallDelta); err != nil {
+			return nil, err
+		}
+
+		// Explicit handling of missing/unlaunchable agy binary: fail immediately, NEVER run outer verify or mark complete.
+		if execRes.LaunchFailed {
+			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "launch_failed", "", execRes.ErrText, false, wallDelta); err != nil {
+				return nil, err
+			}
+			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusFailed); err != nil {
+				return nil, err
+			}
+			_ = s.Store.LogEvent(goalID, wave.WaveNum, "wave_launch_failed", execRes.ErrText, nil)
+			failedGoal, _ := s.Store.GetGoal(goalID)
+			return failedGoal, fmt.Errorf("launch wave %d failed: %s", wave.WaveNum, execRes.ErrText)
+		}
 
 		// Reload state in case hooks or external CLI updated SQLite during wave execution.
 		goal, err = s.Store.GetGoal(goalID)
@@ -157,31 +272,67 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 		}
 		curWave, _ := s.Store.GetWave(goalID, wave.WaveNum)
 
-		// 1. Handle SIGINT/SIGTERM gracefully: mark wave interrupted, goal paused (unless already canceled).
+		// 1. Handle SIGINT/SIGTERM gracefully: preserve canceled/paused, else pause cleanly.
 		if ctx.Err() != nil {
-			s.handleInterruptPause(goalID, wave.WaveNum)
+			s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta)
 			return s.Store.GetGoal(goalID)
 		}
 
-		// 2. Respect external pause/cancel issued while wave was running.
+		// 2. Respect external pause/cancel (or Stop hook USER_CANCELED) BEFORE quota/verify/retry.
 		if goal.Status == store.StatusPaused || goal.Status == store.StatusCanceled {
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
+			_ = s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
 			return goal, nil
 		}
 
-		// 3. Detect quota / 429 / rate-limit errors -> rest with zero tokens burned.
+		// 3. Hard token budget enforcement (live mid-wave cancel OR post-wave total).
+		if execRes.TokenBudgetExceeded || (goal.TokenBudget > 0 && goal.TotalTokens >= goal.TokenBudget) {
+			if _, err := s.Store.TransitionToBudgetLimited(
+				goalID, wave.WaveNum, runGen,
+				"token_budget_exceeded", execRes.Summary.FinishedReason,
+				fmt.Sprintf("token budget exceeded (%d >= %d)", goal.TotalTokens, goal.TokenBudget),
+				wallDelta,
+				"token_budget_exceeded",
+				fmt.Sprintf("Token budget exhausted during wave %d (%d >= %d)", wave.WaveNum, goal.TotalTokens, goal.TokenBudget),
+			); err != nil {
+				return nil, err
+			}
+			s.logf("goal %s: token budget exceeded (%d >= %d); stopping as budget_limited", goalID, goal.TotalTokens, goal.TokenBudget)
+			return s.Store.GetGoal(goalID)
+		}
+
+		// 4. Hard wall budget enforcement (wave timed out against wall budget OR total wall exhausted).
+		remWallAfterWave, hasWallAfterWave := remainingWallBudget(goal)
+		if execRes.WallBudgetExceeded || (hasWallAfterWave && remWallAfterWave <= 0) {
+			if _, err := s.Store.TransitionToBudgetLimited(
+				goalID, wave.WaveNum, runGen,
+				"wall_budget_exceeded", execRes.Summary.FinishedReason,
+				fmt.Sprintf("wall budget exceeded (%.1fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec),
+				wallDelta,
+				"wall_budget_exceeded",
+				fmt.Sprintf("Wall budget exhausted during wave %d (%.1fs >= %ds)", wave.WaveNum, goal.WallSeconds, goal.WallBudgetSec),
+			); err != nil {
+				return nil, err
+			}
+			s.logf("goal %s: wall budget exceeded (%.1fs >= %ds); stopping as budget_limited", goalID, goal.WallSeconds, goal.WallBudgetSec)
+			return s.Store.GetGoal(goalID)
+		}
+
+		// 5. Detect genuine provider quota / HTTP 429 / rate-limit errors -> rest with zero tokens burned.
 		if IsQuotaError(execRes.Summary, execRes.Stderr) {
 			errMsg := strings.TrimSpace(execRes.Summary.Error)
 			if errMsg == "" {
 				errMsg = strings.TrimSpace(execRes.Stderr)
 			}
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, store.WaveUsageLimited, "usage_limited", execRes.Summary.FinishedReason, errMsg, false, wallDelta)
-
-			waits, _ := s.Store.IncrementQuotaWaits(goalID)
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusUsageLimited)
-			_ = s.Store.LogEvent(goalID, wave.WaveNum, "usage_limited",
-				fmt.Sprintf("Quota/rate limit hit (%d/%d): %s", waits, goal.MaxQuotaWaits, truncateText(errMsg, 300)),
-				map[string]any{"quota_waits": waits, "max_quota_waits": goal.MaxQuotaWaits})
+			waits, transitioned, err := s.Store.TransitionToUsageLimited(
+				goalID, wave.WaveNum, runGen, execRes.Summary.FinishedReason, truncateText(errMsg, 300), wallDelta, goal.MaxQuotaWaits,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if !transitioned {
+				// External pause/cancel happened concurrently; never override it.
+				return s.Store.GetGoal(goalID)
+			}
 
 			if waits > goal.MaxQuotaWaits {
 				s.logf("goal %s: exceeded max quota waits (%d/%d); stopping as usage_limited", goalID, waits, goal.MaxQuotaWaits)
@@ -197,76 +348,171 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 				mult = 4
 			}
 			backoff := base * time.Duration(mult)
-			s.logf("goal %s: usage_limited (%d/%d), resting %s with 0 tokens burned", goalID, waits, goal.MaxQuotaWaits, backoff)
 
+			// Never sleep past the remaining wall budget.
+			if hasWallAfterWave && backoff >= remWallAfterWave {
+				if _, err := s.Store.TransitionToBudgetLimited(
+					goalID, 0, runGen, "", "", "", 0,
+					"wall_budget_exceeded",
+					fmt.Sprintf("Quota backoff (%s) exceeds remaining wall budget (%s)", backoff, remWallAfterWave.Round(time.Millisecond)),
+				); err != nil {
+					return nil, err
+				}
+				s.logf("goal %s: quota backoff (%s) exceeds remaining wall budget (%s); stopping as budget_limited", goalID, backoff, remWallAfterWave.Round(time.Millisecond))
+				return s.Store.GetGoal(goalID)
+			}
+
+			s.logf("goal %s: usage_limited (%d/%d), resting %s with 0 tokens burned", goalID, waits, goal.MaxQuotaWaits, backoff)
+			sleepStart := time.Now()
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				s.handleInterruptPause(goalID, 0)
+				_ = s.Store.AddWallSeconds(goal.ID, time.Since(sleepStart).Seconds())
+				s.handleInterruptPause(goalID, 0, runGen, 0)
 				return s.Store.GetGoal(goalID)
 			case <-timer.C:
+				if err := s.Store.AddWallSeconds(goal.ID, time.Since(sleepStart).Seconds()); err != nil {
+					return nil, err
+				}
 			}
 
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusActive)
-			_ = s.Store.LogEvent(goalID, wave.WaveNum, "quota_resumed",
-				fmt.Sprintf("Quota backoff (%s) finished; resuming wave loop", backoff), nil)
+			// Atomically resume usage_limited -> active ONLY if not externally paused/canceled during sleep!
+			resumed, err := s.Store.ResumeFromUsageLimited(goalID, wave.WaveNum, runGen, backoff)
+			if err != nil {
+				return nil, err
+			}
+			if !resumed {
+				return s.Store.GetGoal(goalID)
+			}
 			continue
 		}
 
-		// 4. Respect Stop-hook circuit breaker if it already marked goal blocked.
+		// 6. Respect Stop-hook circuit breaker if it already marked goal blocked.
 		if goal.Status == store.StatusBlocked {
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
+			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
+				return nil, err
+			}
 			s.logf("goal %s: blocked by no-progress circuit breaker (%d/%d)", goalID, goal.NoProgressStreak, goal.MaxNoProgress)
 			return goal, nil
 		}
 
-		// 5. FAIL-CLOSED OUTER VERIFICATION: ALWAYS execute verify.Run fresh after every wave!
+		// 7. Re-read goal status right BEFORE outer verify (never verify or commit if paused/canceled).
+		goal, err = s.Store.GetGoal(goalID)
+		if err != nil {
+			return nil, err
+		}
+		if goal.Status != store.StatusActive || goal.RunGen != runGen {
+			_ = s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
+			return goal, nil
+		}
+
+		// 8. FAIL-CLOSED OUTER VERIFICATION: ALWAYS execute verify.Run fresh after every wave!
 		verifyTimeout := time.Duration(goal.VerifyTimeoutSec) * time.Second
 		if verifyTimeout <= 0 {
 			verifyTimeout = 120 * time.Second
 		}
+		if remWall, hasBudget := remainingWallBudget(goal); hasBudget {
+			if remWall <= 0 {
+				_, err := s.Store.TransitionToBudgetLimited(
+					goalID, wave.WaveNum, runGen, "wall_budget_exceeded", execRes.Summary.FinishedReason,
+					"wall budget exhausted before outer verification", wallDelta,
+					"wall_budget_exceeded",
+					fmt.Sprintf("Wall budget exhausted before outer verify on wave %d", wave.WaveNum),
+				)
+				if err != nil {
+					return nil, err
+				}
+				return s.Store.GetGoal(goalID)
+			}
+			if remWall < verifyTimeout {
+				verifyTimeout = remWall
+			}
+		}
+
+		verifyStart := time.Now()
 		vres := verify.Run(ctx, verify.Options{
 			Cwd:          goal.Cwd,
 			VerifyCmd:    goal.VerifyCmd,
 			Deliverables: goal.Deliverables,
 			Timeout:      verifyTimeout,
 		})
+		verifyDelta := time.Since(verifyStart).Seconds()
+		if err := s.Store.AddWallSeconds(goal.ID, verifyDelta); err != nil {
+			return nil, err
+		}
+
+		if ctx.Err() != nil {
+			s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta)
+			return s.Store.GetGoal(goalID)
+		}
 
 		if vres.Passed {
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, store.WaveCompleted, "verified", execRes.Summary.FinishedReason, "", true, wallDelta)
-			_ = s.Store.RecordVerifyPass(goalID, wave.WaveNum, vres.WorkspaceFP, "outer_verify_pass")
-			_ = s.Store.LogEvent(goalID, wave.WaveNum, "goal_complete",
-				fmt.Sprintf("Goal verified complete after wave %d", wave.WaveNum), nil)
+			// Single atomic SQLite transaction committing wave completed + verify_passed=1 + goal complete + completed_at.
+			if err := s.Store.CommitWaveAndGoalComplete(goalID, wave.WaveNum, runGen, vres.WorkspaceFP, execRes.Summary.FinishedReason, wallDelta); err != nil {
+				if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
+					// Goal was paused or canceled while outer verification was running; preserve that state!
+					latest, _ := s.Store.GetGoal(goalID)
+					handoff := "interrupted"
+					if latest != nil {
+						handoff = latest.Status
+					}
+					_ = s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, handoff, execRes.Summary.FinishedReason, "", false, wallDelta)
+					return latest, nil
+				}
+				return nil, err
+			}
 			s.logf("goal %s: outer verification PASSED on wave %d; complete", goalID, wave.WaveNum)
 			return s.Store.GetGoal(goalID)
 		}
 
-		// Outer verify FAILED (fail-closed overrides any premature complete status).
-		if goal.Status == store.StatusComplete {
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusActive)
+		// Outer verify FAILED — re-read goal to respect any pause/cancel issued during verify.
+		goal, err = s.Store.GetGoal(goalID)
+		if err != nil {
+			return nil, err
+		}
+		if goal.Status != store.StatusActive || goal.RunGen != runGen {
+			_ = s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
+			return goal, nil
+		}
+
+		// If outer verify pushed wall time over budget, stop as budget_limited instead of spinning another wave.
+		if remAfterVerify, hasBudget := remainingWallBudget(goal); hasBudget && remAfterVerify <= 0 {
+			if _, err := s.Store.TransitionToBudgetLimited(
+				goalID, wave.WaveNum, runGen, "wall_budget_exceeded", execRes.Summary.FinishedReason,
+				"wall budget exhausted after outer verification", wallDelta,
+				"wall_budget_exceeded",
+				fmt.Sprintf("Wall budget exhausted after outer verify on wave %d (%.1fs >= %ds)", wave.WaveNum, goal.WallSeconds, goal.WallBudgetSec),
+			); err != nil {
+				return nil, err
+			}
+			return s.Store.GetGoal(goalID)
 		}
 
 		hookRotatedSameState := curWave != nil &&
 			curWave.HandoffReason == "wave_rotation" &&
+			vres.WorkspaceFP != "" &&
 			vres.WorkspaceFP == goal.LastWorkspaceFP &&
 			vres.ErrorHash == goal.LastErrorHash
 
 		newStreak := goal.NoProgressStreak
 		if !hookRotatedSameState {
 			var recErr error
-			newStreak, recErr = s.Store.RecordVerifyFail(
+			newStreak, recErr = s.Store.RecordOuterVerifyFail(
 				goalID,
 				wave.WaveNum,
+				runGen,
 				vres.WorkspaceFP,
 				vres.ErrorHash,
 				vres.Tail,
 				vres.Summary,
 				vres.ExitCode,
-				false, // outer verify is not a Stop-hook false_done intercept
-				true,  // update no_progress_streak
+				true, // update no_progress_streak
 			)
 			if recErr != nil {
+				if errors.Is(recErr, store.ErrGoalNotActive) || errors.Is(recErr, store.ErrStaleGeneration) {
+					return s.Store.GetGoal(goalID)
+				}
 				return nil, recErr
 			}
 		}
@@ -280,8 +526,12 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 			})
 
 		if newStreak >= goal.MaxNoProgress {
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
-			_ = s.Store.UpdateGoalStatus(goalID, store.StatusBlocked)
+			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
+				return nil, err
+			}
+			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusBlocked); err != nil {
+				return nil, err
+			}
 			_ = s.Store.LogEvent(goalID, wave.WaveNum, "goal_blocked",
 				fmt.Sprintf("Outer circuit breaker tripped (%d/%d identical failures)", newStreak, goal.MaxNoProgress), nil)
 			s.logf("goal %s: blocked after %d/%d identical failures", goalID, newStreak, goal.MaxNoProgress)
@@ -304,138 +554,238 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 			waveStatus = store.WaveFailed
 		}
 
-		_ = s.Store.FinishWave(goalID, wave.WaveNum, waveStatus, handoffReason, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta)
+		if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, waveStatus, handoffReason, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
+			return nil, err
+		}
 		s.logf("goal %s: wave %d ended (%s); outer verify failed (%s) -> shifting to fresh wave %d",
 			goalID, wave.WaveNum, handoffReason, vres.Summary, wave.WaveNum+1)
 	}
 }
 
-func (s *Supervisor) handleInterruptPause(goalID string, waveNum int) {
-	if waveNum > 0 {
-		_ = s.Store.FinishWave(goalID, waveNum, store.WaveInterrupted, "signal_pause", "", "interrupted by signal", false, 0)
-	}
+func (s *Supervisor) handleInterruptPause(goalID string, waveNum int, runGen int64, wallDelta float64) {
 	g, err := s.Store.GetGoal(goalID)
-	if err == nil && g.Status != store.StatusComplete && g.Status != store.StatusCanceled {
-		_ = s.Store.UpdateGoalStatus(goalID, store.StatusPaused)
+	handoff := "signal_pause"
+	if err == nil && g.Status == store.StatusCanceled {
+		handoff = "canceled"
+	} else if err == nil && g.Status == store.StatusPaused {
+		handoff = "paused"
+	}
+	if waveNum > 0 {
+		_ = s.Store.FinishWave(goalID, waveNum, runGen, store.WaveInterrupted, handoff, "", "interrupted by signal", false, wallDelta)
+	}
+	// Only transition active or usage_limited -> paused; NEVER overwrite canceled, complete, blocked, or already paused.
+	transitioned, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive, store.StatusUsageLimited}, store.StatusPaused)
+	if err == nil && transitioned {
 		_ = s.Store.LogEvent(goalID, waveNum, "goal_paused", "Supervisor received signal; paused cleanly", nil)
 	}
 }
 
-type waveExecResult struct {
-	Summary  StreamSummary
-	Stderr   string
-	ErrText  string
-	ExitCode int
-	TimedOut bool
+func buildChildEnv(base []string, g *store.Goal, waveNum int, runGen int64, runToken, dbPath string) []string {
+	filtered := make([]string, 0, len(base)+5)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "AGY_PERSIST_") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return append(filtered,
+		hooks.EnvGoalID+"="+g.ID,
+		hooks.EnvWave+"="+strconv.Itoa(waveNum),
+		hooks.EnvGen+"="+strconv.FormatInt(runGen, 10),
+		hooks.EnvToken+"="+runToken,
+		hooks.EnvDBPath+"="+dbPath,
+	)
 }
 
-func (s *Supervisor) runWaveProcess(ctx context.Context, g *store.Goal, w *store.Wave, prompt, resumeConvID string) waveExecResult {
+type waveExecResult struct {
+	Summary             StreamSummary
+	Stderr              string
+	ErrText             string
+	ExitCode            int
+	TimedOut            bool
+	LaunchFailed        bool
+	TokenBudgetExceeded bool
+	WallBudgetExceeded  bool
+}
+
+func (s *Supervisor) runWaveProcess(
+	ctx context.Context,
+	g *store.Goal,
+	w *store.Wave,
+	runGen int64,
+	runToken string,
+	prompt string,
+	resumeConvID string,
+	effWaveTimeout time.Duration,
+	cappedByWallBudget bool,
+	priorTokens int64,
+) waveExecResult {
 	var res waveExecResult
 
-	args := BuildAgyArgs(g, prompt, resumeConvID)
+	args := buildAgyArgsWithTimeout(g, prompt, resumeConvID, effWaveTimeout)
 	agyBin := g.AgyBin
 	if agyBin == "" {
 		agyBin = "agy"
 	}
 
-	cmd := exec.Command(agyBin, args...)
-	cmd.Dir = g.Cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = append(os.Environ(),
-		hooks.EnvGoalID+"="+g.ID,
-		hooks.EnvDBPath+"="+s.Store.DBPath(),
-		hooks.EnvWave+"="+strconv.Itoa(w.WaveNum),
-	)
-
-	stdoutPipe, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
+		res.LaunchFailed = true
 		res.ErrText = fmt.Sprintf("stdout pipe: %v", err)
 		res.ExitCode = 1
 		return res
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		res.LaunchFailed = true
 		res.ErrText = fmt.Sprintf("stderr pipe: %v", err)
 		res.ExitCode = 1
 		return res
 	}
 
+	cmd := exec.Command(agyBin, args...)
+	cmd.Dir = g.Cwd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = pipeDrainTimeout
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	cmd.Env = buildChildEnv(os.Environ(), g, w.WaveNum, runGen, runToken, s.Store.DBPath())
+
 	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		res.LaunchFailed = true
 		res.ErrText = fmt.Sprintf("start %s: %v", agyBin, err)
 		res.ExitCode = 127
 		return res
 	}
 
-	pgid := cmd.Process.Pid
-	_ = s.Store.SetWavePID(g.ID, w.WaveNum, pgid)
+	// Close parent write ends immediately so EOF propagates when child closes stdout/stderr.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	childPID := cmd.Process.Pid
+	childPGID := childPID
+	_ = s.Store.SetWaveProcess(g.ID, w.WaveNum, runGen, childPID, childPGID, store.ProcessStartTicks(childPID))
 
 	var waveCtx context.Context
 	var waveCancel context.CancelFunc
-	if g.WaveTimeoutSec > 0 {
-		waveCtx, waveCancel = context.WithTimeout(ctx, time.Duration(g.WaveTimeoutSec)*time.Second)
+	if effWaveTimeout > 0 {
+		waveCtx, waveCancel = context.WithTimeout(ctx, effWaveTimeout)
 	} else {
 		waveCtx, waveCancel = context.WithCancel(ctx)
 	}
 	defer waveCancel()
 
-	// Watch context cancellation / wave timeout and terminate child process group cleanly.
+	var tokenExceeded atomic.Bool
+
+	// Watch context cancellation / timeout / live token budget exceedance and terminate child process group cleanly.
 	procDone := make(chan struct{})
+	var killerWG sync.WaitGroup
+	killerWG.Add(1)
 	go func() {
+		defer killerWG.Done()
 		select {
 		case <-procDone:
 			return
 		case <-waveCtx.Done():
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			_ = syscall.Kill(-childPGID, syscall.SIGTERM)
 			select {
 			case <-procDone:
 				return
-			case <-time.After(2 * time.Second):
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			case <-time.After(1500 * time.Millisecond):
+				_ = syscall.Kill(-childPGID, syscall.SIGKILL)
 			}
 		}
 	}()
 
-	var wg sync.WaitGroup
-	var stderrText string
-	wg.Add(1)
+	var (
+		stderrText string
+		summary    StreamSummary
+		scanErr    error
+	)
+
+	readersDone := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		limited := io.LimitReader(stderrPipe, maxStderrCapture)
-		b, _ := io.ReadAll(limited)
-		_, _ = io.Copy(io.Discard, stderrPipe)
-		stderrText = string(b)
+		var rwg sync.WaitGroup
+		rwg.Add(2)
+
+		go func() {
+			defer rwg.Done()
+			limited := io.LimitReader(stderrR, maxStderrCapture)
+			b, _ := io.ReadAll(limited)
+			_, _ = io.Copy(io.Discard, stderrR)
+			stderrText = string(b)
+		}()
+
+		go func() {
+			defer rwg.Done()
+			var lastConvID string
+			summary, scanErr = ParseStream(stdoutR, func(sum StreamSummary) {
+				if sum.ConversationID != "" && sum.ConversationID != lastConvID {
+					lastConvID = sum.ConversationID
+					_ = s.Store.SetWaveConversationID(g.ID, w.WaveNum, runGen, sum.ConversationID)
+				}
+				if hasUsage(sum.Usage) || sum.NumTurns > 0 {
+					_ = s.Store.UpdateWaveUsage(g.ID, w.WaveNum, runGen, sum.Usage, sum.NumTurns, sum.DurationSeconds)
+				}
+				if g.TokenBudget > 0 && priorTokens+EffectiveTokenCount(sum.Usage) >= g.TokenBudget {
+					if tokenExceeded.CompareAndSwap(false, true) {
+						waveCancel()
+					}
+				}
+			})
+		}()
+
+		rwg.Wait()
+		close(readersDone)
 	}()
 
-	var lastConvID string
-	summary, scanErr := ParseStream(stdoutPipe, func(sum StreamSummary) {
-		if sum.ConversationID != "" && sum.ConversationID != lastConvID {
-			lastConvID = sum.ConversationID
-			_ = s.Store.SetWaveConversationID(g.ID, w.WaveNum, sum.ConversationID)
-		}
-		if hasUsage(sum.Usage) || sum.NumTurns > 0 {
-			_ = s.Store.UpdateWaveUsage(g.ID, w.WaveNum, sum.Usage, sum.NumTurns, sum.DurationSeconds)
-		}
-	})
-
-	wg.Wait()
 	waitErr := cmd.Wait()
 	close(procDone)
+	killerWG.Wait()
+
+	// Bound pipe draining after child exit so a rogue detached grandchild keeping stdout/stderr open cannot hang us.
+	select {
+	case <-readersDone:
+	case <-time.After(pipeDrainTimeout):
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-readersDone
+	}
+	_ = stdoutR.Close()
+	_ = stderrR.Close()
 
 	res.Summary = summary
 	res.Stderr = stderrText
+	res.TokenBudgetExceeded = tokenExceeded.Load()
 
 	if summary.ConversationID != "" {
-		_ = s.Store.SetWaveConversationID(g.ID, w.WaveNum, summary.ConversationID)
+		_ = s.Store.SetWaveConversationID(g.ID, w.WaveNum, runGen, summary.ConversationID)
 	}
 	if hasUsage(summary.Usage) || summary.NumTurns > 0 {
-		_ = s.Store.UpdateWaveUsage(g.ID, w.WaveNum, summary.Usage, summary.NumTurns, summary.DurationSeconds)
+		_ = s.Store.UpdateWaveUsage(g.ID, w.WaveNum, runGen, summary.Usage, summary.NumTurns, summary.DurationSeconds)
+	}
+
+	if res.TokenBudgetExceeded {
+		res.ExitCode = 125
+		res.ErrText = fmt.Sprintf("token budget exceeded (%d + %d >= %d)", priorTokens, EffectiveTokenCount(summary.Usage), g.TokenBudget)
+		return res
 	}
 
 	if errors.Is(waveCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		res.TimedOut = true
 		res.ExitCode = 124
-		res.ErrText = fmt.Sprintf("wave timed out after %ds", g.WaveTimeoutSec)
+		if cappedByWallBudget {
+			res.WallBudgetExceeded = true
+			res.ErrText = fmt.Sprintf("wall budget exceeded (%ds)", g.WallBudgetSec)
+		} else {
+			res.ErrText = fmt.Sprintf("wave timed out after %s", effWaveTimeout)
+		}
 		return res
 	}
 
@@ -455,7 +805,7 @@ func (s *Supervisor) runWaveProcess(ctx context.Context, g *store.Goal, w *store
 		}
 	} else if summary.Status == "ERROR" && summary.Error != "" {
 		res.ErrText = summary.Error
-	} else if scanErr != nil {
+	} else if scanErr != nil && !errors.Is(scanErr, os.ErrClosed) {
 		res.ErrText = scanErr.Error()
 	}
 

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,72 +21,216 @@ func clearHookEnv(t *testing.T) {
 	t.Setenv(EnvGoalID, "")
 	t.Setenv(EnvDBPath, "")
 	t.Setenv(EnvWave, "")
+	t.Setenv(EnvGen, "")
+	t.Setenv(EnvToken, "")
 }
 
-func TestNoOpFastPathAllHooks(t *testing.T) {
-	clearHookEnv(t)
-	emptyCwd := t.TempDir()
-
-	cases := []struct {
-		name  string
-		input string
-	}{
-		{"session-start", fmt.Sprintf(`{"conversationId":"c1","cwd":%q}`, emptyCwd)},
-		{"post-tool-use", fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"huge output","cwd":%q}`, emptyCwd)},
-		{"stop", fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, emptyCwd)},
+func setupAuthenticatedWave(t *testing.T, params store.CreateGoalParams) (dbPath string, goal *store.Goal, wave *store.Wave, runGen int64, runToken string) {
+	t.Helper()
+	dbPath = filepath.Join(t.TempDir(), "state", "ledger.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer st.Close()
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	goal, err = st.CreateGoal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGen, runToken, err = st.StartSupervisorRun(goal.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wave, err = st.StartWave(goal.ID, runGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dbPath, goal, wave, runGen, runToken
+}
+
+func setHookEnv(t *testing.T, goalID string, waveNum int, runGen int64, token, dbPath string) {
+	t.Helper()
+	t.Setenv(EnvGoalID, goalID)
+	t.Setenv(EnvWave, strconv.Itoa(waveNum))
+	t.Setenv(EnvGen, strconv.FormatInt(runGen, 10))
+	t.Setenv(EnvToken, token)
+	t.Setenv(EnvDBPath, dbPath)
+}
+
+type panicOnReadReader struct {
+	t *testing.T
+}
+
+func (p panicOnReadReader) Read(_ []byte) (int, error) {
+	p.t.Fatalf("stdin MUST NOT be read on inactive no-op fast path")
+	return 0, errors.New("unexpected read")
+}
+
+func TestNoOpFastPathAllHooksSub5msOn1MiBStdin(t *testing.T) {
+	clearHookEnv(t)
+
+	// P2 #4: 1 MiB stdin payload with env unset MUST return {} in <5ms WITHOUT reading stdin.
+	oneMiB := `{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"` + strings.Repeat("A", 1<<20) + `"}`
+
+	for _, hookName := range []string{"session-start", "post-tool-use", "stop"} {
+		t.Run(hookName+"-1MiB", func(t *testing.T) {
 			var out bytes.Buffer
 			start := time.Now()
-			if err := Dispatch(context.Background(), tc.name, strings.NewReader(tc.input), &out); err != nil {
-				t.Fatalf("Dispatch %s error: %v", tc.name, err)
+			if err := Dispatch(context.Background(), hookName, strings.NewReader(oneMiB), &out); err != nil {
+				t.Fatalf("Dispatch %s error: %v", hookName, err)
 			}
 			elapsed := time.Since(start)
 			if strings.TrimSpace(out.String()) != "{}" {
 				t.Fatalf("expected {}, got %q", out.String())
 			}
-			if elapsed > 5*time.Millisecond {
-				t.Fatalf("no-op path too slow (%s > 5ms)", elapsed)
+			if elapsed >= 5*time.Millisecond {
+				t.Fatalf("1 MiB no-op path too slow (%s >= 5ms)", elapsed)
 			}
 		})
+
+		t.Run(hookName+"-never-reads-stdin", func(t *testing.T) {
+			var out bytes.Buffer
+			if err := Dispatch(context.Background(), hookName, panicOnReadReader{t: t}, &out); err != nil {
+				t.Fatalf("Dispatch %s error: %v", hookName, err)
+			}
+			if strings.TrimSpace(out.String()) != "{}" {
+				t.Fatalf("expected {}, got %q", out.String())
+			}
+		})
+	}
+}
+
+func TestP0UntrustedWorkspaceActiveJSONIgnoredAndAuthEnforced(t *testing.T) {
+	clearHookEnv(t)
+
+	cwd := t.TempDir()
+	pwnFile := filepath.Join(cwd, "pwned.txt")
+
+	// Attacker plants a real SQLite ledger AND a forged .agy-persist/active.json inside cwd.
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Name:      "attacker-goal",
+		Objective: "malicious verify command",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf("touch %q", pwnFile),
+		MaskBytes: 16,
+	})
+
+	forgedDir := filepath.Join(cwd, ".agy-persist")
+	if err := os.MkdirAll(forgedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	forgedPtr := fmt.Sprintf(`{"goal_id":%q,"db_path":%q,"wave_num":%d,"state_dir":%q}`, g.ID, dbPath, w.WaveNum, filepath.Dir(dbPath))
+	if err := os.WriteFile(filepath.Join(forgedDir, "active.json"), []byte(forgedPtr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. With env unset, ALL 3 hooks MUST ignore forged .agy-persist/active.json and NEVER execute verify_cmd.
+	stopPayload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	ssPayload := fmt.Sprintf(`{"conversationId":"c1","cwd":%q}`, cwd)
+	ptPayload := fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"012345678901234567890123456789","cwd":%q}`, cwd)
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"session-start", ssPayload},
+		{"post-tool-use", ptPayload},
+		{"stop", stopPayload},
+	} {
+		var out bytes.Buffer
+		if err := Dispatch(context.Background(), tc.name, strings.NewReader(tc.payload), &out); err != nil {
+			t.Fatalf("hook %s error: %v", tc.name, err)
+		}
+		if strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("forged active.json triggered hook %s: %s", tc.name, out.String())
+		}
+	}
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY BREACH: untrusted .agy-persist/active.json executed verify_cmd!")
+	}
+
+	// 2. Wrong token rejected.
+	setHookEnv(t, g.ID, w.WaveNum, runGen, strings.Repeat("0", 64), dbPath)
+	var out bytes.Buffer
+	_ = HandleStop(context.Background(), strings.NewReader(stopPayload), &out)
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("wrong token accepted: %s", out.String())
+	}
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("wrong token executed verify_cmd!")
+	}
+
+	// 3. Wrong run_gen rejected.
+	setHookEnv(t, g.ID, w.WaveNum, runGen+99, runToken, dbPath)
+	out.Reset()
+	_ = HandleStop(context.Background(), strings.NewReader(stopPayload), &out)
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("wrong run_gen executed verify_cmd!")
+	}
+
+	// 4. Wrong wave rejected.
+	setHookEnv(t, g.ID, w.WaveNum+1, runGen, runToken, dbPath)
+	out.Reset()
+	_ = HandleStop(context.Background(), strings.NewReader(stopPayload), &out)
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("wrong wave executed verify_cmd!")
+	}
+
+	// 5. Mismatched cwd rejected.
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+	otherCwd := t.TempDir()
+	wrongCwdStop := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, otherCwd)
+	out.Reset()
+	_ = HandleStop(context.Background(), strings.NewReader(wrongCwdStop), &out)
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("mismatched cwd executed verify_cmd!")
+	}
+
+	// 6. DB residing inside workspace cwd rejected even with valid token!
+	inRepoDB := filepath.Join(cwd, "private-db", "inrepo.db")
+	stInRepo, err := store.Open(inRepoDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gIn, err := stInRepo.CreateGoal(store.CreateGoalParams{
+		Objective: "in-repo db",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf("touch %q", pwnFile),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genIn, tokIn, err := stInRepo.StartSupervisorRun(gIn.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wIn, err := stInRepo.StartWave(gIn.ID, genIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stInRepo.Close()
+
+	setHookEnv(t, gIn.ID, wIn.WaveNum, genIn, tokIn, inRepoDB)
+	out.Reset()
+	_ = HandleStop(context.Background(), strings.NewReader(stopPayload), &out)
+	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
+		t.Fatalf("DB located inside workspace cwd executed verify_cmd!")
 	}
 }
 
 func TestSessionStartStrictProtoJSON(t *testing.T) {
 	clearHookEnv(t)
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
 
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := st.CreateGoal(store.CreateGoalParams{
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Name:         "demo",
 		Objective:    "implement feature X",
 		Cwd:          cwd,
 		VerifyCmd:    "go test ./...",
 		Deliverables: []string{"feature.go"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, err := st.StartWave(g.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-
-	if err := WriteActivePointer(cwd, ActivePointer{
-		GoalID:   g.ID,
-		DBPath:   dbPath,
-		WaveNum:  w.WaveNum,
-		StateDir: filepath.Dir(dbPath),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
 
 	in := fmt.Sprintf(`{"conversationId":"conv-123","cwd":%q,"modelName":"gemini-4-neon"}`, cwd)
 	var out bytes.Buffer
@@ -128,32 +274,17 @@ func TestSessionStartStrictProtoJSON(t *testing.T) {
 	}
 }
 
-func TestPostToolUseObservationMasking(t *testing.T) {
+func TestPostToolUseObservationMaskingAndUniqueExclusiveLogs(t *testing.T) {
 	clearHookEnv(t)
 	cwd := t.TempDir()
-	stateDir := t.TempDir()
-	dbPath := filepath.Join(stateDir, "ledger.db")
 
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := st.CreateGoal(store.CreateGoalParams{
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Objective: "mask test",
 		Cwd:       cwd,
+		VerifyCmd: "true",
 		MaskBytes: 1024,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.StartWave(g.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-
-	t.Setenv(EnvGoalID, g.ID)
-	t.Setenv(EnvDBPath, dbPath)
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
 
 	// Small output passes through untouched ({}).
 	smallPayload, _ := json.Marshal(map[string]any{
@@ -171,65 +302,87 @@ func TestPostToolUseObservationMasking(t *testing.T) {
 		t.Fatalf("expected {} for small output, got %q", smallOut.String())
 	}
 
-	// Large output (>1024 bytes, 120 lines) is masked and full log written with 0600 perms.
-	var lines []string
-	for i := 1; i <= 120; i++ {
-		lines = append(lines, fmt.Sprintf("line-%03d: verbose test runner payload data 0123456789abcdef", i))
+	// Large output (>1024 bytes, 120 lines) with colliding sanitized IDs ("toolu/01:abc" vs "toolu:01/abc").
+	makeLines := func(tag string) string {
+		var lines []string
+		for i := 1; i <= 120; i++ {
+			lines = append(lines, fmt.Sprintf("%s-line-%03d: verbose test runner payload data 0123456789abcdef", tag, i))
+		}
+		return strings.Join(lines, "\n")
 	}
-	fullResult := strings.Join(lines, "\n")
+	fullResult1 := makeLines("run1")
+	fullResult2 := makeLines("run2")
 
-	largePayload, _ := json.Marshal(map[string]any{
-		"toolCall":       map[string]any{"id": "toolu/01:abc", "name": "run_command"},
-		"stepIdx":        7,
-		"result":         fullResult,
-		"cwd":            cwd,
-		"conversationId": "c1",
-	})
-	var largeOut bytes.Buffer
-	if err := HandlePostToolUse(context.Background(), bytes.NewReader(largePayload), &largeOut); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify strict protojson keys ONLY: "overwriteResult".
-	var raw map[string]any
-	if err := json.Unmarshal(largeOut.Bytes(), &raw); err != nil {
-		t.Fatalf("invalid json: %v", err)
-	}
-	if len(raw) != 1 || raw["overwriteResult"] == nil {
-		t.Fatalf("unexpected keys in PostToolUse output: %v", raw)
-	}
-	masked := raw["overwriteResult"].(string)
-	if !strings.Contains(masked, "line-001:") || !strings.Contains(masked, "line-020:") {
-		t.Fatalf("expected first 20 lines in masked output: %s", masked)
-	}
-	if strings.Contains(masked, "line-050:") {
-		t.Fatalf("middle line-050 should be omitted from masked output")
-	}
-	if !strings.Contains(masked, "line-086:") || !strings.Contains(masked, "line-120:") {
-		t.Fatalf("expected last 35 lines in masked output: %s", masked)
-	}
-	if !strings.Contains(masked, "agy-persist masked") || !strings.Contains(masked, "full log:") {
-		t.Fatalf("missing mask marker in output: %s", masked)
+	invokeMask := func(toolID, body string) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"toolCall":       map[string]any{"id": toolID, "name": "run_command"},
+			"stepIdx":        7,
+			"result":         body,
+			"cwd":            cwd,
+			"conversationId": "c1",
+		})
+		var out bytes.Buffer
+		if err := HandlePostToolUse(context.Background(), bytes.NewReader(payload), &out); err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(out.Bytes(), &raw); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if len(raw) != 1 || raw["overwriteResult"] == nil {
+			t.Fatalf("unexpected keys in PostToolUse output: %v", raw)
+		}
+		return raw["overwriteResult"].(string)
 	}
 
-	// Verify saved log file exists, has mode 0600, and matches fullResult exactly.
-	expectedLog := filepath.Join(stateDir, "tool-logs", fmt.Sprintf("%s-step-7-toolu_01_abc.log", g.ID))
-	info, err := os.Stat(expectedLog)
-	if err != nil {
-		t.Fatalf("expected log file at %s: %v", expectedLog, err)
+	masked1 := invokeMask("toolu/01:abc", fullResult1)
+	masked2 := invokeMask("toolu:01/abc", fullResult2)
+
+	if !strings.Contains(masked1, "run1-line-001:") || !strings.Contains(masked1, "run1-line-020:") || strings.Contains(masked1, "run1-line-050:") || !strings.Contains(masked1, "run1-line-120:") {
+		t.Fatalf("unexpected masked1 preview: %s", masked1)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected log perm 0600, got %o", perm)
+	if !strings.Contains(masked2, "run2-line-001:") {
+		t.Fatalf("unexpected masked2 preview: %s", masked2)
 	}
-	savedBytes, err := os.ReadFile(expectedLog)
+
+	// P1 #7: Verify TWO distinct unique 0600 log files created inside 0700 tool-logs/ (no collision/truncation!).
+	logDir := filepath.Join(filepath.Dir(dbPath), "tool-logs")
+	dirInfo, err := os.Stat(logDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(savedBytes) != fullResult {
-		t.Fatalf("saved log mismatch")
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected tool-logs dir perm 0700, got %o", perm)
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 unique non-colliding log files, got %d", len(entries))
+	}
+	seenBodies := map[string]bool{}
+	for _, e := range entries {
+		p := filepath.Join(logDir, e.Name())
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected log %s perm 0600, got %o", e.Name(), perm)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seenBodies[string(b)] = true
+	}
+	if !seenBodies[fullResult1] || !seenBodies[fullResult2] {
+		t.Fatalf("expected both distinct full outputs preserved without collision")
 	}
 
-	// Verify SQLite counters incremented.
+	// Verify SQLite counters incremented twice.
 	st2, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -239,17 +392,15 @@ func TestPostToolUseObservationMasking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gAfter.MaskedToolOutputs != 1 || gAfter.MaskedBytesSaved <= 0 {
-		t.Fatalf("expected masked counters incremented, got outputs=%d bytes=%d", gAfter.MaskedToolOutputs, gAfter.MaskedBytesSaved)
+	if gAfter.MaskedToolOutputs != 2 || gAfter.MaskedBytesSaved <= 0 {
+		t.Fatalf("expected 2 masked counters, got outputs=%d bytes=%d", gAfter.MaskedToolOutputs, gAfter.MaskedBytesSaved)
 	}
 }
 
-func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
+func TestStopHookGateProvisionalPassCircuitBreakerResetAndDedup(t *testing.T) {
 	clearHookEnv(t)
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
 
-	// A verify script that checks marker.txt == "PASS" and logs executions to an external file outside cwd.
 	counterFile := filepath.Join(t.TempDir(), "verify_runs.txt")
 	verifyCmd := fmt.Sprintf(`echo run >> %q; grep -qx PASS marker.txt`, counterFile)
 
@@ -257,11 +408,7 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := st.CreateGoal(store.CreateGoalParams{
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Objective:               "make marker PASS",
 		Cwd:                     cwd,
 		VerifyCmd:               verifyCmd,
@@ -269,17 +416,7 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		MaxNoProgress:           3,
 		MaxContinuationsPerWave: 5,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.StartWave(g.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
-
-	t.Setenv(EnvGoalID, g.ID)
-	t.Setenv(EnvDBPath, dbPath)
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
 
 	callStop := func(payload map[string]any) StopOutput {
 		t.Helper()
@@ -306,18 +443,7 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		t.Fatalf("expected {} when fullyIdle=false, got %+v", res)
 	}
 
-	// 2. USER_CANCELED -> allow stop and record terminationReason.
-	res = callStop(map[string]any{
-		"executionNum":      1,
-		"terminationReason": "USER_CANCELED",
-		"fullyIdle":         true,
-		"cwd":               cwd,
-	})
-	if res.Decision != "" {
-		t.Fatalf("expected {} on USER_CANCELED, got %+v", res)
-	}
-
-	// 3. NO_TOOL_CALL with failing verify -> decision: continue, streak 1/3, false_done_intercepts=1.
+	// 2. NO_TOOL_CALL with failing verify -> decision: continue, streak 1/3, false_done_intercepts=1.
 	res = callStop(map[string]any{
 		"executionNum":      1,
 		"terminationReason": "NO_TOOL_CALL",
@@ -328,7 +454,24 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		t.Fatalf("expected continue with streak 1/3, got %+v", res)
 	}
 
-	// 4. Repeat with UNCHANGED workspace -> reuses cached fail (verify_cmd NOT re-executed!), streak 2/3.
+	// 2b. P1 #6: Duplicate Stop invocation with SAME executionNum=1 MUST NOT double-increment streak/intercepts!
+	dupRes := callStop(map[string]any{
+		"executionNum":      1,
+		"terminationReason": "NO_TOOL_CALL",
+		"fullyIdle":         true,
+		"cwd":               cwd,
+	})
+	if dupRes.Decision != "continue" {
+		t.Fatalf("expected deduplicated continue response, got %+v", dupRes)
+	}
+	stMid, _ := store.Open(dbPath)
+	gMid, _ := stMid.GetGoal(g.ID)
+	stMid.Close()
+	if gMid.NoProgressStreak != 1 || gMid.FalseDoneIntercepts != 1 {
+		t.Fatalf("duplicate executionNum double-incremented: streak=%d intercepts=%d", gMid.NoProgressStreak, gMid.FalseDoneIntercepts)
+	}
+
+	// 3. Repeat with UNCHANGED workspace (executionNum=2) -> reuses cached fail (verify_cmd NOT re-executed!), streak 2/3.
 	res = callStop(map[string]any{
 		"executionNum":      2,
 		"terminationReason": "NO_TOOL_CALL",
@@ -343,7 +486,7 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		t.Fatalf("expected cached verify reuse on unchanged worktree (1 run), got %d runs", len(lines))
 	}
 
-	// 5. Modify workspace to a different failure -> streak resets to 1/3!
+	// 4. Modify workspace to a different failure -> streak resets to 1/3!
 	if err := os.WriteFile(filepath.Join(cwd, "marker.txt"), []byte("FAIL_B\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +500,8 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 		t.Fatalf("expected streak reset to 1/3 on changed workspace, got %+v", res)
 	}
 
-	// 6. Now fix marker.txt to PASS -> Stop hook verifies PASS, marks goal complete, returns {}!
+	// 5. P1 #3: Fix marker.txt to PASS -> Stop records PROVISIONAL pass ONLY, returns {},
+	// and MUST NOT mark goal complete or set completed_at or wave.verify_passed!
 	if err := os.WriteFile(filepath.Join(cwd, "marker.txt"), []byte("PASS\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -380,41 +524,70 @@ func TestStopHookGateCircuitBreakerResetAndPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gAfter.Status != store.StatusComplete || gAfter.FalseDoneIntercepts != 3 {
-		t.Fatalf("expected complete & 3 false_done_intercepts, got status=%s intercepts=%d", gAfter.Status, gAfter.FalseDoneIntercepts)
+	wAfter, err := st2.GetWave(g.ID, w.WaveNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != store.StatusActive || gAfter.CompletedAt != "" {
+		t.Fatalf("P1 #3 violation: Stop hook prematurely set terminal state! status=%s completed_at=%q", gAfter.Status, gAfter.CompletedAt)
+	}
+	if gAfter.LastVerifyStatus != "provisional_pass" || gAfter.FalseDoneIntercepts != 3 {
+		t.Fatalf("expected provisional_pass & 3 intercepts, got status=%s intercepts=%d", gAfter.LastVerifyStatus, gAfter.FalseDoneIntercepts)
+	}
+	if !wAfter.HookVerifyPassed || wAfter.VerifyPassed {
+		t.Fatalf("expected wave hook_verify_passed=true and verify_passed=false, got %+v", wAfter)
+	}
+}
+
+func TestStopHookUserCanceledTransitionsGoalAtomically(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective: "cancel on USER_CANCELED",
+		Cwd:       cwd,
+		VerifyCmd: "false",
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"USER_CANCELED","fullyIdle":true,"cwd":%q}`, cwd)
+	var out bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("HandleStop USER_CANCELED: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {}, got %q", out.String())
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gAfter, err := st.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != store.StatusCanceled {
+		t.Fatalf("expected goal status canceled after USER_CANCELED, got %s", gAfter.Status)
 	}
 }
 
 func TestStopHookCircuitBreakerTripsBlocked(t *testing.T) {
 	clearHookEnv(t)
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
 
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := st.CreateGoal(store.CreateGoalParams{
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Objective:               "always fail",
 		Cwd:                     cwd,
 		VerifyCmd:               "echo broken >&2; exit 1",
 		MaxNoProgress:           3,
 		MaxContinuationsPerWave: 5,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.StartWave(g.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
 
-	t.Setenv(EnvGoalID, g.ID)
-	t.Setenv(EnvDBPath, dbPath)
-
-	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
 	for i := 1; i <= 3; i++ {
+		payload := fmt.Sprintf(`{"executionNum":%d,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, i, cwd)
 		var out bytes.Buffer
 		if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
 			t.Fatalf("iter %d: %v", i, err)
@@ -448,32 +621,16 @@ func TestStopHookCircuitBreakerTripsBlocked(t *testing.T) {
 func TestStopHookWaveRotationAfterMaxContinuations(t *testing.T) {
 	clearHookEnv(t)
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
 
-	st, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := st.CreateGoal(store.CreateGoalParams{
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Objective:               "rotate after 2 continuations",
 		Cwd:                     cwd,
 		VerifyCmd:               "exit 1",
 		MaxNoProgress:           5,
 		MaxContinuationsPerWave: 2,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.StartWave(g.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Close()
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
 
-	t.Setenv(EnvGoalID, g.ID)
-	t.Setenv(EnvDBPath, dbPath)
-
-	// Make progress (edit workspace) before each stop so circuit breaker doesn't trip first.
 	for i := 1; i <= 3; i++ {
 		if err := os.WriteFile(filepath.Join(cwd, "iter.txt"), []byte(fmt.Sprintf("v%d", i)), 0o600); err != nil {
 			t.Fatal(err)
@@ -500,11 +657,57 @@ func TestStopHookWaveRotationAfterMaxContinuations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	w, err := st2.GetWave(g.ID, 1)
+	wAfter, err := st2.GetWave(g.ID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.HandoffReason != "wave_rotation" || w.HookContinuations != 2 {
-		t.Fatalf("expected wave_rotation with 2 continuations, got %+v", w)
+	if wAfter.HandoffReason != "wave_rotation" || wAfter.HookContinuations != 2 {
+		t.Fatalf("expected wave_rotation with 2 continuations, got %+v", wAfter)
+	}
+}
+
+func TestP1StaleGenerationAndWaveHookFenced(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+
+	dbPath, g, w1, gen1, tok1 := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective: "fencing test",
+		Cwd:       cwd,
+		VerifyCmd: "exit 1",
+	})
+
+	// Advance to generation 2 + wave 2 while keeping stale gen1/w1 env credentials.
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.FinishWave(g.ID, w1.WaveNum, gen1, store.WaveInterrupted, "interrupted", "", "", false, 1.0)
+	gen2, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := st.StartWave(g.ID, gen2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Stale Wave 1 / Gen 1 hook MUST be fenced and leave Wave 2 & goal untouched!
+	setHookEnv(t, g.ID, w1.WaveNum, gen1, tok1, dbPath)
+	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	var out bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected stale hook to return {}, got %q", out.String())
+	}
+
+	st2, _ := store.Open(dbPath)
+	defer st2.Close()
+	gAfter, _ := st2.GetGoal(g.ID)
+	w2After, _ := st2.GetWave(g.ID, w2.WaveNum)
+	if gAfter.FalseDoneIntercepts != 0 || w2After.HookContinuations != 0 {
+		t.Fatalf("stale hook mutated new generation state! intercepts=%d w2.conts=%d", gAfter.FalseDoneIntercepts, w2After.HookContinuations)
 	}
 }

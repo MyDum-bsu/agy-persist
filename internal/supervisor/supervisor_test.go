@@ -1,15 +1,19 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"agy-persist/internal/hooks"
 	"agy-persist/internal/store"
 )
 
@@ -102,11 +106,18 @@ func TestPromptCacheStaticPrefixIdenticalAcrossWaves(t *testing.T) {
 }
 
 func TestMultiWaveRecoveryAndExactTokenAggregation(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
 wave="${AGY_PERSIST_WAVE:-1}"
+# Verify trusted env vars are injected and NO .agy-persist/active.json exists in cwd.
+[ -n "${AGY_PERSIST_GOAL_ID:-}" ]
+[ -n "${AGY_PERSIST_TOKEN:-}" ]
+[ -n "${AGY_PERSIST_GEN:-}" ]
+[ ! -e ".agy-persist/active.json" ]
+
 if [ "$wave" = "1" ]; then
   echo 'partial' > work.txt
   printf '%s\n' '{"event":"init","conversation_id":"conv-w1","init":{"model":"gemini-4-neon","cwd":"."}}'
@@ -136,7 +147,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-w2","status":
 		Effort:       "xhigh",
 		AgyBin:       fakeAgy,
 		MaxWaves:     5,
-		Yolo:         true,
+		Yolo:         false,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -147,41 +158,40 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-w2","status":
 	if err != nil {
 		t.Fatalf("RunGoal: %v", err)
 	}
-	if finalGoal.Status != store.StatusComplete {
-		t.Fatalf("expected status complete, got %s", finalGoal.Status)
+	if finalGoal.Status != store.StatusComplete || finalGoal.CompletedAt == "" {
+		t.Fatalf("expected status complete with completed_at, got %+v", finalGoal)
 	}
 	if finalGoal.CurrentWave != 2 {
 		t.Fatalf("expected 2 waves, got %d", finalGoal.CurrentWave)
 	}
-	// Exact token aggregation across Wave 1 + Wave 2:
 	if finalGoal.InputTokens != 3000 || finalGoal.OutputTokens != 500 || finalGoal.ThinkingTokens != 250 || finalGoal.CacheReadTokens != 2400 || finalGoal.TotalTokens != 3750 {
 		t.Fatalf("unexpected token aggregation: %+v", finalGoal)
 	}
-	if finalGoal.CacheHitPct < 79.9 || finalGoal.CacheHitPct > 80.1 {
-		t.Fatalf("expected 80%% cache hit pct, got %.2f", finalGoal.CacheHitPct)
+	// P2 #1 consistent formula: 2400 / (3000 + 2400) = 44.44%
+	if math.Abs(finalGoal.CacheHitPct-44.4444) > 0.05 {
+		t.Fatalf("expected ~44.44%% cache hit pct, got %.2f", finalGoal.CacheHitPct)
 	}
 	waves, err := st.ListWaves(g.ID)
 	if err != nil || len(waves) != 2 {
 		t.Fatalf("expected 2 waves, got %d (err=%v)", len(waves), err)
 	}
-	if waves[0].HandoffReason != "MAX_INVOCATIONS" || waves[0].ConversationID != "conv-w1" {
+	if waves[0].HandoffReason != "MAX_INVOCATIONS" || waves[0].ConversationID != "conv-w1" || waves[0].VerifyPassed {
 		t.Fatalf("unexpected wave 1 metadata: %+v", waves[0])
 	}
 	if !waves[1].VerifyPassed || waves[1].ConversationID != "conv-w2" {
 		t.Fatalf("unexpected wave 2 metadata: %+v", waves[1])
 	}
-	// Active pointer must be cleaned up on terminal completion.
-	if _, err := os.Stat(hooks.ActivePointerPath(cwd)); !os.IsNotExist(err) {
-		t.Fatalf("expected active.json to be cleaned up")
+	// Zero .agy-persist files written to workspace!
+	if _, err := os.Stat(filepath.Join(cwd, ".agy-persist")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .agy-persist directory created inside workspace")
 	}
 }
 
 func TestFailClosedOuterVerificationWithoutStopHook(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
-	// Fake agy never runs any Stop hook; Wave 1 falsely claims SUCCESS while leaving failing code.
-	// Outer supervisor must fail-closed, NOT mark complete, and launch Wave 2 which succeeds.
 	fakeAgy := writeFakeAgy(t, `
 wave="${AGY_PERSIST_WAVE:-1}"
 if [ "$wave" = "1" ]; then
@@ -224,10 +234,10 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c2","status":"SUCC
 }
 
 func TestUsageLimitedBackoffZeroTokensAndRecovery(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
-	// Wave 1 returns HTTP 429 RESOURCE_EXHAUSTED with 0 tokens; Wave 2 succeeds.
 	fakeAgy := writeFakeAgy(t, `
 wave="${AGY_PERSIST_WAVE:-1}"
 if [ "$wave" = "1" ]; then
@@ -251,7 +261,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c-ok","status":"SU
 		Deliverables:   []string{"done.txt"},
 		AgyBin:         fakeAgy,
 		MaxWaves:       3,
-		QuotaBackoffMS: 50, // tiny 50ms backoff for fast test
+		QuotaBackoffMS: 50,
 		MaxQuotaWaits:  3,
 	})
 	if err != nil {
@@ -283,9 +293,10 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c-ok","status":"SU
 	}
 }
 
-func TestSIGKILLInterruptedWaveAndResumeRecovery(t *testing.T) {
+func TestP1ResumeTerminatesSurvivingOrphanChildGroupBeforeNextWave(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
 wave="${AGY_PERSIST_WAVE:-1}"
@@ -299,12 +310,8 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-resumed","sta
 	}
 	defer st.Close()
 
-	// Simulate state left on disk after a SIGKILL mid-Wave 1:
-	// - goal status = active
-	// - wave 1 status = active (orphaned!) with partial token usage
-	// - stale .agy-persist/active.json still present in cwd
 	g, err := st.CreateGoal(store.CreateGoalParams{
-		Objective:    "recover after SIGKILL",
+		Objective:    "recover after SIGKILL with live orphan",
 		Cwd:          cwd,
 		VerifyCmd:    "grep -qx wave-2 artifact.txt",
 		Deliverables: []string{"artifact.txt"},
@@ -314,41 +321,57 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-resumed","sta
 	if err != nil {
 		t.Fatal(err)
 	}
-	w1, err := st.StartWave(g.ID)
+	gen1, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = st.SetWavePID(g.ID, w1.WaveNum, 999999)
-	_ = st.UpdateWaveUsage(g.ID, w1.WaveNum, store.TokenUsage{
+	w1, err := st.StartWave(g.ID, gen1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Spawn a real detached orphan child process group (simulating surviving agy after supervisor SIGKILL).
+	orphanCmd := exec.Command("sh", "-c", "sleep 30 & wait")
+	orphanCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := orphanCmd.Start(); err != nil {
+		t.Fatalf("start orphan: %v", err)
+	}
+	orphanPID := orphanCmd.Process.Pid
+	orphanDone := make(chan error, 1)
+	go func() { orphanDone <- orphanCmd.Wait() }()
+	defer func() {
+		_ = syscall.Kill(-orphanPID, syscall.SIGKILL)
+	}()
+
+	if err := st.SetWaveProcess(g.ID, w1.WaveNum, gen1, orphanPID, orphanPID, store.ProcessStartTicks(orphanPID)); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpdateWaveUsage(g.ID, w1.WaveNum, gen1, store.TokenUsage{
 		InputTokens:  200,
 		OutputTokens: 40,
 		TotalTokens:  240,
 	}, 1, 1.0)
-	_ = hooks.WriteActivePointer(cwd, hooks.ActivePointer{
-		GoalID:   g.ID,
-		DBPath:   dbPath,
-		WaveNum:  1,
-		StateDir: filepath.Dir(dbPath),
-		PID:      999999,
-	})
 
-	// Resume detects orphaned wave 1 -> closes as interrupted -> launches wave 2 -> completes!
-	resumed, recovered, err := st.PrepareResume(g.ID, store.ResumeOverrides{})
-	if err != nil {
-		t.Fatalf("PrepareResume: %v", err)
-	}
-	if recovered != 1 || resumed.Status != store.StatusActive {
-		t.Fatalf("expected 1 recovered wave & active status, got recovered=%d status=%s", recovered, resumed.Status)
-	}
-
+	// ResumeGoal must terminate the surviving orphan child group BEFORE launching Wave 2!
 	sup := New(st, nil)
-	finalGoal, err := sup.RunGoal(context.Background(), g.ID)
+	finalGoal, recovered, err := sup.ResumeGoal(context.Background(), g.ID, store.ResumeOverrides{})
 	if err != nil {
-		t.Fatalf("RunGoal after resume: %v", err)
+		t.Fatalf("ResumeGoal: %v", err)
 	}
-	if finalGoal.Status != store.StatusComplete {
-		t.Fatalf("expected complete after resume, got %s", finalGoal.Status)
+	if recovered != 1 || finalGoal.Status != store.StatusComplete {
+		t.Fatalf("expected 1 recovered wave & complete, got recovered=%d status=%s", recovered, finalGoal.Status)
 	}
+
+	// Verify orphan exited cleanly (reaped) and process group is gone!
+	select {
+	case <-orphanDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected orphaned child process group %d to be terminated on resume", orphanPID)
+	}
+	if store.ProcessGroupAlive(orphanPID) {
+		t.Fatalf("orphaned process group %d is still alive after resume!", orphanPID)
+	}
+
 	if finalGoal.TotalTokens != 840 {
 		t.Fatalf("expected preserved wave 1 (240) + wave 2 (600) = 840 tokens, got %d", finalGoal.TotalTokens)
 	}
@@ -358,9 +381,396 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-resumed","sta
 	}
 }
 
-func TestSignalPauseCleansUpProcessAndActivePointer(t *testing.T) {
+func TestP1ConcurrentSupervisorsWorkspaceFlockRejected(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	readyFile := filepath.Join(cwd, "sup1.ready")
+	fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
+touch %q
+sleep 20
+`, readyFile))
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g1, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "sup 1",
+		Cwd:       cwd,
+		VerifyCmd: "false",
+		AgyBin:    fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "sup 2 same cwd",
+		Cwd:       cwd,
+		VerifyCmd: "false",
+		AgyBin:    fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	sup1Done := make(chan error, 1)
+	go func() {
+		_, err := New(st, nil).RunGoal(ctx1, g1.ID)
+		sup1Done <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Second supervisor targeting the same workspace MUST fail immediately with ErrWorkspaceLocked!
+	_, err = New(st, nil).RunGoal(context.Background(), g2.ID)
+	if !errors.Is(err, store.ErrWorkspaceLocked) {
+		t.Fatalf("expected ErrWorkspaceLocked for concurrent supervisor on same cwd, got %v", err)
+	}
+	// Resume on the locked workspace must also be rejected!
+	_, _, err = New(st, nil).ResumeGoal(context.Background(), g1.ID, store.ResumeOverrides{})
+	if !errors.Is(err, store.ErrWorkspaceLocked) {
+		t.Fatalf("expected ErrWorkspaceLocked for concurrent resume, got %v", err)
+	}
+
+	cancel1()
+	<-sup1Done
+}
+
+func TestP1PauseAndCancelDuringQuotaBackoffNeverReactivate(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			cwd := t.TempDir()
+			dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+			waveLog := filepath.Join(t.TempDir(), "waves.log")
+			fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
+echo "wave-${AGY_PERSIST_WAVE}" >> %q
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-429","status":"ERROR","error":"HTTP 429 RESOURCE_EXHAUSTED","num_turns":0}}'
+exit 1
+`, waveLog))
+
+			st, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			g, err := st.CreateGoal(store.CreateGoalParams{
+				Objective:      "respect " + action + " during backoff",
+				Cwd:            cwd,
+				VerifyCmd:      "false",
+				AgyBin:         fakeAgy,
+				MaxWaves:       5,
+				QuotaBackoffMS: 300,
+				MaxQuotaWaits:  5,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan *store.Goal, 1)
+			go func() {
+				finalGoal, _ := New(st, nil).RunGoal(context.Background(), g.ID)
+				done <- finalGoal
+			}()
+
+			// Wait until goal enters usage_limited, then pause or cancel via SQLite.
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				cur, err := st.GetGoal(g.ID)
+				if err == nil && cur.Status == store.StatusUsageLimited {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			if action == "pause" {
+				if _, err := st.PauseGoal(g.ID); err != nil {
+					t.Fatalf("PauseGoal during backoff: %v", err)
+				}
+			} else {
+				if _, err := st.CancelGoal(g.ID); err != nil {
+					t.Fatalf("CancelGoal during backoff: %v", err)
+				}
+			}
+
+			finalGoal := <-done
+			wantStatus := store.StatusPaused
+			if action == "cancel" {
+				wantStatus = store.StatusCanceled
+			}
+			if finalGoal == nil || finalGoal.Status != wantStatus {
+				t.Fatalf("expected final status %s after %s during backoff, got %+v", wantStatus, action, finalGoal)
+			}
+			wavesRaw, _ := os.ReadFile(waveLog)
+			if lines := strings.Split(strings.TrimSpace(string(wavesRaw)), "\n"); len(lines) != 1 {
+				t.Fatalf("expected NO second wave launched after %s during backoff, got waves: %v", action, lines)
+			}
+		})
+	}
+}
+
+func TestP1LiveTokenBudgetKillsWaveMidStream(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"init","conversation_id":"conv-tok","init":{"model":"gemini-4-neon","cwd":"."}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-tok","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":0.2,"usage":{"input_tokens":500,"output_tokens":150,"total_tokens":650}}}'
+sleep 30
+`)
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:   "enforce hard live token budget",
+		Cwd:         cwd,
+		VerifyCmd:   "true",
+		AgyBin:      fakeAgy,
+		TokenBudget: 500,
+		MaxWaves:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected live token budget kill promptly, took %s", elapsed)
+	}
+	if finalGoal.Status != store.StatusBudgetLimited {
+		t.Fatalf("expected status budget_limited, got %s", finalGoal.Status)
+	}
+	waves, _ := st.ListWaves(g.ID)
+	if len(waves) != 1 || waves[0].Status != store.WaveBudgetLimited {
+		t.Fatalf("expected 1 budget_limited wave, got %+v", waves)
+	}
+}
+
+func TestP1HardWallBudgetCapsWaveTimeout(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	fakeAgy := writeFakeAgy(t, `
+sleep 30
+`)
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:      "enforce hard wall budget",
+		Cwd:            cwd,
+		VerifyCmd:      "true",
+		AgyBin:         fakeAgy,
+		WaveTimeoutSec: 60, // Much larger than wall budget!
+		WallBudgetSec:  1,
+		MaxWaves:       3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected wave capped by 1s wall budget, took %s", elapsed)
+	}
+	if finalGoal.Status != store.StatusBudgetLimited {
+		t.Fatalf("expected status budget_limited, got %s", finalGoal.Status)
+	}
+}
+
+func TestP1MissingAgyBinaryMarksFailedNeverComplete(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Even when verify_cmd is "true", a missing agy binary MUST fail and NEVER mark complete!
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "fail cleanly on missing agy",
+		Cwd:       cwd,
+		VerifyCmd: "true",
+		AgyBin:    filepath.Join(t.TempDir(), "definitely-missing-agy"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err == nil {
+		t.Fatalf("expected error on missing agy binary")
+	}
+	if finalGoal == nil || finalGoal.Status != store.StatusFailed {
+		t.Fatalf("expected failed status (never complete!), got %+v", finalGoal)
+	}
+	waves, _ := st.ListWaves(g.ID)
+	if len(waves) != 1 || waves[0].Status != store.WaveFailed || waves[0].HandoffReason != "launch_failed" {
+		t.Fatalf("expected wave 1 failed with launch_failed, got %+v", waves)
+	}
+}
+
+func TestP1ParseStreamOversizedLineOver16MiBNoStallAndPartialUsagePreserved(t *testing.T) {
+	// P1 #8: >16 MiB single NDJSON line must drain cleanly without stalling or aborting the stream!
+	// P2 #1: Partial/zero result.usage must NOT erase non-zero streamed step_update totals!
+	var buf bytes.Buffer
+	buf.WriteString(`{"event":"init","conversation_id":"conv-big","init":{"model":"gemini-4-neon","cwd":"."}}` + "\n")
+	buf.WriteString(`{"event":"step_update","step_update":{"conversation_id":"conv-big","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":2.0,"usage":{"input_tokens":24637,"output_tokens":462,"thinking_tokens":100,"cache_read_tokens":69185,"total_tokens":25099}}}` + "\n")
+	// 18 MiB single line without internal newlines!
+	buf.WriteString(`{"event":"step_update","step_update":{"step_index":2,"text_delta":"`)
+	buf.Write(bytes.Repeat([]byte("X"), 18*1024*1024))
+	buf.WriteString(`"}}` + "\n")
+	// Subsequent partial result event (only output_tokens=10, rest 0) MUST NOT overwrite streamed totals!
+	buf.WriteString(`{"event":"result","result":{"conversation_id":"conv-big","status":"SUCCESS","response":"done","num_turns":2,"finished_reason":"NO_TOOL_CALL","usage":{"output_tokens":10}}}` + "\n")
+
+	sum, err := ParseStream(&buf, nil)
+	if err != nil {
+		t.Fatalf("ParseStream failed on >16 MiB line: %v", err)
+	}
+	if sum.OversizedLines != 1 {
+		t.Fatalf("expected 1 oversized drained line, got %d", sum.OversizedLines)
+	}
+	if !sum.SawResult || sum.Status != "SUCCESS" {
+		t.Fatalf("expected final result event parsed after oversized line, got %+v", sum)
+	}
+	if sum.Usage.InputTokens != 24637 || sum.Usage.CacheReadTokens != 69185 || sum.Usage.OutputTokens != 462 || sum.Usage.ThinkingTokens != 100 || sum.Usage.TotalTokens != 25099 {
+		t.Fatalf("partial result erased streamed usage: %+v", sum.Usage)
+	}
+}
+
+func TestP1RunWaveProcessBoundedWaitWhenGrandchildHoldsPipeOpen(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	// Child starts a detached background sleeper (inheriting stdout/stderr fds) in a new session,
+	// writes its artifact + result event, and exits immediately. Supervisor must NOT hang 30s!
+	pidFile := filepath.Join(t.TempDir(), "detached.pid")
+	fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
+setsid sh -c 'echo $$ > %q; exec sleep 30' &
+echo "ok" > done.txt
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-pipe","status":"SUCCESS","response":"done","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}'
+`, pidFile))
+
+	defer func() {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			var pid int
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err == nil && pid > 1 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}()
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:    "bounded pipe drain on detached grandchild",
+		Cwd:          cwd,
+		VerifyCmd:    "grep -qx ok done.txt",
+		Deliverables: []string{"done.txt"},
+		AgyBin:       fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if finalGoal.Status != store.StatusComplete {
+		t.Fatalf("expected complete, got %s", finalGoal.Status)
+	}
+	if elapsed > 6*time.Second {
+		t.Fatalf("expected bounded pipe drain (~2s), took %s", elapsed)
+	}
+}
+
+func TestP2IsQuotaErrorPrecision(t *testing.T) {
+	positive := []struct {
+		name string
+		sum  StreamSummary
+		err  string
+	}{
+		{"http429", StreamSummary{Error: "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded"}, ""},
+		{"status429", StreamSummary{Error: "upstream returned status 429"}, ""},
+		{"http_slash_429", StreamSummary{}, "HTTP/2 429 Too Many Requests"},
+		{"rate_limit", StreamSummary{Error: "API rate limit exceeded"}, ""},
+		{"usage_limit", StreamSummary{Error: "usage limit reached"}, ""},
+		{"structured_reason", StreamSummary{FinishedReason: "RESOURCE_EXHAUSTED"}, ""},
+	}
+	for _, tc := range positive {
+		if !IsQuotaError(tc.sum, tc.err) {
+			t.Fatalf("expected IsQuotaError=true for %s", tc.name)
+		}
+	}
+
+	negative := []struct {
+		name string
+		sum  StreamSummary
+		err  string
+	}{
+		{"arbitrary_14290", StreamSummary{Error: "process failed with exit 14290"}, "port 14290 in use"},
+		{"disk_quota_exceeded", StreamSummary{Error: "write /tmp/a: disk quota exceeded"}, ""},
+		{"fs_edquot", StreamSummary{}, "EDQUOT: filesystem quota exceeded"},
+		{"line_429_syntax", StreamSummary{Error: "main.go:429: syntax error"}, ""},
+		{"success_guard", StreamSummary{SawResult: true, Status: "SUCCESS"}, "HTTP 429 in warning log"},
+	}
+	for _, tc := range negative {
+		if IsQuotaError(tc.sum, tc.err) {
+			t.Fatalf("expected IsQuotaError=false for %s", tc.name)
+		}
+	}
+}
+
+func TestSignalPauseCleansUpProcess(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	readyFile := filepath.Join(cwd, "started.flag")
 	fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
@@ -406,8 +816,5 @@ sleep 30
 	}
 	if finalGoal.Status != store.StatusPaused {
 		t.Fatalf("expected paused after cancel, got %s", finalGoal.Status)
-	}
-	if _, err := os.Stat(hooks.ActivePointerPath(cwd)); !os.IsNotExist(err) {
-		t.Fatalf("expected active.json removed on pause")
 	}
 }

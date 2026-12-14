@@ -2,11 +2,19 @@ package supervisor
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"regexp"
 	"strings"
 
 	"agy-persist/internal/store"
+)
+
+const (
+	streamReaderBufSize = 64 * 1024
+	maxStreamLineBytes  = 4 * 1024 * 1024 // Hard 4 MiB per-line retention cap; oversized lines are drained without stalling.
 )
 
 // StreamEvent matches one NDJSON line from `agy -p --output-format stream-json`.
@@ -60,13 +68,74 @@ type StreamSummary struct {
 	Usage           store.TokenUsage
 	SawResult       bool
 	MaxStepIndex    int
+	OversizedLines  int
 }
 
-// ParseStream reads NDJSON lines from r, updates a StreamSummary, and invokes onUpdate for meaningful events.
+// readBoundedLine reads one '\n'-delimited line from br without failing or stalling on lines > maxBytes.
+// When a line exceeds maxBytes, it drains all remaining bytes up to '\n' (or EOF) and returns oversized=true.
+func readBoundedLine(br *bufio.Reader, maxBytes int) (line []byte, oversized bool, err error) {
+	var buf bytes.Buffer
+	for {
+		chunk, sliceErr := br.ReadSlice('\n')
+		if !oversized {
+			if buf.Len()+len(chunk) > maxBytes {
+				oversized = true
+				buf.Reset()
+			} else if len(chunk) > 0 {
+				buf.Write(chunk)
+			}
+		}
+
+		if sliceErr == nil {
+			if oversized {
+				return nil, true, nil
+			}
+			return buf.Bytes(), false, nil
+		}
+		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(sliceErr, io.EOF) {
+			if oversized {
+				return nil, true, io.EOF
+			}
+			return buf.Bytes(), false, io.EOF
+		}
+		return nil, oversized, sliceErr
+	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+// mergeUsage merges token counters non-destructively so a partial or zero usage payload
+// never erases previously observed non-zero streamed totals.
+func mergeUsage(prev, next store.TokenUsage) store.TokenUsage {
+	return store.TokenUsage{
+		InputTokens:     maxInt64(prev.InputTokens, next.InputTokens),
+		OutputTokens:    maxInt64(prev.OutputTokens, next.OutputTokens),
+		ThinkingTokens:  maxInt64(prev.ThinkingTokens, next.ThinkingTokens),
+		CacheReadTokens: maxInt64(prev.CacheReadTokens, next.CacheReadTokens),
+		TotalTokens:     maxInt64(prev.TotalTokens, next.TotalTokens),
+	}
+}
+
+// EffectiveTokenCount returns reported TotalTokens when present, otherwise uncached Input+Output+Thinking.
+func EffectiveTokenCount(u store.TokenUsage) int64 {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.InputTokens + u.OutputTokens + u.ThinkingTokens
+}
+
+// ParseStream reads NDJSON lines from r using a bounded bufio.Reader (draining >4 MiB lines without
+// stalling or aborting), updates a StreamSummary non-destructively, and invokes onUpdate for events.
 func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, error) {
-	scanner := bufio.NewScanner(r)
-	// Support large result payloads up to 16 MiB per NDJSON line.
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	br := bufio.NewReaderSize(r, streamReaderBufSize)
 
 	var summary StreamSummary
 	stepUsages := make(map[int]store.TokenUsage)
@@ -88,14 +157,14 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 		return u, d
 	}
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	processLine := func(raw []byte) {
+		line := strings.TrimSpace(string(raw))
 		if line == "" || !strings.HasPrefix(line, "{") {
-			continue
+			return
 		}
 		var ev StreamEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
+			return
 		}
 		updated := false
 		if ev.ConversationID != "" && summary.ConversationID == "" {
@@ -116,14 +185,18 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 					summary.MaxStepIndex = su.StepIndex
 				}
 				if hasUsage(su.Usage) {
-					stepUsages[su.StepIndex] = su.Usage
+					stepUsages[su.StepIndex] = mergeUsage(stepUsages[su.StepIndex], su.Usage)
 					updated = true
 				}
-				if su.DurationSeconds > 0 {
+				if su.DurationSeconds > stepDurations[su.StepIndex] {
 					stepDurations[su.StepIndex] = su.DurationSeconds
 				}
-				if !summary.SawResult && updated {
-					summary.Usage, summary.DurationSeconds = sumSteps()
+				if updated {
+					streamedUsage, streamedDur := sumSteps()
+					summary.Usage = mergeUsage(summary.Usage, streamedUsage)
+					if streamedDur > summary.DurationSeconds {
+						summary.DurationSeconds = streamedDur
+					}
 					if summary.MaxStepIndex > summary.NumTurns {
 						summary.NumTurns = summary.MaxStepIndex
 					}
@@ -140,20 +213,22 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 				summary.Response = res.Response
 				summary.Error = res.Error
 				summary.FinishedReason = res.FinishedReason
-				if res.NumTurns > 0 {
+				if res.NumTurns > summary.NumTurns {
 					summary.NumTurns = res.NumTurns
 				}
-				if res.DurationSeconds > 0 {
+				streamedUsage, streamedDur := sumSteps()
+				if res.DurationSeconds > summary.DurationSeconds {
 					summary.DurationSeconds = res.DurationSeconds
+				} else if summary.DurationSeconds == 0 && streamedDur > 0 {
+					summary.DurationSeconds = streamedDur
 				}
+				// Non-destructive merge: preserve reported TotalTokens separately while NEVER letting
+				// a partial or zero result.usage erase previously observed streamed step_update totals.
+				baseUsage := mergeUsage(summary.Usage, streamedUsage)
 				if hasUsage(res.Usage) {
-					summary.Usage = res.Usage
+					summary.Usage = mergeUsage(baseUsage, res.Usage)
 				} else {
-					u, d := sumSteps()
-					summary.Usage = u
-					if summary.DurationSeconds == 0 {
-						summary.DurationSeconds = d
-					}
+					summary.Usage = baseUsage
 				}
 				updated = true
 			}
@@ -164,37 +239,59 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 		}
 	}
 
-	return summary, scanner.Err()
+	for {
+		raw, oversized, err := readBoundedLine(br, maxStreamLineBytes)
+		if oversized {
+			summary.OversizedLines++
+		} else if len(raw) > 0 {
+			processLine(raw)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return summary, nil
+			}
+			return summary, err
+		}
+	}
 }
 
 func hasUsage(u store.TokenUsage) bool {
 	return u.InputTokens > 0 || u.OutputTokens > 0 || u.ThinkingTokens > 0 || u.CacheReadTokens > 0 || u.TotalTokens > 0
 }
 
-// IsQuotaError returns true when stream result error or stderr indicates rate-limiting / quota exhaustion.
+var (
+	osQuotaErrorRE  = regexp.MustCompile(`(?i)(?:\b(?:disk|file\s*system|filesystem|fs|inode|storage|volume|block|user|group)\s+quota\b|\bedquot\b)`)
+	http429RE       = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit|quota|error)\b|^\s*429\s*$)`)
+	providerQuotaRE = regexp.MustCompile(`(?i)(?:\bresource[\s_-]?exhausted\b|\brate[\s_-]?limit(?:ed|s|ing)?\b|\bquota[\s_-]?exceeded\b|\btoo\s+many\s+requests\b|\busage[\s_-]?limit(?:ed)?\b|\b(?:api|model|token|request|billing|daily|minute)\s+quota\b)`)
+)
+
+// IsQuotaError returns true when stream result error or stderr indicates genuine provider
+// HTTP 429 / rate-limiting / API quota exhaustion (excluding arbitrary numbers like 14290
+// and OS filesystem errors like "disk quota exceeded").
 func IsQuotaError(summary StreamSummary, stderrText string) bool {
-	if summary.SawResult && strings.EqualFold(summary.Status, "SUCCESS") && summary.Error == "" {
+	if summary.SawResult && strings.EqualFold(summary.Status, "SUCCESS") && strings.TrimSpace(summary.Error) == "" {
 		return false
 	}
-	combined := strings.ToLower(summary.Error + "\n" + summary.FinishedReason + "\n" + stderrText)
+	reasonUpper := strings.ToUpper(strings.TrimSpace(summary.FinishedReason))
+	switch reasonUpper {
+	case "USAGE_LIMITED", "RESOURCE_EXHAUSTED", "RATE_LIMITED":
+		return true
+	}
+
+	combined := summary.Error + "\n" + summary.FinishedReason + "\n" + stderrText
 	if strings.TrimSpace(combined) == "" {
 		return false
 	}
-	needles := []string{
-		"429",
-		"rate limit",
-		"rate_limit",
-		"ratelimit",
-		"quota",
-		"resource_exhausted",
-		"resource exhausted",
-		"too many requests",
-		"usage_limited",
-		"capacity exhausted",
-		"overloaded",
-	}
-	for _, n := range needles {
-		if strings.Contains(combined, n) {
+
+	for _, line := range strings.Split(combined, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if osQuotaErrorRE.MatchString(trimmed) {
+			continue
+		}
+		if http429RE.MatchString(trimmed) || providerQuotaRE.MatchString(trimmed) {
 			return true
 		}
 	}

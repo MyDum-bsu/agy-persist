@@ -1,6 +1,6 @@
 # Persistent Execution Contract (`agy-persist`)
 
-These rules apply **ONLY** when an `agy-persist` persistent goal is active (signaled by `AGY_PERSIST_GOAL_ID` or `<cwd>/.agy-persist/active.json` and an injected `SessionStart` mission block). Ignore them in normal interactive sessions.
+These rules apply **ONLY** when an `agy-persist` persistent goal is active (authenticated via supervisor-injected `AGY_PERSIST_GOAL_ID` + `AGY_PERSIST_TOKEN` + `AGY_PERSIST_GEN` + `AGY_PERSIST_WAVE` environment variables and an injected `SessionStart` mission block). Ignore them in normal interactive sessions.
 
 ## 1. Work from Evidence
 - Ground every decision in direct observations from disk, `git status`/`git diff`, command exit codes, and test output.
@@ -17,7 +17,7 @@ These rules apply **ONLY** when an `agy-persist` persistent goal is active (sign
 
 ## 4. Completion Audit
 - Before yielding control with no tool call, verify that:
-  1. Every required deliverable path exists and is non-empty.
+  1. Every required deliverable path exists inside the workspace and is non-empty after verification runs.
   2. The configured verification command runs cleanly to exit code `0` against the current workspace.
   3. No unintended regressions or broken builds remain in the worktree.
 - Do not claim completion until verification has actually passed on the final state of the workspace.

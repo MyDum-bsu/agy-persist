@@ -9,7 +9,7 @@ description: >-
 
 # Operating `agy-persist`
 
-`agy-persist` pairs native Antigravity lifecycle hooks (Layer 1: `SessionStart`, `PostToolUse` observation masking, `Stop` verification gate + no-progress circuit breaker) with an outer Go supervisor (Layer 2: SQLite WAL ledger, fresh-context wave shifting, fail-closed verification, quota backoff, and crash recovery).
+`agy-persist` pairs native Antigravity lifecycle hooks (Layer 1: `SessionStart`, `PostToolUse` observation masking, `Stop` verification gate + no-progress circuit breaker) with an outer Go supervisor (Layer 2: SQLite WAL ledger, fresh-context wave shifting, fail-closed verification, hard wall/token budgets, quota backoff, and crash recovery).
 
 ## Prerequisites
 
@@ -22,7 +22,7 @@ description: >-
 
 ## Core Commands
 
-- **Launch a persistent goal:**
+- **Launch a persistent goal** (at least one `--verify` command or `--deliverable` is required; `--yolo` is opt-in and defaults to `false`):
   ```bash
   agy-persist run \
     --name "fix-auth" \
@@ -31,18 +31,19 @@ description: >-
     --verify "go test -race ./..." \
     --deliverable "internal/auth/refresh_test.go" \
     --model gemini-4-neon \
-    --effort xhigh
+    --effort xhigh \
+    --yolo
   ```
 - **Check live status and telemetry:**
   ```bash
   agy-persist status [goal-id] [--json]
   agy-persist list [--json]
   ```
-- **Resume a paused, crashed, usage-limited, or blocked goal** (resets the no-progress streak to `0` on explicit human resume):
+- **Resume a paused, crashed, usage_limited, budget_limited, or blocked goal** (terminates surviving orphaned child process groups and resets the no-progress streak to `0` on explicit human resume):
   ```bash
   agy-persist resume <goal-id>
   ```
-- **Pause or cancel a goal:**
+- **Pause or cancel a goal** (updates SQLite conditionally and signals running supervisor/child process groups):
   ```bash
   agy-persist pause <goal-id>
   agy-persist cancel <goal-id>
@@ -54,6 +55,7 @@ description: >-
 
 ## Operational Notes
 
-- **Zero overhead outside goals:** When `AGY_PERSIST_GOAL_ID` is unset and `<cwd>/.agy-persist/active.json` does not exist, all three hooks exit `0` with `{}` in under 5 ms without opening SQLite.
-- **Fail-closed completion:** Even if the `Stop` hook fails open or times out, the outer supervisor runs the verification command and deliverable checks itself after every wave before marking a goal `complete`.
+- **Zero overhead outside goals:** Hooks inspect ONLY supervisor-supplied environment variables (`AGY_PERSIST_GOAL_ID`, `AGY_PERSIST_TOKEN`, `AGY_PERSIST_GEN`, `AGY_PERSIST_WAVE`) **before reading stdin**, and NEVER read pointer files from the target workspace. When unset, all three hooks exit `0` with `{}` in under 5 ms without reading stdin or opening SQLite.
+- **Explicit permission opt-in:** `--yolo` defaults to `false`. Pass `--yolo` explicitly when unattended execution requires `--dangerously-skip-permissions`.
+- **Fail-closed atomic completion:** Passing `Stop` hook checks are provisional only. The outer supervisor always executes fresh post-verify rooted deliverable checks and commits wave + goal `complete` atomically in SQLite.
 - **Supported Gemini models:** Use `gemini-4-neon` (frontier default) or `gemini-4-carbon` (fast). Retired models are rejected.
