@@ -1,5 +1,6 @@
 {
   "name": "agy-persist",
   "version": "0.1.0",
-  "description": "Two-layer persistent execution harness for Antigravity with mechanical verification gates, observation masking, and context-rot-free wave shifting."
+  "description": "Two-layer persistent execution harness for Antigravity with mechanical verification gates, observation masking, and context-rot-free wave shifting.",
+  "logo": "assets/logo.svg"
 }

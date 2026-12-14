@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="agy-persist logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="shieldStroke" x1="26" y1="18" x2="102" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="waveStroke" x1="38" y1="44" x2="90" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#A5B4FC"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#334155" stroke-width="2"/>
+  <path d="M64 18 L102 33 V62 C102 86 85 102 64 110 C43 102 26 86 26 62 V33 Z" fill="#0B1220" fill-opacity="0.72" stroke="url(#shieldStroke)" stroke-width="4.5" stroke-linejoin="round"/>
+  <path d="M64 57 C71 40 90 40 90 57 C90 74 71 74 64 57 C57 40 38 40 38 57 C38 74 57 74 64 57 Z" stroke="url(#waveStroke)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="57" r="3.2" fill="#E0F2FE"/>
+  <path d="M55 85 L61.5 91.5 L74 79" stroke="#34D399" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
