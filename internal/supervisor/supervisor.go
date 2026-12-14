@@ -28,8 +28,11 @@ const (
 // Supervisor orchestrates multi-wave execution, fail-closed verification, quota resting,
 // hard budgets, workspace locking, and crash/signal recovery for persistent goals.
 type Supervisor struct {
-	Store  *store.Store
-	Logger io.Writer
+	Store     *store.Store
+	Logger    io.Writer
+	EnableOSC bool // Emit OSC 7501 status sequences (set ONLY for real TTY output, never --json/--quiet/pipes).
+
+	logMu sync.Mutex
 }
 
 // New creates a Supervisor backed by st.
@@ -40,11 +43,34 @@ func New(st *store.Store, logger io.Writer) *Supervisor {
 	}
 }
 
+func (s *Supervisor) writeLine(line string) {
+	if s.Logger == nil {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	_, _ = io.WriteString(s.Logger, line+"\n")
+}
+
 func (s *Supervisor) logf(format string, args ...any) {
 	if s.Logger == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(s.Logger, "[agy-persist] "+format+"\n", args...)
+	msg := SanitizeTerminalText(fmt.Sprintf(format, args...))
+	s.writeLine("[agy-persist] " + msg)
+}
+
+func (s *Supervisor) emitOSC7501(state, phase string) {
+	if !s.EnableOSC || s.Logger == nil {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if phase != "" {
+		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persist:phase=%s\x1b\\", state, phase)
+	} else {
+		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persist\x1b\\", state)
+	}
 }
 
 // BuildAgyArgs constructs the exact `agy` CLI flags verified for agy v1.5.30.
@@ -164,6 +190,14 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		}
 		return nil, err
 	}
+	defer func() {
+		if finalGoal != nil {
+			s.logf("goal %s: finished status=%s waves=%d/%d cache=%.1f%% tok=%s wall=%.1fs",
+				finalGoal.ID, finalGoal.Status, finalGoal.CurrentWave, finalGoal.MaxWaves,
+				finalGoal.CacheHitPct, formatCompactTokens(finalGoal.EffectiveTokens), finalGoal.WallSeconds)
+		}
+		s.emitOSC7501(osc7501StateForGoal(finalGoal, runErr), "")
+	}()
 	defer func() {
 		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		clearErr := s.Store.ClearSupervisorProcessContext(clearCtx, goalID, runGen)
@@ -376,6 +410,7 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		}
 
 		priorEffectiveTokens := goal.EffectiveTokens
+		s.emitOSC7501("working", fmt.Sprintf("wave-%d", wave.WaveNum))
 		s.logf("goal %s: starting wave %d/%d (gen=%d model=%s effort=%s)", goal.ID, wave.WaveNum, goal.MaxWaves, runGen, goal.Model, goal.Effort)
 
 		waveStart := time.Now()
@@ -1070,7 +1105,12 @@ func (s *Supervisor) runWaveProcess(
 		go func() {
 			defer rwg.Done()
 			var lastConvID string
-			summary, scanErr = ParseStream(stdoutR, func(sum StreamSummary) {
+			var onEvent func(StreamEvent, StreamSummary)
+			if s.Logger != nil {
+				obs := newWaveProgressObserver(w.WaveNum, s.writeLine)
+				onEvent = obs.Observe
+			}
+			summary, scanErr = ParseStreamWithObserver(stdoutR, func(sum StreamSummary) {
 				// 1. Check live effective token budget FIRST — BEFORE any blocking SQLite writes!
 				if g.TokenBudget > 0 && priorEffectiveTokens+sum.EffectiveTokens >= g.TokenBudget {
 					if tokenExceeded.CompareAndSwap(false, true) {
@@ -1126,7 +1166,7 @@ func (s *Supervisor) runWaveProcess(
 						}
 					}
 				}
-			})
+			}, onEvent)
 		}()
 
 		rwg.Wait()

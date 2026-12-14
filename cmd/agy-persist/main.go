@@ -178,31 +178,39 @@ func validateWholeSecondsFlag(name string, d time.Duration) error {
 }
 
 // openExistingValidatedCLIStore resolves an absolute disk DB path, validates file/dir/sidecar
-// safety BEFORE opening SQLite, rejects ledgers inside invocation cwd or explicitCwd, inspects
-// recorded goal workspace(s) strictly read-only BEFORE any SQLite write/migration/execution,
-// and finally opens the ledger (WAL-enabled if forWrite, else read-compatible OpenExisting).
-func openExistingValidatedCLIStore(dbPath, goalID, explicitCwd string, forWrite bool) (*store.Store, error) {
+// safety BEFORE opening SQLite, rejects ledgers inside explicitCwd (and invocation cwd when
+// checkCallerWD is true), inspects recorded goal workspace(s) strictly read-only BEFORE any
+// SQLite write/migration/execution, and finally opens the ledger.
+func openExistingValidatedCLIStore(dbPath, goalID, explicitCwd string, forWrite, checkCallerWD bool) (*store.Store, string, error) {
 	resolvedDB, err := store.ResolveDBPath(dbPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	absDB, err := store.ValidateDBPath(resolvedDB, true)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := store.ValidateDBOutsideWorkingDir(absDB); err != nil {
-		return nil, err
+	if checkCallerWD {
+		if err := store.ValidateDBOutsideWorkingDir(absDB); err != nil {
+			return nil, "", err
+		}
 	}
 	if strings.TrimSpace(explicitCwd) != "" && store.PathWithinDir(absDB, explicitCwd) {
-		return nil, fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
+		return nil, "", fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
 	}
 	if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if forWrite {
-		return store.Open(absDB)
+		st, err := store.Open(absDB)
+		return st, absDB, err
 	}
-	return store.OpenExisting(absDB)
+	if checkCallerWD {
+		st, err := store.OpenExisting(absDB)
+		return st, absDB, err
+	}
+	st, err := store.OpenExistingForGoal(absDB, goalID)
+	return st, absDB, err
 }
 
 func validateRunDBPath(dbPath, absCwd string) (string, error) {
@@ -262,6 +270,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		useNativeGoal           bool
 		yolo                    bool
 		asJSON                  bool
+		quiet                   bool
 	)
 
 	fs.StringVar(&goalText, "goal", "", "Objective text for the persistent goal")
@@ -288,6 +297,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&useNativeGoal, "use-native-goal", false, "Prefix wave prompts with /goal")
 	fs.BoolVar(&yolo, "yolo", false, "Pass --dangerously-skip-permissions to agy (explicit opt-in)")
 	fs.BoolVar(&asJSON, "json", false, "Emit final goal status as JSON")
+	fs.BoolVar(&quiet, "quiet", false, "Suppress live progress output")
 
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -404,11 +414,16 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var logger io.Writer = stderr
-	if asJSON {
-		logger = nil
+	var logger io.Writer
+	if !quiet {
+		if asJSON {
+			logger = stderr
+		} else {
+			logger = stdout
+		}
 	}
 	sup := supervisor.New(st, logger)
+	sup.EnableOSC = !quiet && !asJSON && supervisor.IsTerminal(logger)
 	finalGoal, err := sup.RunGoal(ctx, goal.ID)
 	if err != nil {
 		fmt.Fprintf(stderr, "supervisor error: %v\n", err)
@@ -439,6 +454,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		tokenBudget   int64
 		yolo          bool
 		asJSON        bool
+		quiet         bool
 	)
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
 	fs.StringVar(&agyBin, "agy-bin", "", "Optional override for agy binary path")
@@ -450,8 +466,9 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.Int64Var(&tokenBudget, "token-budget", 0, "Optional override for token budget")
 	fs.BoolVar(&yolo, "yolo", false, "Explicitly confirm or disable --dangerously-skip-permissions (required for legacy yolo=true goals)")
 	fs.BoolVar(&asJSON, "json", false, "Emit final goal status as JSON")
+	fs.BoolVar(&quiet, "quiet", false, "Suppress live progress output")
 
-	reordered := reorderFlags(args, map[string]bool{"json": true, "yolo": true})
+	reordered := reorderFlags(args, map[string]bool{"json": true, "yolo": true, "quiet": true})
 	if err := fs.Parse(reordered); err != nil {
 		return 1
 	}
@@ -489,7 +506,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	})
 
-	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
+	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -510,14 +527,19 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		overrides.Yolo = &y
 	}
 
-	var logger io.Writer = stderr
-	if asJSON {
-		logger = nil
+	var logger io.Writer
+	if !quiet {
+		if asJSON {
+			logger = stderr
+		} else {
+			logger = stdout
+		}
 	}
 	sup := supervisor.New(st, logger)
+	sup.EnableOSC = !quiet && !asJSON && supervisor.IsTerminal(logger)
 	finalGoal, recovered, err := sup.ResumeGoal(ctx, goalID, overrides)
-	if !asJSON && recovered > 0 {
-		fmt.Fprintf(stderr, "[agy-persist] recovered %d orphaned active wave(s) for goal %s\n", recovered, goalID)
+	if !quiet && recovered > 0 {
+		fmt.Fprintf(logger, "[agy-persist] recovered %d orphaned active wave(s) for goal %s\n", recovered, goalID)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "error resuming goal %s: %v\n", goalID, err)
@@ -556,7 +578,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		goalID = fs.Arg(0)
 	}
 
-	st, err := openExistingValidatedCLIStore(dbPath, goalID, cwd, false)
+	st, absDB, err := openExistingValidatedCLIStore(dbPath, goalID, cwd, false, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound) {
 			fmt.Fprintln(stderr, "no goal found")
@@ -574,10 +596,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		g, err = st.LatestGoalForCwd(cwd)
 	} else {
 		wd, wdErr := os.Getwd()
-		if wdErr == nil {
+		if wdErr == nil && !store.PathWithinDir(absDB, wd) {
 			g, err = st.LatestGoalForCwd(wd)
 		}
-		if g == nil && (wdErr != nil || errors.Is(err, store.ErrNotFound)) {
+		if g == nil && (wdErr != nil || store.PathWithinDir(absDB, wd) || errors.Is(err, store.ErrNotFound)) {
 			g, err = st.LatestGoal()
 		}
 	}
@@ -653,10 +675,6 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error opening ledger: %v: in-memory db is not permitted\n", store.ErrInvalidPath)
 		return 1
 	}
-	if err := store.ValidateDBOutsideWorkingDir(resolvedDB); err != nil {
-		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
-		return 1
-	}
 	if _, statErr := os.Lstat(resolvedDB); errors.Is(statErr, os.ErrNotExist) {
 		if asJSON {
 			return writeJSONOut(stdout, []*store.Goal{})
@@ -664,7 +682,7 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "No goals recorded.")
 		return 0
 	}
-	st, err := openExistingValidatedCLIStore(resolvedDB, "", "", false)
+	st, _, err := openExistingValidatedCLIStore(resolvedDB, "", "", false, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -726,7 +744,7 @@ func cmdPause(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
+	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -737,6 +755,9 @@ func cmdPause(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "error pausing goal: %v\n", err)
 		return 1
+	}
+	if sd, sdErr := store.ResolveStateDir(); sdErr == nil {
+		_ = store.RemoveArmedSessionByGoalID(sd, g.ID)
 	}
 	store.SignalGoalProcesses(snap)
 	if asJSON {
@@ -767,7 +788,7 @@ func cmdCancel(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
+	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -778,6 +799,9 @@ func cmdCancel(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "error canceling goal: %v\n", err)
 		return 1
+	}
+	if sd, sdErr := store.ResolveStateDir(); sdErr == nil {
+		_ = store.RemoveArmedSessionByGoalID(sd, g.ID)
 	}
 	store.SignalGoalProcesses(snap)
 	if asJSON {
@@ -804,7 +828,7 @@ func cmdReport(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", false)
+	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", false, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1

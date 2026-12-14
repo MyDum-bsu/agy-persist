@@ -171,16 +171,45 @@ func checkEnvAuth() (envAuth, bool) {
 }
 
 type authenticatedHookCtx struct {
-	auth  envAuth
-	store *store.Store
-	goal  *store.Goal
-	wave  *store.Wave
-	cwd   string
+	auth           envAuth
+	store          *store.Store
+	goal           *store.Goal
+	wave           *store.Wave
+	cwd            string
+	inSession      bool
+	stateDir       string
+	conversationID string
+}
+
+// hookAuthMode determines fast-path authentication BEFORE reading stdin.
+// Returns:
+//   - (auth, "", true, false) when supervisor-injected env auth is active (exact multi-wave path)
+//   - (zero, stateDir, false, true) when AGY_PERSIST_GOAL_ID is unset AND <stateDir>/armed/ has armed files
+//   - (zero, "", false, false) for immediate zero-overhead no-op (never reads stdin, never opens SQLite)
+func checkHookFastPath() (auth envAuth, stateDir string, useEnv bool, checkArmed bool) {
+	if strings.TrimSpace(os.Getenv(EnvGoalID)) != "" {
+		a, ok := checkEnvAuth()
+		if !ok {
+			return envAuth{}, "", false, false
+		}
+		return a, "", true, false
+	}
+	sd, err := store.ResolveStateDir()
+	if err != nil || !store.HasAnyArmedSessions(sd) {
+		return envAuth{}, "", false, false
+	}
+	return envAuth{}, sd, false, true
 }
 
 func (a *authenticatedHookCtx) close() {
 	if a != nil && a.store != nil {
 		_ = a.store.Close()
+	}
+}
+
+func (a *authenticatedHookCtx) disarmIfInSession() {
+	if a != nil && a.inSession && a.stateDir != "" && a.conversationID != "" {
+		_ = store.RemoveArmedSession(a.stateDir, a.conversationID)
 	}
 }
 
@@ -279,6 +308,143 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 	}, true, nil
 }
 
+// openArmedContext loads and validates an in-session armed registry record for conversationID
+// from <stateDir>/armed/ (strictly outside cwd), verifies DB confinement and cwd binding,
+// authenticates (goal_id, run_token, run_gen, wave, conversation_id, status=active), and
+// cleans up stale armed files when the referenced goal is no longer active.
+func openArmedContext(stateDir, conversationID, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool, error) {
+	convID := strings.TrimSpace(conversationID)
+	if convID == "" {
+		return nil, false, nil
+	}
+	armed, err := store.LoadArmedSession(stateDir, convID)
+	if err != nil {
+		if errors.Is(err, store.ErrStorageIO) {
+			return nil, false, fmt.Errorf("load armed session: %w", err)
+		}
+		return nil, false, nil
+	}
+	if armed.Mode != store.ModeInSession {
+		return nil, false, nil
+	}
+
+	normArmedCwd, err := store.NormalizeWorkspacePath(armed.Cwd)
+	if err != nil {
+		return nil, false, nil
+	}
+
+	inCwd := resolvePayloadCwd(rawCwd, workspacePaths)
+	var normInCwd string
+	if inCwd != "" {
+		var cErr error
+		normInCwd, cErr = store.NormalizeWorkspacePath(inCwd)
+		if cErr != nil || !store.SameWorkspacePath(normArmedCwd, normInCwd) {
+			return nil, false, nil
+		}
+	}
+
+	validDB, err := store.ValidateDBPath(armed.DBPath, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_ = store.RemoveArmedSession(stateDir, convID)
+			return nil, false, nil
+		}
+		if !errors.Is(err, store.ErrStorageIO) && errors.Is(err, store.ErrInvalidPath) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("validate armed ledger %s: %w", armed.DBPath, err)
+	}
+	// Defense in depth: ledger MUST reside outside both armed.Cwd and hook payload cwd.
+	if store.PathWithinDir(validDB, normArmedCwd) {
+		return nil, false, nil
+	}
+	if normInCwd != "" && store.PathWithinDir(validDB, normInCwd) {
+		return nil, false, nil
+	}
+
+	st, err := store.OpenExistingForGoal(validDB, armed.GoalID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			_ = store.RemoveArmedSession(stateDir, convID)
+			return nil, false, nil
+		}
+		if !errors.Is(err, store.ErrStorageIO) && errors.Is(err, store.ErrInvalidPath) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open armed ledger %s: %w", validDB, err)
+	}
+
+	goal, err := st.GetGoal(armed.GoalID)
+	if err != nil {
+		_ = st.Close()
+		if errors.Is(err, store.ErrNotFound) {
+			_ = store.RemoveArmedSession(stateDir, convID)
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("load armed goal %s: %w", armed.GoalID, err)
+	}
+	if goal.Status != store.StatusActive {
+		_ = st.Close()
+		_ = store.RemoveArmedSession(stateDir, convID)
+		return nil, false, nil
+	}
+	if goal.RunToken == "" || subtle.ConstantTimeCompare([]byte(goal.RunToken), []byte(armed.RunToken)) != 1 {
+		_ = st.Close()
+		return nil, false, nil
+	}
+	if goal.RunGen <= 0 || goal.RunGen != armed.RunGen || goal.CurrentWave != armed.Wave {
+		_ = st.Close()
+		_ = store.RemoveArmedSession(stateDir, convID)
+		return nil, false, nil
+	}
+
+	normGoalCwd, err := store.NormalizeWorkspacePath(goal.Cwd)
+	if err != nil || !store.SameWorkspacePath(normGoalCwd, normArmedCwd) {
+		_ = st.Close()
+		return nil, false, nil
+	}
+	if normInCwd != "" && !store.SameWorkspacePath(normGoalCwd, normInCwd) {
+		_ = st.Close()
+		return nil, false, nil
+	}
+
+	wave, err := st.GetWave(goal.ID, armed.Wave)
+	if err != nil {
+		_ = st.Close()
+		if errors.Is(err, store.ErrNotFound) {
+			_ = store.RemoveArmedSession(stateDir, convID)
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("load armed wave %d: %w", armed.Wave, err)
+	}
+	if wave == nil || wave.Status != store.WaveActive || wave.RunGen != armed.RunGen {
+		_ = st.Close()
+		_ = store.RemoveArmedSession(stateDir, convID)
+		return nil, false, nil
+	}
+	if wave.ConversationID == "" || wave.ConversationID != convID {
+		_ = st.Close()
+		return nil, false, nil
+	}
+
+	return &authenticatedHookCtx{
+		auth: envAuth{
+			goalID:  armed.GoalID,
+			token:   armed.RunToken,
+			waveNum: armed.Wave,
+			runGen:  armed.RunGen,
+			dbPath:  validDB,
+		},
+		store:          st,
+		goal:           goal,
+		wave:           wave,
+		cwd:            normGoalCwd,
+		inSession:      true,
+		stateDir:       stateDir,
+		conversationID: convID,
+	}, true, nil
+}
+
 func readBoundedStdin(r io.Reader) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxHookStdinBytes))
 }
@@ -302,8 +468,8 @@ func writeEmpty(w io.Writer) error {
 func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 	_ = ctx
 	// Fast no-op BEFORE reading or decoding stdin.
-	auth, ok := checkEnvAuth()
-	if !ok {
+	auth, stateDir, useEnv, checkArmed := checkHookFastPath()
+	if !useEnv && !checkArmed {
 		return writeEmpty(w)
 	}
 
@@ -318,7 +484,16 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	var (
+		hc      *authenticatedHookCtx
+		ok      bool
+		authErr error
+	)
+	if useEnv {
+		hc, ok, authErr = openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	} else {
+		hc, ok, authErr = openArmedContext(stateDir, in.ConversationID, in.Cwd, in.WorkspacePaths)
+	}
 	if authErr != nil {
 		return authErr
 	}
@@ -334,7 +509,7 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 		return err
 	}
 
-	msg := buildSessionStartMessage(hc.goal, hc.wave.WaveNum)
+	msg := buildSessionStartMessage(hc.goal, hc.wave.WaveNum, hc.inSession)
 	out := SessionStartOutput{
 		InjectSteps: []InjectedStep{
 			{
@@ -347,13 +522,15 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 	return writeJSON(w, out)
 }
 
-func buildSessionStartMessage(g *store.Goal, waveNum int) string {
+func buildSessionStartMessage(g *store.Goal, waveNum int, inSession bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[agy-persist active goal: %s", g.ID)
 	if g.Name != "" {
 		fmt.Fprintf(&b, " (%s)", g.Name)
 	}
-	if waveNum > 0 {
+	if inSession {
+		b.WriteString(" | in-session mode")
+	} else if waveNum > 0 {
 		fmt.Fprintf(&b, " | Wave %d/%d", waveNum, g.MaxWaves)
 	}
 	b.WriteString("]\n")
@@ -372,8 +549,8 @@ func buildSessionStartMessage(g *store.Goal, waveNum int) string {
 func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 	_ = ctx
 	// Fast no-op BEFORE reading or decoding stdin (sub-ms even on 1 MiB payloads).
-	auth, ok := checkEnvAuth()
-	if !ok {
+	auth, stateDir, useEnv, checkArmed := checkHookFastPath()
+	if !useEnv && !checkArmed {
 		return writeEmpty(w)
 	}
 
@@ -393,7 +570,16 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
-	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	var (
+		hc      *authenticatedHookCtx
+		ok      bool
+		authErr error
+	)
+	if useEnv {
+		hc, ok, authErr = openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	} else {
+		hc, ok, authErr = openArmedContext(stateDir, in.ConversationID, in.Cwd, in.WorkspacePaths)
+	}
 	if authErr != nil {
 		return authErr
 	}
@@ -406,11 +592,11 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
-	stateDir := hc.store.StateDir()
-	if stateDir == "" {
+	logStateDir := hc.store.StateDir()
+	if logStateDir == "" {
 		return fmt.Errorf("%w: unable to resolve private state directory for tool-logs", store.ErrInvalidPath)
 	}
-	logDir := filepath.Join(stateDir, "tool-logs")
+	logDir := filepath.Join(logStateDir, "tool-logs")
 	if err := store.CreateMissingDirs0700(logDir); err != nil {
 		return fmt.Errorf("create tool-logs dir: %w", err)
 	}
@@ -571,12 +757,13 @@ func trimSuffixUTF8(s string, maxBytes int) string {
 }
 
 // HandleStop processes the Antigravity Stop hook contract:
-// mechanical verification gate + workspace fingerprint cache + circuit breaker + atomic wave rotation.
-// Stop NEVER marks a goal complete; passing checks are recorded provisionally for the outer supervisor.
+// mechanical verification gate + workspace fingerprint cache + circuit breaker + atomic wave rotation
+// (or atomic in-session completion + auto-disarm when mode == "in_session").
+// In multi-wave supervisor mode, Stop NEVER marks a goal complete; passing checks are provisional only.
 func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	// Fast no-op BEFORE reading or decoding stdin.
-	auth, ok := checkEnvAuth()
-	if !ok {
+	auth, stateDir, useEnv, checkArmed := checkHookFastPath()
+	if !useEnv && !checkArmed {
 		return writeEmpty(w)
 	}
 
@@ -591,7 +778,16 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	var (
+		hc      *authenticatedHookCtx
+		ok      bool
+		authErr error
+	)
+	if useEnv {
+		hc, ok, authErr = openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	} else {
+		hc, ok, authErr = openArmedContext(stateDir, in.ConversationID, in.Cwd, in.WorkspacePaths)
+	}
 	if authErr != nil {
 		return authErr
 	}
@@ -603,12 +799,20 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	// Rule (c) checked BEFORE fullyIdle guard: USER_CANCELED immediately transitions active -> canceled
 	// even when fullyIdle=false so cancellation can never be ignored or turned into success.
 	if strings.EqualFold(strings.TrimSpace(in.TerminationReason), "USER_CANCELED") {
-		if _, err := hc.store.CancelGoalFromHook(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.Error, in.ExecutionNum); err != nil {
-			if errors.Is(err, store.ErrStaleGeneration) {
+		var cErr error
+		if hc.inSession {
+			_, cErr = hc.store.CancelInSessionGoalFromHook(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.Error, in.ExecutionNum)
+		} else {
+			_, cErr = hc.store.CancelGoalFromHook(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.Error, in.ExecutionNum)
+		}
+		if cErr != nil {
+			if errors.Is(cErr, store.ErrStaleGeneration) {
+				hc.disarmIfInSession()
 				return writeEmpty(w)
 			}
-			return err
+			return cErr
 		}
+		hc.disarmIfInSession()
 		return writeEmpty(w)
 	}
 
@@ -837,7 +1041,19 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	if res.Passed {
-		// Record provisional pass ONLY; outer supervisor performs fresh fail-closed verification and terminal commit.
+		if hc.inSession {
+			// In-session mode: atomically commit wave + goal complete in SQLite, disarm conversation, and emit {}.
+			if _, err := hc.store.CommitInSessionStopCompleteOwnedContext(opCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, res.WorkspaceFP, opDeadline); err != nil {
+				if errors.Is(err, store.ErrStaleGeneration) {
+					hc.disarmIfInSession()
+					return writeEmpty(w)
+				}
+				return err
+			}
+			hc.disarmIfInSession()
+			return writeEmpty(w)
+		}
+		// Multi-wave supervisor mode: record provisional pass ONLY; outer supervisor performs fresh fail-closed verification and terminal commit.
 		// Strictly bounded by opCtx and opDeadline through BEGIN IMMEDIATE commit!
 		if _, err := hc.store.RecordHookVerifyPassOwnedContext(opCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, res.WorkspaceFP, opDeadline); err != nil {
 			if errors.Is(err, store.ErrStaleGeneration) {
@@ -861,15 +1077,21 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		Summary:         res.Summary,
 		ExitCode:        res.ExitCode,
 		Cached:          res.Cached,
+		InSession:       hc.inSession,
 		BuildReason: func(streak, contNum int) string {
 			return buildStopContinueReason(hc.goal, res, streak, contNum)
 		},
 	}, opDeadline)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleGeneration) {
+			hc.disarmIfInSession()
 			return writeEmpty(w)
 		}
 		return err
+	}
+
+	if hc.inSession && (outcome.Decision == "blocked" || outcome.Decision == "paused") {
+		hc.disarmIfInSession()
 	}
 
 	return emitStopDecision(w, outcome.Decision, outcome.Reason)

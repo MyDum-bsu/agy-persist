@@ -994,3 +994,93 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-r3","status":"S
 		}
 	})
 }
+
+func TestCLIRunLiveProgressJSONPurityAndQuiet(t *testing.T) {
+	clearTestEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "state", "progress.db")
+
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-progress")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' '{"event":"init","conversation_id":"conv-prog","init":{"model":"gemini-4-neon"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"run_command\u001b[31m","duration_seconds":1.5,"usage":{"input_tokens":1000,"cache_read_tokens":9000,"output_tokens":500,"total_tokens":10500}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"assistant","duration_seconds":0.4,"text_delta":"\u001b]7501;state=error\u001b\\All checks pass cleanly\u0007"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-prog","status":"SUCCESS","num_turns":2,"finished_reason":"NO_TOOL_CALL"}}'
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default run (not --json, not --quiet): live progress goes to stdout, ANSI/OSC stripped, NO OSC 7501 on non-TTY buffer.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"run", "--goal", "live progress default", "--cwd", t.TempDir(), "--verify", "true",
+		"--db", dbPath, "--agy-bin", fakeAgy,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("default run failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "[W1 · step 3 · 90.0% cache · 10.5k tok] ● run_command (1.5s)") {
+		t.Fatalf("expected live step progress on stdout, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "[W1 · step 4] › All checks pass cleanly") {
+		t.Fatalf("expected sanitized assistant snippet on stdout, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "\x07") || strings.Contains(out.String(), "7501") {
+		t.Fatalf("raw ANSI/OSC control characters leaked to stdout: %q", out.String())
+	}
+
+	// 2. --json run (without --quiet): stdout MUST be 100% pure valid JSON, live progress routes to stderr!
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"run", "--goal", "live progress json", "--cwd", t.TempDir(), "--verify", "true",
+		"--db", dbPath, "--agy-bin", fakeAgy, "--json",
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("--json run failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	var parsed store.Goal
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("--json stdout is NOT pure valid JSON (%v):\n%s", err, out.String())
+	}
+	if parsed.Status != store.StatusComplete {
+		t.Fatalf("expected complete status, got %q", parsed.Status)
+	}
+	if !strings.Contains(errBuf.String(), "[W1 · step 3 · 90.0% cache · 10.5k tok] ● run_command (1.5s)") {
+		t.Fatalf("expected live progress routed to stderr under --json, got stderr:\n%s", errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "\x1b") || strings.Contains(out.String(), "\x1b") {
+		t.Fatalf("escape sequences must never appear under --json")
+	}
+
+	// 3. --quiet run (with --json AND without --json): suppresses ALL live progress lines!
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"run", "--goal", "quiet json", "--cwd", t.TempDir(), "--verify", "true",
+		"--db", dbPath, "--agy-bin", fakeAgy, "--json", "--quiet",
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("--json --quiet run failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.TrimSpace(errBuf.String()) != "" {
+		t.Fatalf("expected empty stderr with --quiet, got:\n%s", errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("--json --quiet stdout is not valid JSON: %v", err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"run", "--goal", "quiet plain", "--cwd", t.TempDir(), "--verify", "true",
+		"--db", dbPath, "--agy-bin", fakeAgy, "--quiet",
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("--quiet plain run failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "[W1") || strings.Contains(out.String(), "[agy-persist]") || strings.TrimSpace(errBuf.String()) != "" {
+		t.Fatalf("expected --quiet to suppress live progress lines, got stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+}

@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"agy-persist/internal/hooks"
+	"agy-persist/internal/mcp"
 	"agy-persist/internal/store"
 )
 
@@ -158,5 +162,200 @@ func TestCLICrossPlatformCoreCommands(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"persist_start"`) || !strings.Contains(out.String(), `"persist_cancel"`) {
 		t.Fatalf("unexpected mcp tools/list output: %s", out.String())
+	}
+}
+
+func TestListStatusFromHomeDirAllowedWhileGoalCwdStillConfined(t *testing.T) {
+	// Simulate default ledger under $HOME/.local/state/agy-persist/ledger.db while shell cwd IS $HOME.
+	fakeHome := t.TempDir()
+	xdgState := filepath.Join(fakeHome, ".local", "state")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("LOCALAPPDATA", xdgState)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+	t.Setenv(hooks.EnvGoalID, "")
+	t.Setenv(hooks.EnvDBPath, "")
+	t.Setenv(hooks.EnvWave, "")
+	t.Setenv(hooks.EnvGen, "")
+	t.Setenv(hooks.EnvToken, "")
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Register restore BEFORE Chdir (and after t.TempDir()) so Windows can remove fakeHome cleanly.
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	projDir := filepath.Join(fakeHome, "projects", "demo-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defaultDB, err := store.DefaultDBPath()
+	if err != nil {
+		t.Fatalf("DefaultDBPath: %v", err)
+	}
+	if !store.PathWithinDir(defaultDB, fakeHome) {
+		t.Fatalf("expected default DB %q to reside inside fakeHome %q", defaultDB, fakeHome)
+	}
+
+	verifyOK := "exit 0"
+	if runtime.GOOS == "windows" {
+		verifyOK = "exit /b 0"
+	}
+
+	// Seed a goal whose goal.Cwd is projDir (outside defaultDB).
+	st, err := store.Open(defaultDB)
+	if err != nil {
+		t.Fatalf("open default db: %v", err)
+	}
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Name:      "home-ergonomics",
+		Objective: "test list/status/report/pause/cancel from $HOME",
+		Cwd:       projDir,
+		VerifyCmd: verifyOK,
+	})
+	if err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Now chdir to fakeHome (ancestor of defaultDB!).
+	if err := os.Chdir(fakeHome); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CLI list, status (with & without goal-id), report, pause, cancel MUST ALL WORK from $HOME!
+	var out, errBuf bytes.Buffer
+	if code := runCLI(context.Background(), []string{"list", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("list from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), g.ID) {
+		t.Fatalf("list from $HOME missing goal %s: %s", g.ID, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"status", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("status (no id, no --cwd) from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), g.ID) {
+		t.Fatalf("status (no id) from $HOME did not resolve latest goal %s: %s", g.ID, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"status", g.ID, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("status <id> from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"report", g.ID}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("report <id> from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), g.ID) {
+		t.Fatalf("report from $HOME missing goal %s: %s", g.ID, out.String())
+	}
+
+	// 2. MCP persist_list & persist_status (without cwd) MUST WORK from $HOME!
+	srv := mcp.NewServer("0.2.0", nil)
+	mcpBatch := fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"persist_list","arguments":{}}}`+"\n"+
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"persist_status","arguments":{}}}`+"\n"+
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"persist_status","arguments":{"goal_id":%q}}}`+"\n"+
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"persist_status","arguments":{"cwd":%q}}}`+"\n",
+		g.ID, fakeHome,
+	)
+	out.Reset()
+	if err := srv.Serve(context.Background(), strings.NewReader(mcpBatch), &out); err != nil {
+		t.Fatalf("mcp serve from $HOME failed: %v", err)
+	}
+	mcpLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(mcpLines) != 4 {
+		t.Fatalf("expected 4 MCP responses, got %d:\n%s", len(mcpLines), out.String())
+	}
+	for i := 0; i < 3; i++ {
+		if strings.Contains(mcpLines[i], `"isError":true`) || !strings.Contains(mcpLines[i], g.ID) {
+			t.Fatalf("MCP call %d from $HOME failed: %s", i+1, mcpLines[i])
+		}
+	}
+	// Call 4 passed explicit cwd=$HOME -> MUST STILL BE REJECTED!
+	if !strings.Contains(mcpLines[3], `"isError":true`) || !strings.Contains(mcpLines[3], "outside workspace") {
+		t.Fatalf("expected MCP persist_status with explicit cwd=$HOME to be rejected, got: %s", mcpLines[3])
+	}
+
+	// 3. CLI pause & cancel by ID from $HOME MUST WORK!
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"pause", g.ID}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("pause <id> from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{"cancel", g.ID}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cancel <id> from $HOME failed: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// 4. STRICT CONFINEMENT STILL ENFORCED:
+	// 4a. `run --cwd $HOME` MUST STILL BE REJECTED!
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{
+		"run", "--goal", "bad home run", "--verify", verifyOK, "--cwd", fakeHome,
+	}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("SECURITY REGRESSION: run --cwd $HOME was accepted!")
+	}
+	// 4b. `status --cwd $HOME` MUST STILL BE REJECTED!
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{
+		"status", "--cwd", fakeHome,
+	}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("SECURITY REGRESSION: status --cwd $HOME was accepted!")
+	}
+	// 4c. DB path containing '..' MUST BE REJECTED!
+	sep := string(filepath.Separator)
+	dotDotDB := filepath.Join(xdgState, "agy-persist") + sep + ".." + sep + "agy-persist" + sep + "ledger.db"
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), []string{
+		"list", "--db", dotDotDB,
+	}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatalf("SECURITY REGRESSION: list --db with '..' segment was accepted!")
+	}
+	// 4d. DB residing inside its own recorded goal.Cwd MUST STILL BE REJECTED by list/status/report/pause/cancel AND OpenExistingForGoal!
+	evilRepo := filepath.Join(fakeHome, "evil-repo")
+	evilDB := filepath.Join(evilRepo, "state", "ledger.db")
+	stEvil, err := store.Open(evilDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gEvil, err := stEvil.CreateGoal(store.CreateGoalParams{
+		Objective: "db inside recorded goal cwd",
+		Cwd:       evilRepo,
+		VerifyCmd: verifyOK,
+	})
+	if err != nil {
+		stEvil.Close()
+		t.Fatal(err)
+	}
+	stEvil.Close()
+
+	if _, err := store.OpenExistingForGoal(evilDB, gEvil.ID); !errors.Is(err, store.ErrInvalidPath) {
+		t.Fatalf("expected OpenExistingForGoal to reject DB inside recorded goal.Cwd, got %v", err)
+	}
+	for _, cmdArgs := range [][]string{
+		{"list", "--db", evilDB},
+		{"status", gEvil.ID, "--db", evilDB},
+		{"report", gEvil.ID, "--db", evilDB},
+		{"pause", gEvil.ID, "--db", evilDB},
+		{"cancel", gEvil.ID, "--db", evilDB},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), cmdArgs, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("SECURITY REGRESSION: %v accepted DB inside recorded goal.Cwd!", cmdArgs)
+		}
 	}
 }

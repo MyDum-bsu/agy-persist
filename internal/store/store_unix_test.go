@@ -1128,3 +1128,140 @@ func TestR5Group5ImmutableReadPostLstatErrorsPropagateAsStorageIO(t *testing.T) 
 		}
 	})
 }
+
+func TestArmedSessionSymlinkPermissionsAndStaleCleanup(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "agy-persist")
+	cwd := t.TempDir()
+	dbPath := filepath.Join(stateDir, "ledger.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, w, tok, err := st.CreateArmedInSessionGoal(CreateGoalParams{
+		Objective: "test armed perms",
+		Cwd:       cwd,
+		VerifyCmd: "true",
+	}, "conv-perm-1")
+	if err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+
+	armedPath, err := SaveArmedSession(stateDir, ArmedSession{
+		GoalID:         g.ID,
+		RunToken:       tok,
+		RunGen:         g.RunGen,
+		Wave:           w.WaveNum,
+		DBPath:         dbPath,
+		ConversationID: "conv-perm-1",
+		Cwd:            cwd,
+		Mode:           ModeInSession,
+	})
+	if err != nil {
+		t.Fatalf("SaveArmedSession: %v", err)
+	}
+
+	// Verify 0700 armed dir and 0600 armed file.
+	if dInfo, err := os.Lstat(ArmedDir(stateDir)); err != nil || dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected armed dir mode 0700, got %v err=%v", dInfo, err)
+	}
+	if fInfo, err := os.Lstat(armedPath); err != nil || fInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected armed file mode 0600, got %v err=%v", fInfo, err)
+	}
+
+	// Unsafe 0644 armed file MUST fail closed with ErrInvalidPath.
+	if err := os.Chmod(armedPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadArmedSession(stateDir, "conv-perm-1"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for 0644 armed file, got %v", err)
+	}
+	if err := os.Chmod(armedPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsafe 0755 armed dir MUST fail closed with ErrInvalidPath.
+	if err := os.Chmod(ArmedDir(stateDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadArmedSession(stateDir, "conv-perm-1"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for 0755 armed dir, got %v", err)
+	}
+	if err := os.Chmod(ArmedDir(stateDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked armed file MUST fail closed with ErrInvalidPath.
+	realCopy := filepath.Join(t.TempDir(), "real.json")
+	raw, _ := os.ReadFile(armedPath)
+	if err := os.WriteFile(realCopy, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(armedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realCopy, armedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadArmedSession(stateDir, "conv-perm-1"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for symlinked armed file, got %v", err)
+	}
+	_ = os.Remove(armedPath)
+
+	// Re-save valid armed file, cancel goal in SQLite, and verify CleanupStaleArmedSessions removes it!
+	if _, err := SaveArmedSession(stateDir, ArmedSession{
+		GoalID:         g.ID,
+		RunToken:       tok,
+		RunGen:         g.RunGen,
+		Wave:           w.WaveNum,
+		DBPath:         dbPath,
+		ConversationID: "conv-perm-1",
+		Cwd:            cwd,
+		Mode:           ModeInSession,
+	}); err != nil {
+		t.Fatalf("re-save armed session: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st2.CancelGoal(g.ID); err != nil {
+		st2.Close()
+		t.Fatal(err)
+	}
+	st2.Close()
+
+	if removed := CleanupStaleArmedSessions(stateDir); removed != 1 {
+		t.Fatalf("expected CleanupStaleArmedSessions to remove 1 stale file, got %d", removed)
+	}
+	if HasAnyArmedSessions(stateDir) {
+		t.Fatalf("expected armed dir empty after stale cleanup")
+	}
+
+	// Symlinked armed directory MUST fail closed on Save and Load.
+	symState := filepath.Join(t.TempDir(), "sym-state")
+	if err := CreateMissingDirs0700(symState); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := t.TempDir()
+	if err := os.Symlink(targetDir, ArmedDir(symState)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadArmedSession(symState, "conv-sym"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for symlinked armed dir on Load, got %v", err)
+	}
+	if _, err := SaveArmedSession(symState, ArmedSession{
+		GoalID:         g.ID,
+		RunToken:       tok,
+		RunGen:         1,
+		Wave:           1,
+		DBPath:         dbPath,
+		ConversationID: "conv-sym",
+		Cwd:            cwd,
+		Mode:           ModeInSession,
+	}); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for symlinked armed dir on Save, got %v", err)
+	}
+}

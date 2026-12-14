@@ -3,9 +3,13 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"agy-persist/internal/store"
 )
@@ -230,5 +234,129 @@ func TestR4Group7IsQuotaErrorRejectsConfigParseFalsePositives(t *testing.T) {
 		if !IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
 			t.Fatalf("expected IsQuotaError=true for genuine provider exhaustion error %q", msg)
 		}
+	}
+}
+
+func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
+	// 1. Direct SanitizeTerminalText strips CSI, OSC 7501/0, DCS/APC, C0 (\x00-\x1f), DEL (\x7f), and C1 (\x80-\x9f).
+	dirty := "hello \x1b[31mRED\x1b[0m \x1b]7501;state=error:app=evil\x1b\\ \x1b]0;title\x07\x00\x07\x7f\u009b31mC1\u009d0;pwn\u009c\u009fapc\u009c" + string([]byte{0x80, 0x85, 0x99}) + " world\nnext\tline"
+	clean := SanitizeTerminalText(dirty)
+	if clean != "hello RED C1 world next line" {
+		t.Fatalf("unexpected sanitized output: %q", clean)
+	}
+	if unterminated := SanitizeTerminalText("ok \x1b]7501;state=error"); unterminated != "ok" {
+		t.Fatalf("expected unterminated OSC to be stripped cleanly, got %q", unterminated)
+	}
+	if unterminatedC1 := SanitizeTerminalText("ok " + string([]byte{0x9f}) + "hidden"); unterminatedC1 != "ok" {
+		t.Fatalf("expected unterminated 8-bit APC to be stripped cleanly, got %q", unterminatedC1)
+	}
+	for _, b := range []byte(clean) {
+		if b < 0x20 || b == 0x7f || (b >= 0x80 && b <= 0x9f) {
+			t.Fatalf("control byte 0x%02x survived sanitization in %q", b, clean)
+		}
+	}
+
+	// 2. Real-time streaming observer fires BEFORE EOF on an active io.Pipe and strips ANSI/OSC injection!
+	pr, pw := io.Pipe()
+	var (
+		mu       sync.Mutex
+		emitted  []string
+		firstHit = make(chan struct{}, 1)
+	)
+	obs := newWaveProgressObserver(1, func(line string) {
+		mu.Lock()
+		emitted = append(emitted, line)
+		mu.Unlock()
+		select {
+		case firstHit <- struct{}{}:
+		default:
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ParseStreamWithObserver(pr, nil, obs.Observe)
+		done <- err
+	}()
+
+	// Emit step 14 with injected ANSI/OSC in step_type -> MUST fire immediately before pipe closes!
+	step14 := `{"event":"step_update","step_update":{"step_index":14,"state":"DONE","step_type":"run_command\u001b[31m\u001b]7501;state=error\u001b\\","duration_seconds":2.1,"usage":{"input_tokens":1200,"cache_read_tokens":45000,"output_tokens":2000,"total_tokens":48200}}}` + "\n"
+	if _, err := io.WriteString(pw, step14); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstHit:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("observer did not fire in real time before stream EOF")
+	}
+
+	// Emit step 15 with malicious ANSI/OSC + >120 char text_delta across two chunks!
+	longClean := strings.Repeat("A", 140)
+	step15a := fmt.Sprintf(`{"event":"step_update","step_update":{"step_index":15,"state":"RUNNING","step_type":"assistant","text_delta":"\u001b]7501;state=error\u001b\\\u001b[31mFixed bug: %s"}}`, longClean[:70]) + "\n"
+	step15b := fmt.Sprintf(`{"event":"step_update","step_update":{"step_index":15,"state":"DONE","step_type":"assistant","duration_seconds":0.8,"text_delta":"%s\u0000\u007f\u009b2J"}}`, longClean[70:]) + "\n"
+	resultLine := `{"event":"result","result":{"conversation_id":"conv-live","status":"SUCCESS","num_turns":2,"finished_reason":"NO_TOOL_CALL"}}` + "\n"
+	_, _ = io.WriteString(pw, step15a+step15b+resultLine)
+	_ = pw.Close()
+
+	if err := <-done; err != nil {
+		t.Fatalf("ParseStreamWithObserver error: %v", err)
+	}
+
+	mu.Lock()
+	joined := strings.Join(emitted, "\n")
+	linesCopy := append([]string(nil), emitted...)
+	mu.Unlock()
+
+	if !strings.Contains(joined, "[W1 · step 14 · 97.4% cache · 48.2k tok] ● run_command (2.1s)") {
+		t.Fatalf("expected formatted step 14 progress line, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "\x1b") || strings.Contains(joined, "7501") || strings.Contains(joined, "\x00") || strings.Contains(joined, "\x7f") {
+		t.Fatalf("SECURITY BREACH: raw escape/control bytes leaked into progress output:\n%q", joined)
+	}
+	foundSnippet := false
+	for _, l := range linesCopy {
+		if strings.HasPrefix(l, "[W1 · step 15] › ") {
+			foundSnippet = true
+			snippetBody := strings.TrimPrefix(l, "[W1 · step 15] › ")
+			if len([]rune(snippetBody)) > maxSnippetRunes {
+				t.Fatalf("assistant snippet exceeded 120 chars (%d): %q", len([]rune(snippetBody)), snippetBody)
+			}
+			if !strings.HasSuffix(snippetBody, "...") || !strings.HasPrefix(snippetBody, "Fixed bug:") {
+				t.Fatalf("unexpected truncated snippet: %q", snippetBody)
+			}
+		}
+	}
+	if !foundSnippet {
+		t.Fatalf("expected truncated sanitized assistant snippet for step 15, got:\n%s", joined)
+	}
+
+	// 3. Verify OSC 7501 helper emits ONLY when EnableOSC=true and respects state mapping.
+	var oscBuf bytes.Buffer
+	supOSC := &Supervisor{Logger: &oscBuf, EnableOSC: true}
+	supOSC.emitOSC7501("working", "wave-1")
+	supOSC.emitOSC7501(osc7501StateForGoal(&store.Goal{Status: store.StatusComplete}, nil), "")
+	supOSC.emitOSC7501(osc7501StateForGoal(&store.Goal{Status: store.StatusBlocked}, nil), "")
+	supOSC.emitOSC7501(osc7501StateForGoal(&store.Goal{Status: store.StatusFailed}, nil), "")
+	oscStr := oscBuf.String()
+	for _, want := range []string{
+		"\x1b]7501;state=working:app=agy-persist:phase=wave-1\x1b\\",
+		"\x1b]7501;state=done:app=agy-persist\x1b\\",
+		"\x1b]7501;state=blocked:app=agy-persist\x1b\\",
+		"\x1b]7501;state=error:app=agy-persist\x1b\\",
+	} {
+		if !strings.Contains(oscStr, want) {
+			t.Fatalf("missing OSC 7501 sequence %q in %q", want, oscStr)
+		}
+	}
+
+	// Non-TTY / EnableOSC=false MUST emit zero OSC 7501 sequences.
+	var nonTTYBuf bytes.Buffer
+	if IsTerminal(&nonTTYBuf) {
+		t.Fatalf("bytes.Buffer must not be detected as TTY")
+	}
+	supNoOSC := &Supervisor{Logger: &nonTTYBuf, EnableOSC: false}
+	supNoOSC.emitOSC7501("working", "wave-1")
+	if nonTTYBuf.Len() != 0 {
+		t.Fatalf("expected zero OSC output when EnableOSC=false, got %q", nonTTYBuf.String())
 	}
 }

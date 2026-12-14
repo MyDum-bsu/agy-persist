@@ -1,6 +1,6 @@
 # Persistent Execution Contract (`agy-persist`)
 
-These rules apply **ONLY** when an `agy-persist` persistent goal is active (authenticated via supervisor-injected `AGY_PERSIST_GOAL_ID` + `AGY_PERSIST_TOKEN` + `AGY_PERSIST_GEN` + `AGY_PERSIST_WAVE` environment variables and an injected `SessionStart` mission block). Ignore them in normal interactive sessions.
+These rules apply **ONLY** when an `agy-persist` persistent goal is active (either in-session via `persist_arm` on the current `conversation_id`, or multi-wave via supervisor-injected `AGY_PERSIST_GOAL_ID` + `AGY_PERSIST_TOKEN` + `AGY_PERSIST_GEN` + `AGY_PERSIST_WAVE` environment variables and an injected `SessionStart` mission block). Ignore them in normal interactive sessions.
 
 ## 1. Work from Evidence
 - Ground every decision in direct observations from disk, `git status`/`git diff`, command exit codes, and test output.

@@ -334,7 +334,7 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 					"name":    "agy-persist",
 					"version": ver,
 				},
-				"instructions": "Use persist_start to launch detached multi-wave persistent Antigravity goals with mechanical verification gates, persist_status/persist_list to inspect live telemetry, persist_resume to recover paused/blocked/crashed goals, and persist_pause/persist_cancel to stop active runs. Never call persist_start or persist_resume inside an active agy-persist wave.",
+				"instructions": "Use persist_arm (passing your current Conversation ID) to enable in-session persistent mode directly inside the live Antigravity chat with mechanical verification gates, observation masking, and auto-disarm on verified completion (and persist_disarm to stop it). Use persist_start to launch detached multi-wave persistent goals across fresh context windows, persist_status/persist_list to inspect live telemetry, persist_resume to recover paused/blocked/crashed goals, and persist_pause/persist_cancel to stop active runs. Never call persist_arm, persist_start, or persist_resume inside an active agy-persist wave.",
 			},
 		}, !isNotification
 
@@ -403,6 +403,86 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 
 func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
+		{
+			Name:        "persist_arm",
+			Description: "Arm in-session persistent mode directly on the current live Antigravity chat (conversation_id). Enforces Stop-hook mechanical verification (verify and/or deliverables), 3-turn no-progress circuit breaking, and PostToolUse observation masking without leaving the interactive chat, and auto-disarms + commits complete when verification passes. Fails closed if called inside an active agy-persist wave.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conversation_id": map[string]any{
+						"type":        "string",
+						"description": "Current Antigravity Conversation ID to arm (required; non-empty safe ID, max 128 chars, no path separators or control chars).",
+					},
+					"goal": map[string]any{
+						"type":        "string",
+						"description": "Objective text for the in-session persistent goal (required).",
+					},
+					"verify": map[string]any{
+						"type":        "string",
+						"description": "Mechanical verification shell command that must exit 0. At least one of verify or deliverables is required.",
+					},
+					"deliverables": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Required non-empty deliverable paths relative to cwd.",
+					},
+					"cwd": map[string]any{
+						"type":        "string",
+						"description": "Target workspace directory (defaults to current working directory; canonicalized, and db_path must reside outside cwd).",
+					},
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Optional short human-readable goal name.",
+					},
+					"max_continuations": map[string]any{
+						"type":        "integer",
+						"description": "Maximum Stop-hook continuations before pausing and auto-disarming (default: 15, max: 100).",
+					},
+					"max_no_progress": map[string]any{
+						"type":        "integer",
+						"description": "Consecutive identical failures before tripping blocked circuit breaker and auto-disarming (default: 3).",
+					},
+					"verify_timeout": map[string]any{
+						"type":        "string",
+						"description": "Per-check verification timeout (Go duration, e.g. '120s', whole seconds; default: 120s).",
+					},
+					"mask_bytes": map[string]any{
+						"type":        "integer",
+						"description": "PostToolUse observation masking threshold in bytes (default: 6144; 0 disables masking).",
+					},
+					"db": map[string]any{
+						"type":        "string",
+						"description": "Optional absolute path to private SQLite WAL ledger (must reside outside cwd).",
+					},
+				},
+				"required": []string{"conversation_id", "goal"},
+			},
+		},
+		{
+			Name:        "persist_disarm",
+			Description: "Disarm an in-session persistent goal by conversation_id and/or goal_id: removes its private armed registry file and cancels (or pauses when pause=true) the goal in SQLite.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conversation_id": map[string]any{
+						"type":        "string",
+						"description": "Armed conversation ID to disarm (at least one of conversation_id or goal_id is required).",
+					},
+					"goal_id": map[string]any{
+						"type":        "string",
+						"description": "Armed goal ID to disarm (at least one of conversation_id or goal_id is required).",
+					},
+					"pause": map[string]any{
+						"type":        "boolean",
+						"description": "When true, transitions the goal to paused instead of canceled (default: false).",
+					},
+					"db": map[string]any{
+						"type":        "string",
+						"description": "Optional absolute path to private SQLite WAL ledger.",
+					},
+				},
+			},
+		},
 		{
 			Name:        "persist_start",
 			Description: "Start a detached agy-persist supervisor goal with mechanical verification (--verify and/or deliverables). Fails closed if called inside an active agy-persist wave. Defaults to yolo=false.",
@@ -613,6 +693,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	var err error
 
 	switch name {
+	case "persist_arm":
+		payload, err = s.toolArm(rawArgs)
+	case "persist_disarm":
+		payload, err = s.toolDisarm(rawArgs)
 	case "persist_start":
 		payload, err = s.toolStart(ctx, rawArgs)
 	case "persist_status":
@@ -738,7 +822,7 @@ func validateStartDBPath(dbPath, absCwd string) (string, error) {
 	return resolvedDB, nil
 }
 
-func openExistingValidatedStore(dbPath, goalID, explicitCwd string, forWrite bool) (*store.Store, string, error) {
+func openExistingValidatedStore(dbPath, goalID, explicitCwd string, forWrite, checkCallerWD bool) (*store.Store, string, error) {
 	resolvedDB, err := store.ResolveDBPath(dbPath)
 	if err != nil {
 		return nil, "", err
@@ -747,8 +831,10 @@ func openExistingValidatedStore(dbPath, goalID, explicitCwd string, forWrite boo
 	if err != nil {
 		return nil, "", err
 	}
-	if err := store.ValidateDBOutsideWorkingDir(absDB); err != nil {
-		return nil, "", err
+	if checkCallerWD {
+		if err := store.ValidateDBOutsideWorkingDir(absDB); err != nil {
+			return nil, "", err
+		}
 	}
 	if strings.TrimSpace(explicitCwd) != "" && store.PathWithinDir(absDB, explicitCwd) {
 		return nil, "", fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
@@ -760,7 +846,11 @@ func openExistingValidatedStore(dbPath, goalID, explicitCwd string, forWrite boo
 		st, err := store.Open(absDB)
 		return st, absDB, err
 	}
-	st, err := store.OpenExisting(absDB)
+	if checkCallerWD {
+		st, err := store.OpenExisting(absDB)
+		return st, absDB, err
+	}
+	st, err := store.OpenExistingForGoal(absDB, goalID)
 	return st, absDB, err
 }
 
@@ -837,6 +927,329 @@ func readFileTail(path string, maxBytes int) string {
 		b = b[len(b)-maxBytes:]
 	}
 	return strings.TrimSpace(string(b))
+}
+
+type armToolArgs struct {
+	ConversationID   string       `json:"conversation_id"`
+	Goal             string       `json:"goal"`
+	Verify           string       `json:"verify"`
+	Deliverables     []string     `json:"deliverables"`
+	Cwd              string       `json:"cwd"`
+	Name             string       `json:"name"`
+	MaxContinuations int          `json:"max_continuations"`
+	MaxNoProgress    int          `json:"max_no_progress"`
+	VerifyTimeout    flexDuration `json:"verify_timeout"`
+	MaskBytes        *int         `json:"mask_bytes"`
+	DB               string       `json:"db"`
+}
+
+func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
+	// CRITICAL anti-recursion guardrail: never arm in-session mode inside an active supervised wave!
+	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
+		return nil, errors.New("cannot arm an in-session agy-persist goal from inside an active agy-persist wave")
+	}
+
+	var args armToolArgs
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid persist_arm arguments: %w", err)
+	}
+
+	convID := strings.TrimSpace(args.ConversationID)
+	if err := store.ValidateConversationID(convID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.Goal) == "" {
+		return nil, errors.New("goal is required")
+	}
+	if strings.TrimSpace(args.Verify) == "" && len(args.Deliverables) == 0 {
+		return nil, errors.New("at least one verification gate is required (verify or deliverables)")
+	}
+	if err := verify.ValidateDeliverables(args.Deliverables); err != nil {
+		return nil, fmt.Errorf("invalid deliverables: %w", err)
+	}
+
+	maxCont := args.MaxContinuations
+	if maxCont < 0 {
+		return nil, fmt.Errorf("max_continuations cannot be negative (%d)", maxCont)
+	}
+	if maxCont == 0 {
+		maxCont = 15
+	}
+	if maxCont > 100 {
+		return nil, fmt.Errorf("max_continuations exceeds maximum allowed value of 100 (got %d)", maxCont)
+	}
+
+	maxNoProg := args.MaxNoProgress
+	if maxNoProg < 0 {
+		return nil, fmt.Errorf("max_no_progress cannot be negative (%d)", maxNoProg)
+	}
+	if maxNoProg == 0 {
+		maxNoProg = 3
+	}
+
+	verifyTimeoutSec := 120
+	if args.VerifyTimeout.set {
+		if err := validateWholeSeconds("verify_timeout", args.VerifyTimeout.val); err != nil {
+			return nil, err
+		}
+		if args.VerifyTimeout.val > 0 {
+			verifyTimeoutSec = int(args.VerifyTimeout.val / time.Second)
+		}
+	}
+
+	maskBytes := 6144
+	if args.MaskBytes != nil {
+		if *args.MaskBytes < 0 {
+			return nil, fmt.Errorf("mask_bytes cannot be negative (%d)", *args.MaskBytes)
+		}
+		maskBytes = *args.MaskBytes
+	}
+
+	cwd := strings.TrimSpace(args.Cwd)
+	if cwd == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("resolve cwd: %w", err)
+		}
+		cwd = wd
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil, fmt.Errorf("resolve cwd: %w", err)
+	}
+	info, err := os.Stat(absCwd)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("cwd %q is not an accessible directory", absCwd)
+	}
+	normCwd, err := store.NormalizeWorkspacePath(absCwd)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize cwd: %w", err)
+	}
+
+	resolvedDB, err := store.ResolveDBPath(s.effectiveDB(args.DB))
+	if err != nil {
+		return nil, err
+	}
+	if resolvedDB == ":memory:" || strings.HasPrefix(resolvedDB, "file::memory:") {
+		return nil, fmt.Errorf("%w: in-memory db is not permitted", store.ErrInvalidPath)
+	}
+	if store.PathWithinDir(resolvedDB, normCwd) {
+		return nil, fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, resolvedDB, normCwd)
+	}
+	if _, statErr := os.Lstat(resolvedDB); statErr == nil {
+		if _, vErr := store.ValidateDBPath(resolvedDB, true); vErr != nil {
+			return nil, vErr
+		}
+		if rErr := store.InspectExistingDBWorkspacesReadOnly(resolvedDB, ""); rErr != nil {
+			return nil, rErr
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat db %s: %w", store.ErrStorageIO, resolvedDB, statErr)
+	}
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, err
+	}
+	if store.PathWithinDir(store.ArmedDir(stateDir), normCwd) {
+		return nil, fmt.Errorf("%w: armed registry directory %q must be outside workspace %q", store.ErrInvalidPath, store.ArmedDir(stateDir), normCwd)
+	}
+
+	// Refuse if this conversation already has an active armed goal (cleaning up stale files first).
+	if existing, loadErr := store.LoadArmedSession(stateDir, convID); loadErr == nil {
+		stillActive := false
+		if stCheck, openErr := store.OpenExistingForGoal(existing.DBPath, existing.GoalID); openErr == nil {
+			if gCheck, gErr := stCheck.GetGoal(existing.GoalID); gErr == nil &&
+				gCheck.Status == store.StatusActive &&
+				gCheck.RunGen == existing.RunGen &&
+				gCheck.CurrentWave == existing.Wave {
+				if wCheck, wErr := stCheck.GetWave(existing.GoalID, existing.Wave); wErr == nil &&
+					wCheck != nil &&
+					wCheck.Status == store.WaveActive &&
+					wCheck.RunGen == existing.RunGen &&
+					wCheck.ConversationID == convID {
+					stillActive = true
+				}
+			}
+			_ = stCheck.Close()
+		} else if errors.Is(openErr, store.ErrStorageIO) {
+			return nil, fmt.Errorf("check existing armed goal %s: %w", existing.GoalID, openErr)
+		}
+		if stillActive {
+			return nil, fmt.Errorf("conversation %q already has an active armed goal (%s); call persist_disarm first", convID, existing.GoalID)
+		}
+		_ = store.RemoveArmedSession(stateDir, convID)
+	} else if !errors.Is(loadErr, store.ErrNotFound) {
+		return nil, loadErr
+	}
+
+	st, err := store.Open(resolvedDB)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+
+	goal, wave, runToken, err := st.CreateArmedInSessionGoal(store.CreateGoalParams{
+		Name:                    strings.TrimSpace(args.Name),
+		Objective:               args.Goal,
+		Cwd:                     normCwd,
+		VerifyCmd:               args.Verify,
+		Deliverables:            args.Deliverables,
+		MaxWaves:                1,
+		MaxContinuationsPerWave: maxCont,
+		MaxNoProgress:           maxNoProg,
+		VerifyTimeoutSec:        verifyTimeoutSec,
+		MaskBytes:               maskBytes,
+	}, convID)
+	if err != nil {
+		return nil, err
+	}
+
+	armedPath, err := store.SaveArmedSession(stateDir, store.ArmedSession{
+		GoalID:         goal.ID,
+		RunToken:       runToken,
+		RunGen:         goal.RunGen,
+		Wave:           wave.WaveNum,
+		DBPath:         resolvedDB,
+		ConversationID: convID,
+		Cwd:            normCwd,
+		Mode:           store.ModeInSession,
+	})
+	if err != nil {
+		_, _, _ = st.CancelGoalWithProcesses(goal.ID)
+		return nil, err
+	}
+
+	return map[string]any{
+		"goal_id":            goal.ID,
+		"conversation_id":    convID,
+		"mode":               store.ModeInSession,
+		"status":             goal.Status,
+		"wave":               wave.WaveNum,
+		"cwd":                normCwd,
+		"db_path":            resolvedDB,
+		"armed_path":         armedPath,
+		"max_continuations":  goal.MaxContinuationsPerWave,
+		"max_no_progress":    goal.MaxNoProgress,
+		"verify_timeout_sec": goal.VerifyTimeoutSec,
+		"mask_bytes":         goal.MaskBytes,
+	}, nil
+}
+
+func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		ConversationID string `json:"conversation_id"`
+		GoalID         string `json:"goal_id"`
+		Pause          bool   `json:"pause"`
+		DB             string `json:"db"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, fmt.Errorf("invalid persist_disarm arguments: %w", err)
+	}
+
+	convID := strings.TrimSpace(args.ConversationID)
+	goalID := strings.TrimSpace(args.GoalID)
+	if convID == "" && goalID == "" {
+		return nil, errors.New("at least one of conversation_id or goal_id is required")
+	}
+	if convID != "" {
+		if err := store.ValidateConversationID(convID); err != nil {
+			return nil, err
+		}
+	}
+	if strings.HasPrefix(goalID, "-") {
+		return nil, fmt.Errorf("invalid goal_id %q", goalID)
+	}
+
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, err
+	}
+
+	var armed *store.ArmedSession
+	if convID != "" {
+		loaded, loadErr := store.LoadArmedSession(stateDir, convID)
+		if loadErr != nil {
+			if !errors.Is(loadErr, store.ErrNotFound) {
+				return nil, loadErr
+			}
+			if goalID == "" {
+				return nil, fmt.Errorf("no armed session found for conversation_id %q", convID)
+			}
+		} else {
+			armed = loaded
+			if goalID != "" && armed.GoalID != goalID {
+				return nil, fmt.Errorf("conversation_id %q is armed with goal %s, not %s", convID, armed.GoalID, goalID)
+			}
+			goalID = armed.GoalID
+		}
+	} else {
+		loaded, loadErr := store.FindArmedSessionByGoalID(stateDir, goalID)
+		if loadErr != nil && !errors.Is(loadErr, store.ErrNotFound) {
+			return nil, loadErr
+		}
+		if loaded != nil {
+			armed = loaded
+			convID = armed.ConversationID
+		}
+	}
+
+	dbTarget := s.effectiveDB(args.DB)
+	if dbTarget == "" && armed != nil {
+		dbTarget = armed.DBPath
+	}
+
+	st, absDB, err := openExistingValidatedStore(dbTarget, goalID, "", true, false)
+	if err != nil {
+		if armed != nil && (errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
+			_ = store.RemoveArmedSession(stateDir, armed.ConversationID)
+		}
+		return nil, err
+	}
+	defer st.Close()
+
+	var g *store.Goal
+	var snap store.ProcessSnapshot
+	if args.Pause {
+		g, snap, err = st.PauseGoalWithProcesses(goalID)
+	} else {
+		g, snap, err = st.CancelGoalWithProcesses(goalID)
+	}
+	if err != nil {
+		// If the armed session file was stale (goal already terminal/paused), remove it cleanly.
+		if cur, gErr := st.GetGoal(goalID); gErr == nil && armed != nil {
+			if cur.Status != store.StatusActive && cur.Status != store.StatusUsageLimited {
+				_ = store.RemoveArmedSession(stateDir, armed.ConversationID)
+				return map[string]any{
+					"goal_id":         cur.ID,
+					"conversation_id": convID,
+					"mode":            store.ModeInSession,
+					"status":          cur.Status,
+					"disarmed":        true,
+					"db_path":         absDB,
+					"goal":            cur,
+				}, nil
+			}
+		}
+		return nil, err
+	}
+	if convID != "" {
+		_ = store.RemoveArmedSession(stateDir, convID)
+	} else {
+		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
+	}
+	signaled := store.SignalGoalProcesses(snap)
+
+	return map[string]any{
+		"goal_id":            g.ID,
+		"conversation_id":    convID,
+		"mode":               store.ModeInSession,
+		"status":             g.Status,
+		"disarmed":           true,
+		"signaled_processes": signaled,
+		"db_path":            absDB,
+		"goal":               g,
+	}, nil
 }
 
 type startToolArgs struct {
@@ -1103,7 +1516,8 @@ func (s *Server) toolStatus(rawArgs json.RawMessage) (any, error) {
 		eventsLimit = 15
 	}
 
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), strings.TrimSpace(args.GoalID), strings.TrimSpace(args.Cwd), false)
+	explicitCwd := strings.TrimSpace(args.Cwd)
+	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), strings.TrimSpace(args.GoalID), explicitCwd, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1113,14 +1527,14 @@ func (s *Server) toolStatus(rawArgs json.RawMessage) (any, error) {
 	var g *store.Goal
 	if goalID != "" {
 		g, err = st.GetGoal(goalID)
-	} else if strings.TrimSpace(args.Cwd) != "" {
-		g, err = st.LatestGoalForCwd(strings.TrimSpace(args.Cwd))
+	} else if explicitCwd != "" {
+		g, err = st.LatestGoalForCwd(explicitCwd)
 	} else {
 		wd, wdErr := os.Getwd()
-		if wdErr == nil {
+		if wdErr == nil && !store.PathWithinDir(absDB, wd) {
 			g, err = st.LatestGoalForCwd(wd)
 		}
-		if g == nil && (wdErr != nil || errors.Is(err, store.ErrNotFound)) {
+		if g == nil && (wdErr != nil || store.PathWithinDir(absDB, wd) || errors.Is(err, store.ErrNotFound)) {
 			g, err = st.LatestGoal()
 		}
 	}
@@ -1187,9 +1601,6 @@ func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
 	if resolvedDB == ":memory:" || strings.HasPrefix(resolvedDB, "file::memory:") {
 		return nil, fmt.Errorf("%w: in-memory db is not permitted", store.ErrInvalidPath)
 	}
-	if err := store.ValidateDBOutsideWorkingDir(resolvedDB); err != nil {
-		return nil, err
-	}
 	if _, statErr := os.Lstat(resolvedDB); errors.Is(statErr, os.ErrNotExist) {
 		return map[string]any{
 			"db_path": resolvedDB,
@@ -1198,7 +1609,7 @@ func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
 		}, nil
 	}
 
-	st, absDB, err := openExistingValidatedStore(resolvedDB, "", "", false)
+	st, absDB, err := openExistingValidatedStore(resolvedDB, "", "", false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1256,7 +1667,7 @@ func (s *Server) toolResume(ctx context.Context, rawArgs json.RawMessage) (any, 
 		}
 	}
 
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", false)
+	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1366,7 +1777,7 @@ func (s *Server) toolPause(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("invalid goal_id %q", goalID)
 	}
 
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true)
+	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1375,6 +1786,9 @@ func (s *Server) toolPause(rawArgs json.RawMessage) (any, error) {
 	g, snap, err := st.PauseGoalWithProcesses(goalID)
 	if err != nil {
 		return nil, err
+	}
+	if stateDir, sdErr := store.ResolveStateDir(); sdErr == nil {
+		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
 	}
 	signaled := store.SignalGoalProcesses(snap)
 	return map[string]any{
@@ -1402,7 +1816,7 @@ func (s *Server) toolCancel(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("invalid goal_id %q", goalID)
 	}
 
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true)
+	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1411,6 +1825,9 @@ func (s *Server) toolCancel(rawArgs json.RawMessage) (any, error) {
 	g, snap, err := st.CancelGoalWithProcesses(goalID)
 	if err != nil {
 		return nil, err
+	}
+	if stateDir, sdErr := store.ResolveStateDir(); sdErr == nil {
+		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
 	}
 	signaled := store.SignalGoalProcesses(snap)
 	return map[string]any{

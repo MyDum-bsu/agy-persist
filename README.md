@@ -41,16 +41,20 @@ Once installed, restart or start a new Antigravity session. Ask naturally in cha
 > *"Enable `agy-persist` to fix the flaky race condition until `go test -race ./...` exits 0."*
 > *"Check my persistent goal status."*
 
-Antigravity discovers the bundled skill and the **6 native MCP tools** registered by `plugin/mcp_config.json` (`agy-persist mcp`):
+Antigravity discovers the bundled skill and the **8 native MCP tools** registered by `plugin/mcp_config.json` (`agy-persist mcp`):
 
 | Native MCP Tool | Purpose |
 | :--- | :--- |
-| `persist_start` | Launch a detached multi-wave supervisor goal (`goal` + `verify` and/or `deliverables`; `yolo` defaults to `false`). Returns `goal_id`, `status`, `pid`, and `log_path`. Fails closed if called inside an active wave (anti-recursion guardrail). |
+| `persist_arm` | **Default for live chat.** Arm in-session persistent mode directly on your open Antigravity `conversation_id` (`goal` + `verify` and/or `deliverables`). Enforces `Stop` verification, 3-turn no-progress circuit breaking, and `PostToolUse` observation masking inside the live TUI/chat, committing `complete` and auto-disarming when verification passes. |
+| `persist_disarm` | Disarm an in-session persistent goal by `conversation_id` or `goal_id`, removing its private `<stateDir>/armed/` entry and canceling (or pausing with `pause: true`) the goal in SQLite. |
+| `persist_start` | Launch a detached multi-wave supervisor goal across fresh context windows (`goal` + `verify` and/or `deliverables`; `yolo` defaults to `false`). Returns `goal_id`, `status`, `pid`, and `log_path`. Fails closed if called inside an active wave (anti-recursion guardrail). |
 | `persist_status` | Read live SQLite telemetry directly: status, wave progress, token breakdown, `cache_hit_pct`, `masked_bytes_saved`, last verification output, and recent events. |
 | `persist_list` | List recent persistent goals recorded in the ledger. |
 | `persist_resume` | Launch a detached supervisor to resume a `paused`, crashed, `usage_limited`, `budget_limited`, or `blocked` goal (with optional `max_waves`, `wall_budget`, `token_budget`, `yolo` overrides). Blocked inside active waves. |
 | `persist_pause` | Transition an `active` or `usage_limited` goal to `paused` and signal verified running supervisor/worker processes. |
 | `persist_cancel` | Cancel a non-complete goal and signal verified running supervisor/worker processes. |
+
+> **Tip — Choosing `persist_arm` vs `persist_start`:** Use **`persist_arm`** (passing your current `Conversation ID` from `<user_information>`) when you want mechanical verification gates and observation masking right inside your active chat without leaving the TUI. Use **`persist_start`** when you want detached background execution across fresh-context waves, hard wall/token budgets, and quota backoff.
 
 ---
 
@@ -152,10 +156,11 @@ cache_hit_pct = 100 * cache_read_tokens / (input_tokens + cache_read_tokens)
 
 ### Lifecycle Hooks (`internal/hooks`)
 
-- **Zero-overhead inactive fast path:** all three hooks check ONLY `AGY_PERSIST_GOAL_ID`, `AGY_PERSIST_TOKEN`, `AGY_PERSIST_GEN`, and `AGY_PERSIST_WAVE` **before reading stdin**. Hooks never read pointer or config files from `cwd`. When unset, they emit `{}` and exit `0` without reading stdin, opening SQLite, or spawning subprocesses (measured `~3–4 ms` median end-to-end subprocess startup + IPC on Linux even when offered 1 MiB on stdin; wall latency depends on OS scheduling).
+- **Zero-overhead inactive fast path:** when `AGY_PERSIST_GOAL_ID` is unset and the private `<stateDir>/armed/` directory is missing or empty, all three hooks emit `{}` and exit `0` **without reading stdin, opening SQLite, or spawning subprocesses** (and NEVER read pointer or config files from `cwd`; measured `~3–4 ms` median end-to-end subprocess startup + IPC on Linux even when offered 1 MiB on stdin).
+- **In-session armed mode (`persist_arm` / `persist_disarm`):** private `0700` `<stateDir>/armed/<sha256(conversationId)>.json` (`0600` atomic write, symlink-rejected) binds an open chat's `conversationId` strictly to its SQLite goal, `run_token`, `run_gen`, and canonical `cwd`. `PostToolUse` masks oversized outputs, `Stop` enforces verification + 3-turn no-progress circuit breaking + continuation cap pause, and verified passes atomically commit `complete` and auto-disarm the chat.
 - **`SessionStart`:** injects the active goal mission, required deliverables, and verification contract via `{"injectSteps":[{"systemMessage":{"systemMessage":"..."}}]}`.
 - **`PostToolUse` (`run_command`):** Observation Masking when output exceeds `--mask-bytes` (default `6144`; `0` disables). Writes full output to an exclusive private file inside `<stateDir>/tool-logs/`, replaces the inline payload with the first 20 + last 35 lines plus the log path (with UTF-8-safe byte fallback for wide/single-line outputs), and records `masked_tool_outputs` and `masked_bytes_saved`.
-- **`Stop`:** enforces mechanical verification on `NO_TOOL_CALL` + `fullyIdle: true`, with NUL-safe binary-aware git/non-git workspace + deliverable fingerprinting, unchanged-worktree failure caching, exit-code-aware normalized error hashing, replay-safe execution deduplication, `USER_CANCELED` handling (checked even when `fullyIdle: false`), a 3-turn identical-failure circuit breaker, and wave rotation handoff.
+- **`Stop`:** enforces mechanical verification on `NO_TOOL_CALL` + `fullyIdle: true`, with NUL-safe binary-aware git/non-git workspace + deliverable fingerprinting, unchanged-worktree failure caching, exit-code-aware normalized error hashing, replay-safe execution deduplication, `USER_CANCELED` handling (checked even when `fullyIdle: false`), a 3-turn identical-failure circuit breaker, and wave rotation handoff (or atomic completion + auto-disarm in `in_session` mode).
 
 ---
 
@@ -268,7 +273,12 @@ At least one explicit verification gate (`--verify` or `--deliverable`) is requi
 | `--agy-bin` | `agy` | Path to `agy` binary |
 | `--use-native-goal` | `false` | Prefix wave prompts with `/goal` |
 | `--yolo` | `false` | Explicitly opt in to forwarding `--dangerously-skip-permissions` to `agy` |
-| `--json` | `false` | Emit final goal status as JSON |
+| `--json` | `false` | Emit final goal status as JSON to `stdout` (live progress routes to `stderr` unless `--quiet`) |
+| `--quiet` | `false` | Suppress live terminal progress stream and OSC 7501 status sequences |
+
+> **Live Terminal Progress & OSC 7501:** By default (`--quiet=false`), `agy-persist run` and `resume` stream sanitized real-time step/tool transitions, cache hit %, token counts, assistant snippets, outer verification status, and final summaries (all ANSI/control sequences stripped from untrusted model output). When attached to a real TTY (and not `--json` or `--quiet`), `agy-persist` also emits OSC 7501 status codes (`state=working:app=agy-persist:phase=wave-N`, then `done`/`blocked`/`error` on exit) for terminal orchestrators.
+>
+> **Ergonomic Inspection From `$HOME`:** `list`, `status` (without `--cwd`), `report`, `pause`, and `cancel` work cleanly even when invoked from `$HOME` (where the default ledger resides), while strict `db` outside `goal.Cwd` and explicit `--cwd` confinement remain 100% enforced everywhere.
 
 ### Exit Codes (`run` / `resume`)
 

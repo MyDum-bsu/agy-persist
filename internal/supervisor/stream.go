@@ -133,6 +133,13 @@ func EffectiveTokenCount(u store.TokenUsage) int64 {
 // ParseStream reads NDJSON lines from r using a bounded bufio.Reader (draining >4 MiB lines without
 // stalling or aborting), updates a StreamSummary non-destructively, and invokes onUpdate for events.
 func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, error) {
+	return ParseStreamWithObserver(r, onUpdate, nil)
+}
+
+// ParseStreamWithObserver reads NDJSON lines from r using a bounded bufio.Reader (draining >4 MiB lines
+// without stalling or aborting), updates StreamSummary non-destructively, invokes onUpdate when usage/
+// metadata updates occur, and invokes onEvent in real time as init/step_update/result events arrive.
+func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent func(StreamEvent, StreamSummary)) (StreamSummary, error) {
 	br := bufio.NewReaderSize(r, streamReaderBufSize)
 
 	var summary StreamSummary
@@ -170,6 +177,7 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 			return
 		}
 		updated := false
+		observed := false
 		if ev.ConversationID != "" && summary.ConversationID == "" {
 			summary.ConversationID = ev.ConversationID
 			updated = true
@@ -178,8 +186,10 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 		switch ev.Event {
 		case "init":
 			updated = true
+			observed = true
 		case "step_update":
 			if ev.StepUpdate != nil {
+				observed = true
 				su := ev.StepUpdate
 				if su.ConversationID != "" && summary.ConversationID == "" {
 					summary.ConversationID = su.ConversationID
@@ -208,6 +218,7 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 			}
 		case "result":
 			if ev.Result != nil {
+				observed = true
 				res := ev.Result
 				summary.SawResult = true
 				if res.ConversationID != "" {
@@ -240,6 +251,9 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 			}
 		}
 
+		if observed && onEvent != nil {
+			onEvent(ev, summary)
+		}
 		if updated && onUpdate != nil {
 			onUpdate(summary)
 		}

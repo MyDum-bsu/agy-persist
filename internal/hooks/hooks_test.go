@@ -26,6 +26,7 @@ func failingVerifyCmd() string {
 
 func clearHookEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv(EnvGoalID, "")
 	t.Setenv(EnvDBPath, "")
 	t.Setenv(EnvWave, "")
