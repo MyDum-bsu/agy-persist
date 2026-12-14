@@ -685,6 +685,9 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-leg","status":"
 			t.Fatal(err)
 		}
 		raw.Close()
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		var out, errBuf bytes.Buffer
 		// Empty gate MUST fail immediately without launching any wave!
@@ -841,6 +844,178 @@ printf '{"event":"result","result":{"conversation_id":"c-ucni","status":"ERROR",
 		errBuf.Reset()
 		if code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(payload), &out, &errBuf); code == 0 {
 			t.Fatalf("expected non-zero exit code on authenticated PostToolUse internal error, got 0 (stderr=%s)", errBuf.String())
+		}
+	})
+}
+
+func TestR3Group1CLIRunResumeAndOpenExistingTrustBoundary(t *testing.T) {
+	// 1. CLI run with an absolute workspace and an explicit relative --db outside it MUST fail without creating it.
+	t.Run("reject_relative_db_flag_on_run_and_resume", func(t *testing.T) {
+		clearTestEnv(t)
+		workDir := t.TempDir()
+		relBase := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(relBase); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		relDB := filepath.Join("rel-sub", "ledger.db")
+		var out, errBuf bytes.Buffer
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "rel db flag", "--verify", "true", "--cwd", workDir, "--db", relDB, "--agy-bin", "/bin/true",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected CLI run to reject relative --db flag")
+		}
+		if _, err := os.Stat(filepath.Join(relBase, relDB)); !os.IsNotExist(err) {
+			t.Fatalf("CLI run created relative --db file %s!", relDB)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"resume", "g-any", "--db", relDB,
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected CLI resume to reject relative --db flag")
+		}
+	})
+
+	// 2. Exact L2_VERDICT_R3 repro: copy a closed blocked 1-wave ledger into its recorded workspace
+	// (0755 dir, 0644 DB) and resume with --max-waves 2 -> MUST fail without chmodding DB or running wave 2!
+	// Also verify a 0600 DB inside recorded goal.Cwd is rejected read-only BEFORE migration/execution.
+	t.Run("resume_rejects_0644_and_workspace_resident_db_without_chmod_or_writes", func(t *testing.T) {
+		clearTestEnv(t)
+		cwd := t.TempDir()
+		origDB := filepath.Join(t.TempDir(), "state", "orig.db")
+		waveMarker := filepath.Join(t.TempDir(), "wave2.ran")
+
+		fakeAgy := filepath.Join(t.TempDir(), "fake-agy-r3")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "${AGY_PERSIST_WAVE:-1}" != "1" ]; then
+  touch %q
+fi
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-r3","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`, waveMarker)
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		// Run 1-wave blocked goal in external ledger.
+		code := runCLI(context.Background(), []string{
+			"run", "--goal", "blocked wave 1", "--cwd", cwd, "--verify", "false",
+			"--max-waves", "1", "--db", origDB, "--agy-bin", fakeAgy, "--json",
+		}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected blocked run to exit non-zero")
+		}
+		var g store.Goal
+		if err := json.Unmarshal(out.Bytes(), &g); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, out.String())
+		}
+		if g.Status != store.StatusBlocked {
+			t.Fatalf("expected blocked status, got %q", g.Status)
+		}
+
+		// Copy DB into recorded workspace with 0755 dir and 0644 file.
+		wsDBDir := filepath.Join(cwd, "copied-state")
+		if err := os.MkdirAll(wsDBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wsDBDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rawBytes, err := os.ReadFile(origDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsDB := filepath.Join(wsDBDir, "ledger.db")
+		if err := os.WriteFile(wsDB, rawBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wsDB, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case A: 0644 DB inside recorded workspace -> rejected, mode stays 0644, wave 2 does not run.
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"resume", g.ID, "--db", wsDB, "--max-waves", "2",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected resume on 0644 workspace DB to fail")
+		}
+		info, err := os.Lstat(wsDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("CLI resume silently chmodded 0644 DB to %04o!", info.Mode().Perm())
+		}
+		if _, err := os.Stat(waveMarker); !os.IsNotExist(err) {
+			t.Fatalf("CLI resume executed wave 2 from workspace-resident DB!")
+		}
+
+		// Case B: Even with 0700 dir and 0600 file, DB inside recorded goal.Cwd MUST be rejected before any write/exec!
+		if err := os.Chmod(wsDBDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wsDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		beforeStat, _ := os.Stat(wsDB)
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"resume", g.ID, "--db", wsDB, "--max-waves", "2",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected resume on 0600 workspace-resident DB to fail")
+		}
+		if _, err := os.Stat(waveMarker); !os.IsNotExist(err) {
+			t.Fatalf("CLI resume executed wave 2 from 0600 workspace-resident DB!")
+		}
+		afterStat, _ := os.Stat(wsDB)
+		if !afterStat.ModTime().Equal(beforeStat.ModTime()) || afterStat.Size() != beforeStat.Size() {
+			t.Fatalf("CLI resume wrote to workspace-resident DB before rejecting it!")
+		}
+
+		// Case C: DB inside invocation cwd (even if different from goal.Cwd) MUST be rejected before opening!
+		invDir := t.TempDir()
+		invStateDir := filepath.Join(invDir, "state")
+		if err := os.MkdirAll(invStateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(invStateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		invDB := filepath.Join(invStateDir, "inv-ledger.db")
+		if err := os.WriteFile(invDB, rawBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(invDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(invDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"resume", g.ID, "--db", invDB, "--max-waves", "2",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected resume to reject DB inside invocation cwd")
+		}
+		if _, err := os.Stat(waveMarker); !os.IsNotExist(err) {
+			t.Fatalf("CLI resume executed wave 2 from invocation-cwd DB!")
 		}
 	})
 }

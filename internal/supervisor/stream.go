@@ -268,7 +268,17 @@ func hasUsage(u store.TokenUsage) bool {
 var (
 	osQuotaErrorRE  = regexp.MustCompile(`(?i)(?:\b(?:disk|file\s*system|filesystem|fs|inode|storage|volume|block|user|group)\s+quota\b|\bedquot\b)`)
 	http429RE       = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit(?:ed)?|quota|error)\b|^\s*429\s*$)`)
-	providerQuotaRE = regexp.MustCompile(`(?i)(?:\bresource[\s_-]?exhausted\b|\btoo\s+many\s+requests\b|\brate[\s_-]?limited\b|\brate[\s_-]?limits?\s+(?:exceeded|reached|hit|exhausted|triggered|throttl(?:ed|ing))\b|\b(?:exceeded|reached|hit)\s+(?:the\s+)?(?:api\s+|model\s+|request\s+)?rate[\s_-]?limits?\b|\b(?:(?:api|model|token|request|billing|daily|minute)\s+)?quota\s+(?:exceeded|exhausted|reached|hit|depleted)\b|\bquota[\s_-]?(?:exceeded|exhausted)\b|\busage[\s_-]?limited\b|\busage[\s_-]?limits?\s+(?:exceeded|reached|hit|exhausted)\b|\b(?:exceeded|reached|hit)\s+(?:the\s+)?usage[\s_-]?limits?\b)`)
+	providerQuotaRE = regexp.MustCompile(`(?i)(?:` +
+		`\bresource[\s_-]?exhausted\b|` +
+		`\btoo\s+many\s+requests\b|` +
+		`\brate[\s_-]?limited\b|` +
+		`\busage[\s_-]?limited\b|` +
+		`\bquota[\s_-]?(?:exceeded|exhausted|depleted)\b|` +
+		`\brate[\s_-]?limits?\b[^.\n]{0,48}\b(?:exceeded|reached|hit|exhausted|triggered|throttl(?:ed|ing)|overloaded)\b|` +
+		`\b(?:(?:api|model|token|request|billing|daily|minute|monthly|current|free|account|project|org|organization)\s+)?quota\b[^.\n]{0,48}\b(?:exceeded|exhausted|reached|hit|depleted|spent|used\s+up)\b|` +
+		`\busage[\s_-]?limits?\b[^.\n]{0,48}\b(?:exceeded|reached|hit|exhausted|triggered)\b|` +
+		`\b(?:exceeded|reached|hit|exhausted|depleted|surpassed)\s+(?:(?:the|your|my|our|its|their|this|a|an)\s+)?(?:(?:current|daily|monthly|hourly|minute|per[\s_-]?minute|api|model|token|request|billing|plan|account|free|tier|project|org|organization)\s+){0,3}(?:rate[\s_-]?limits?|quota|usage[\s_-]?limits?)\b` +
+		`)`)
 )
 
 // IsQuotaError returns true when stream result error or stderr indicates genuine provider

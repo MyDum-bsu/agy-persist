@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +81,12 @@ func buildAgyArgsWithTimeout(g *store.Goal, prompt, resumeConvID string, waveTim
 	return args
 }
 
-func validateGoalForExecution(goal *store.Goal, overrides *store.ResumeOverrides) error {
+func validateGoalForExecution(dbPath string, goal *store.Goal, overrides *store.ResumeOverrides) error {
+	if dbPath != "" && dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file::memory:") {
+		if store.PathWithinDir(dbPath, goal.Cwd) {
+			return fmt.Errorf("%w: ledger path %q must be outside goal workspace %q", store.ErrInvalidPath, dbPath, goal.Cwd)
+		}
+	}
 	if err := ValidateModel(goal.Model); err != nil {
 		return err
 	}
@@ -105,7 +111,7 @@ func (s *Supervisor) ResumeGoal(ctx context.Context, goalID string, overrides st
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := validateGoalForExecution(goal, &overrides); err != nil {
+	if err := validateGoalForExecution(s.Store.DBPath(), goal, &overrides); err != nil {
 		return nil, 0, err
 	}
 	lock, err := store.AcquireWorkspaceLock(goal.Cwd)
@@ -131,7 +137,7 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 	if err != nil {
 		return nil, err
 	}
-	if err := validateGoalForExecution(goal, nil); err != nil {
+	if err := validateGoalForExecution(s.Store.DBPath(), goal, nil); err != nil {
 		return nil, err
 	}
 
@@ -146,7 +152,7 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 	return s.runGoalLocked(ctx, goalID)
 }
 
-func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.Goal, error) {
+func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoal *store.Goal, runErr error) {
 	supPID := os.Getpid()
 	supPGID := syscall.Getpgrp()
 	supTicks := store.ProcessStartTicks(supPID)
@@ -159,7 +165,17 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 		return nil, err
 	}
 	defer func() {
-		_ = s.Store.ClearSupervisorProcess(goalID, runGen)
+		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		clearErr := s.Store.ClearSupervisorProcessContext(clearCtx, goalID, runGen)
+		clearCancel()
+		if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
+			if runErr == nil {
+				finalGoal = nil
+				runErr = fmt.Errorf("clear supervisor process: %w", clearErr)
+			} else {
+				runErr = fmt.Errorf("%w (also failed to clear supervisor process: %v)", runErr, clearErr)
+			}
+		}
 	}()
 
 	// Establish ONE single absolute wallDeadline from (wall_budget_sec - wall_used_sec) covering
@@ -172,6 +188,8 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 	}
 	hasWallBudget := initialGoal.WallBudgetSec > 0
 	var wallDeadline time.Time
+	wallCtx := ctx
+	var wallCancel context.CancelFunc
 	if hasWallBudget {
 		remSec := float64(initialGoal.WallBudgetSec) - initialGoal.WallSeconds
 		if remSec <= 0 {
@@ -179,6 +197,8 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 		} else {
 			wallDeadline = runStart.Add(time.Duration(remSec * float64(time.Second)))
 		}
+		wallCtx, wallCancel = context.WithDeadline(ctx, wallDeadline)
+		defer wallCancel()
 	}
 	remWall := func() time.Duration {
 		if !hasWallBudget {
@@ -189,19 +209,68 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 	wallExceeded := func() bool {
 		return hasWallBudget && !time.Now().Before(wallDeadline)
 	}
-	syncWall := func() error {
+	syncWallCtx := func(opCtx context.Context) error {
 		now := time.Now()
 		delta := now.Sub(lastWallSync).Seconds()
 		if delta <= 0 {
 			return nil
 		}
+		if err := s.Store.AddWallSecondsContext(opCtx, goalID, delta); err != nil {
+			return err
+		}
 		lastWallSync = now
-		return s.Store.AddWallSeconds(goalID, delta)
+		return nil
+	}
+	syncWallCleanup := func() error {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cCancel()
+		return syncWallCtx(cCtx)
+	}
+	syncWallLive := func() error {
+		if ctx.Err() != nil {
+			return syncWallCleanup()
+		}
+		if hasWallBudget {
+			err := syncWallCtx(wallCtx)
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return store.ErrWallBudgetExceeded
+			}
+			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+				return syncWallCleanup()
+			}
+			return err
+		}
+		return syncWallCleanup()
+	}
+	transitionWallBudgetLimited := func(waveNum int, termReason, waveErrMsg string, durationSec float64, eventMsg string) (*store.Goal, error) {
+		if err := syncWallCleanup(); err != nil {
+			return nil, err
+		}
+		gCur, gErr := s.Store.GetGoal(goalID)
+		if gErr != nil {
+			return nil, gErr
+		}
+		if waveErrMsg == "" {
+			waveErrMsg = fmt.Sprintf("wall budget exceeded (%.2fs >= %ds)", gCur.WallSeconds, gCur.WallBudgetSec)
+		}
+		if eventMsg == "" {
+			eventMsg = fmt.Sprintf("Wall budget exhausted (%.2fs >= %ds)", gCur.WallSeconds, gCur.WallBudgetSec)
+		}
+		if _, err := s.Store.TransitionToBudgetLimited(
+			goalID, waveNum, runGen, "wall_budget_exceeded", termReason,
+			waveErrMsg, durationSec,
+			"wall_budget_exceeded",
+			eventMsg,
+		); err != nil {
+			return nil, err
+		}
+		s.logf("goal %s: %s; stopping as budget_limited", goalID, eventMsg)
+		return s.Store.GetGoal(goalID)
 	}
 
 	for {
 		if ctx.Err() != nil {
-			if err := syncWall(); err != nil {
+			if err := syncWallCleanup(); err != nil {
 				return nil, fmt.Errorf("persist wall seconds on interrupt: %w", err)
 			}
 			if err := s.handleInterruptPause(goalID, 0, runGen, 0); err != nil {
@@ -222,23 +291,7 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 
 		// Enforce hard wall & effective token budgets before launching a wave.
 		if wallExceeded() {
-			if err := syncWall(); err != nil {
-				return nil, err
-			}
-			goal, err = s.Store.GetGoal(goalID)
-			if err != nil {
-				return nil, err
-			}
-			_, err = s.Store.TransitionToBudgetLimited(
-				goalID, 0, runGen, "", "", "", 0,
-				"wall_budget_exceeded",
-				fmt.Sprintf("Wall budget exhausted (%.2fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec),
-			)
-			if err != nil {
-				return nil, err
-			}
-			s.logf("goal %s reached wall budget (%ds); stopping as budget_limited", goalID, goal.WallBudgetSec)
-			return s.Store.GetGoal(goalID)
+			return transitionWallBudgetLimited(0, "", "", 0, "")
 		}
 		if goal.TokenBudget > 0 && goal.EffectiveTokens >= goal.TokenBudget {
 			_, err := s.Store.TransitionToBudgetLimited(
@@ -274,17 +327,12 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 			return nil, err
 		}
 
-		// Build prompt (including git snapshot) strictly under the single absolute wallDeadline.
-		promptCtx := ctx
-		var promptCancel context.CancelFunc
-		if hasWallBudget {
-			promptCtx, promptCancel = context.WithDeadline(ctx, wallDeadline)
-		}
-		prompt := BuildWavePromptContext(promptCtx, goal, goal.CurrentWave+1, prevWaves)
-		if promptCancel != nil {
-			promptCancel()
-		}
-		if err := syncWall(); err != nil {
+		// Build prompt (including git snapshot) strictly under the single absolute wallCtx/wallDeadline.
+		prompt := BuildWavePromptContext(wallCtx, goal, goal.CurrentWave+1, prevWaves)
+		if err := syncWallLive(); err != nil {
+			if errors.Is(err, store.ErrWallBudgetExceeded) {
+				return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted during wave setup")
+			}
 			return nil, err
 		}
 		if ctx.Err() != nil {
@@ -294,18 +342,7 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 			return s.Store.GetGoal(goalID)
 		}
 		if wallExceeded() {
-			goal, err = s.Store.GetGoal(goalID)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := s.Store.TransitionToBudgetLimited(
-				goalID, 0, runGen, "", "", "", 0,
-				"wall_budget_exceeded",
-				fmt.Sprintf("Wall budget exhausted during wave setup (%.2fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec),
-			); err != nil {
-				return nil, err
-			}
-			return s.Store.GetGoal(goalID)
+			return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted during wave setup")
 		}
 
 		wave, err := s.Store.StartWave(goalID, runGen)
@@ -344,13 +381,24 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 		waveStart := time.Now()
 		execRes := s.runWaveProcess(ctx, goal, wave, runGen, runToken, prompt, "", effWaveTimeout, cappedByWallBudget, priorEffectiveTokens, hasWallBudget, wallDeadline)
 		wallDelta := time.Since(waveStart).Seconds()
-		if err := syncWall(); err != nil {
-			return nil, err
+		syncWallHitDeadline := false
+		if err := syncWallLive(); err != nil {
+			if errors.Is(err, store.ErrWallBudgetExceeded) {
+				syncWallHitDeadline = true
+			} else {
+				return nil, err
+			}
 		}
 
 		// Critical persistence / child registration / process-group shutdown failures MUST propagate.
+		// If process shutdown was unconfirmed, retain wave as active (with child_pgid intact) for orphan recovery!
 		if execRes.PersistErr != nil {
-			_ = s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "persistence_error", execRes.Summary.FinishedReason, execRes.PersistErr.Error(), false, wallDelta)
+			if execRes.UnconfirmedShutdown {
+				return nil, fmt.Errorf("wave %d child shutdown unconfirmed (retaining active wave for orphan recovery): %w", wave.WaveNum, execRes.PersistErr)
+			}
+			if finishErr := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "persistence_error", execRes.Summary.FinishedReason, execRes.PersistErr.Error(), false, wallDelta); finishErr != nil && !errors.Is(finishErr, store.ErrStaleGeneration) {
+				return nil, fmt.Errorf("wave %d state persistence failed: %w (and failed to mark wave failed: %v)", wave.WaveNum, execRes.PersistErr, finishErr)
+			}
 			return nil, fmt.Errorf("wave %d state persistence failed: %w", wave.WaveNum, execRes.PersistErr)
 		}
 
@@ -423,19 +471,9 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 		}
 
 		// 5. Hard wall budget enforcement (wave timed out against wall budget OR single wallDeadline elapsed).
-		if execRes.WallBudgetExceeded || wallExceeded() {
-			if _, err := s.Store.TransitionToBudgetLimited(
-				goalID, wave.WaveNum, runGen,
-				"wall_budget_exceeded", execRes.Summary.FinishedReason,
-				fmt.Sprintf("wall budget exceeded (%.2fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec),
-				wallDelta,
-				"wall_budget_exceeded",
-				fmt.Sprintf("Wall budget exhausted during wave %d (%.2fs >= %ds)", wave.WaveNum, goal.WallSeconds, goal.WallBudgetSec),
-			); err != nil {
-				return nil, err
-			}
-			s.logf("goal %s: wall budget exceeded (%.2fs >= %ds); stopping as budget_limited", goalID, goal.WallSeconds, goal.WallBudgetSec)
-			return s.Store.GetGoal(goalID)
+		if execRes.WallBudgetExceeded || wallExceeded() || syncWallHitDeadline {
+			return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
+				fmt.Sprintf("Wall budget exhausted during wave %d", wave.WaveNum))
 		}
 
 		// 6. Detect genuine provider quota / HTTP 429 / throttling errors -> rest with zero tokens burned.
@@ -491,7 +529,7 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				if err := syncWall(); err != nil {
+				if err := syncWallCleanup(); err != nil {
 					return nil, fmt.Errorf("persist wall seconds on backoff interrupt: %w", err)
 				}
 				if err := s.handleInterruptPause(goalID, 0, runGen, 0); err != nil {
@@ -499,7 +537,10 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 				}
 				return s.Store.GetGoal(goalID)
 			case <-timer.C:
-				if err := syncWall(); err != nil {
+				if err := syncWallLive(); err != nil {
+					if errors.Is(err, store.ErrWallBudgetExceeded) {
+						return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted after quota backoff")
+					}
 					return nil, err
 				}
 			}
@@ -571,26 +612,58 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 			}
 		}
 
-		vres := verify.Run(ctx, verify.Options{
+		verifyRegistered := false
+		vres := verify.Run(wallCtx, verify.Options{
 			Cwd:          goal.Cwd,
 			VerifyCmd:    goal.VerifyCmd,
 			Deliverables: goal.Deliverables,
 			Timeout:      verifyTimeout,
-			OnProcessStart: func(pid, pgid int) error {
-				return s.Store.SetWaveVerifyProcess(goalID, wave.WaveNum, runGen, pid, pgid, store.ProcessStartTicks(pid))
+			OnProcessStart: func(regCtx context.Context, pid, pgid int) error {
+				if err := s.Store.SetWaveVerifyProcessContext(regCtx, goalID, wave.WaveNum, runGen, pid, pgid, store.ProcessStartTicks(pid)); err != nil {
+					return err
+				}
+				verifyRegistered = true
+				return nil
 			},
 		})
-		if clearErr := s.Store.ClearWaveVerifyProcess(goalID, wave.WaveNum, runGen); clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
-			return nil, fmt.Errorf("clear outer verify process: %w", clearErr)
+		if vres.CleanupErr != nil {
+			// NEVER clear verify process metadata or commit complete if -pgid was not confirmed gone (ESRCH)!
+			return nil, fmt.Errorf("outer verify process group cleanup unconfirmed (retaining active wave for orphan recovery): %w", vres.CleanupErr)
 		}
-		if err := syncWall(); err != nil {
-			return nil, err
+		if verifyRegistered {
+			clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			clearErr := s.Store.ClearWaveVerifyProcessContext(clearCtx, goalID, wave.WaveNum, runGen)
+			clearCancel()
+			if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
+				return nil, fmt.Errorf("clear outer verify process: %w", clearErr)
+			}
 		}
 		if vres.RegisterErr != nil {
 			if errors.Is(vres.RegisterErr, store.ErrStaleGeneration) {
 				return s.Store.GetGoal(goalID)
 			}
+			if hasWallBudget && (errors.Is(vres.RegisterErr, context.DeadlineExceeded) || wallExceeded()) && ctx.Err() == nil {
+				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
+					"wall budget exceeded during outer verify registration", wallDelta,
+					fmt.Sprintf("Wall budget exhausted during outer verify registration on wave %d", wave.WaveNum))
+			}
+			if ctx.Err() != nil {
+				if err := syncWallCleanup(); err != nil {
+					return nil, fmt.Errorf("persist wall seconds on verify register interrupt: %w", err)
+				}
+				if err := s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta); err != nil {
+					return nil, fmt.Errorf("persist interrupt pause on verify register: %w", err)
+				}
+				return s.Store.GetGoal(goalID)
+			}
 			return nil, fmt.Errorf("register outer verify process: %w", vres.RegisterErr)
+		}
+		if err := syncWallLive(); err != nil {
+			if errors.Is(err, store.ErrWallBudgetExceeded) {
+				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
+					fmt.Sprintf("Wall budget exhausted during outer verify on wave %d", wave.WaveNum))
+			}
+			return nil, err
 		}
 
 		if ctx.Err() != nil {
@@ -603,24 +676,19 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (*store.G
 		// Recheck single absolute wallDeadline RIGHT BEFORE committing complete:
 		// never commit complete if the hard wall budget was exceeded!
 		if wallExceeded() {
-			goal, err = s.Store.GetGoal(goalID)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := s.Store.TransitionToBudgetLimited(
-				goalID, wave.WaveNum, runGen, "wall_budget_exceeded", execRes.Summary.FinishedReason,
-				fmt.Sprintf("wall budget exceeded during outer verification (%.2fs >= %ds)", goal.WallSeconds, goal.WallBudgetSec), wallDelta,
-				"wall_budget_exceeded",
-				fmt.Sprintf("Wall budget exhausted during outer verify on wave %d (%.2fs >= %ds)", wave.WaveNum, goal.WallSeconds, goal.WallBudgetSec),
-			); err != nil {
-				return nil, err
-			}
-			return s.Store.GetGoal(goalID)
+			return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
+				fmt.Sprintf("Wall budget exhausted during outer verify on wave %d", wave.WaveNum))
 		}
 
 		if vres.Passed {
-			// Single atomic SQLite transaction committing wave completed + verify_passed=1 + goal complete + completed_at.
-			if err := s.Store.CommitWaveAndGoalComplete(goalID, wave.WaveNum, runGen, vres.WorkspaceFP, execRes.Summary.FinishedReason, wallDelta); err != nil {
+			// Single atomic SQLite transaction committing wave completed + verify_passed=1 + goal complete + completed_at,
+			// honoring wallCtx AND re-checking wallDeadline INSIDE BEGIN IMMEDIATE after acquiring the write lock!
+			if err := s.Store.CommitWaveAndGoalCompleteContext(wallCtx, goalID, wave.WaveNum, runGen, vres.WorkspaceFP, execRes.Summary.FinishedReason, wallDelta, wallDeadline); err != nil {
+				if errors.Is(err, store.ErrWallBudgetExceeded) || (hasWallBudget && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
+					return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
+						"wall budget exceeded before atomic completion commit", wallDelta,
+						fmt.Sprintf("Wall budget exhausted before completion commit on wave %d", wave.WaveNum))
+				}
 				if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
 					// Goal was paused or canceled while outer verification was running; preserve that state!
 					latest, gErr := s.Store.GetGoal(goalID)
@@ -786,6 +854,7 @@ type waveExecResult struct {
 	LaunchFailed        bool
 	TokenBudgetExceeded bool
 	WallBudgetExceeded  bool
+	UnconfirmedShutdown bool
 	PersistErr          error
 }
 
@@ -810,6 +879,26 @@ func (s *Supervisor) runWaveProcess(
 	if agyBin == "" {
 		agyBin = "agy"
 	}
+	resolvedBin, err := exec.LookPath(agyBin)
+	if err != nil {
+		res.LaunchFailed = true
+		res.ErrText = fmt.Sprintf("start %s: %v", agyBin, err)
+		res.ExitCode = 127
+		return res
+	}
+	absBin, err := filepath.Abs(resolvedBin)
+	if err != nil {
+		res.LaunchFailed = true
+		res.ErrText = fmt.Sprintf("resolve %s: %v", agyBin, err)
+		res.ExitCode = 127
+		return res
+	}
+	if binfo, statErr := os.Stat(absBin); statErr != nil || binfo.IsDir() || binfo.Mode().Perm()&0o111 == 0 {
+		res.LaunchFailed = true
+		res.ErrText = fmt.Sprintf("start %s: executable not accessible", agyBin)
+		res.ExitCode = 127
+		return res
+	}
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
@@ -827,13 +916,28 @@ func (s *Supervisor) runWaveProcess(
 		res.ExitCode = 1
 		return res
 	}
+	gateR, gateW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		res.LaunchFailed = true
+		res.ErrText = fmt.Sprintf("gate pipe: %v", err)
+		res.ExitCode = 1
+		return res
+	}
 
-	cmd := exec.Command(agyBin, args...)
+	gateArgs := make([]string, 0, len(args)+4)
+	gateArgs = append(gateArgs, "-c", `IFS= read -r g <&3 || exit 125; [ "$g" = "go" ] || exit 125; exec 3<&-; exec "$@"`, "agy-gate", absBin)
+	gateArgs = append(gateArgs, args...)
+	cmd := exec.Command("sh", gateArgs...)
 	cmd.Dir = g.Cwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = pipeDrainTimeout
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
+	cmd.ExtraFiles = []*os.File{gateR}
 	cmd.Env = buildChildEnv(os.Environ(), g, w.WaveNum, runGen, runToken, s.Store.DBPath())
 
 	if err := cmd.Start(); err != nil {
@@ -841,34 +945,59 @@ func (s *Supervisor) runWaveProcess(
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
+		_ = gateR.Close()
+		_ = gateW.Close()
 		res.LaunchFailed = true
 		res.ErrText = fmt.Sprintf("start %s: %v", agyBin, err)
 		res.ExitCode = 127
 		return res
 	}
 
-	// Close parent write ends immediately so EOF propagates when child closes stdout/stderr.
+	// Close parent write ends (and child gate read end) immediately so EOF propagates cleanly.
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
+	_ = gateR.Close()
 
 	childPID := cmd.Process.Pid
 	childPGID := childPID
 	childTicks := store.ProcessStartTicks(childPID)
-	// Handle child process group registration failure immediately: terminate child and fail cleanly.
-	if regErr := s.Store.SetWaveProcess(g.ID, w.WaveNum, runGen, childPID, childPGID, childTicks); regErr != nil {
-		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
-		_ = cmd.Wait()
-		_ = store.TerminateOwnedProcessGroup(childPGID, 200*time.Millisecond)
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
-		res.PersistErr = fmt.Errorf("register child process pid=%d pgid=%d: %w", childPID, childPGID, regErr)
-		res.ExitCode = 1
-		return res
+
+	var gateMu sync.Mutex
+	gateClosed := false
+	closeGate := func() {
+		gateMu.Lock()
+		if !gateClosed {
+			gateClosed = true
+			_ = gateW.Close()
+		}
+		gateMu.Unlock()
+	}
+	releaseGate := func() error {
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		if gateClosed {
+			return os.ErrClosed
+		}
+		_, wErr := gateW.Write([]byte("go\n"))
+		gateClosed = true
+		cErr := gateW.Close()
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
 	}
 
 	var waveCtx context.Context
 	var waveCancel context.CancelFunc
-	if effWaveTimeout > 0 {
+	if hasWallBudget {
+		parentWallCtx, parentWallCancel := context.WithDeadline(ctx, wallDeadline)
+		defer parentWallCancel()
+		if effWaveTimeout > 0 && !cappedByWallBudget {
+			waveCtx, waveCancel = context.WithTimeout(parentWallCtx, effWaveTimeout)
+		} else {
+			waveCtx, waveCancel = context.WithCancel(parentWallCtx)
+		}
+	} else if effWaveTimeout > 0 {
 		waveCtx, waveCancel = context.WithTimeout(ctx, effWaveTimeout)
 	} else {
 		waveCtx, waveCancel = context.WithCancel(ctx)
@@ -896,9 +1025,8 @@ func (s *Supervisor) runWaveProcess(
 		persistMu.Unlock()
 	}
 
-	// Watch context cancellation / timeout / live token budget exceedance and terminate the ENTIRE
-	// child process group cleanly — never canceling SIGKILL escalation just because the leader exited
-	// while descendants survive in -childPGID!
+	// Start cancellation/deadline watcher BEFORE blocking child registration so slow registration
+	// can NEVER let a quiet child exceed wallDeadline or survive cancellation!
 	procDone := make(chan struct{})
 	var killerWG sync.WaitGroup
 	var pgidKillErr error
@@ -913,9 +1041,55 @@ func (s *Supervisor) runWaveProcess(
 			}
 			return
 		case <-waveCtx.Done():
+			closeGate()
 			pgidKillErr = store.TerminateOwnedProcessGroup(childPGID, 1500*time.Millisecond)
 		}
 	}()
+
+	// Durably register child process identity BEFORE releasing the execution gate!
+	if regErr := s.Store.SetWaveProcessContext(waveCtx, g.ID, w.WaveNum, runGen, childPID, childPGID, childTicks); regErr != nil {
+		closeGate()
+		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+		_ = cmd.Wait()
+		close(procDone)
+		killerWG.Wait()
+		if pgidKillErr == nil {
+			pgidKillErr = store.TerminateOwnedProcessGroup(childPGID, 200*time.Millisecond)
+		}
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		if pgidKillErr != nil {
+			res.UnconfirmedShutdown = true
+			res.PersistErr = fmt.Errorf("register child process pid=%d pgid=%d failed (%v) and shutdown unconfirmed: %w", childPID, childPGID, regErr, pgidKillErr)
+			res.ExitCode = 1
+			res.ErrText = res.PersistErr.Error()
+			return res
+		}
+		if errors.Is(regErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			res.TimedOut = true
+			res.ExitCode = 124
+			if cappedByWallBudget || (hasWallBudget && !time.Now().Before(wallDeadline)) {
+				res.WallBudgetExceeded = true
+				res.ErrText = fmt.Sprintf("wall budget exceeded during child registration (%ds)", g.WallBudgetSec)
+			} else {
+				res.ErrText = fmt.Sprintf("wave timed out during child registration (%s)", effWaveTimeout)
+			}
+			return res
+		}
+		if ctx.Err() != nil {
+			res.ExitCode = 130
+			res.ErrText = "canceled during child registration"
+			return res
+		}
+		res.PersistErr = fmt.Errorf("register child process pid=%d pgid=%d: %w", childPID, childPGID, regErr)
+		res.ExitCode = 1
+		res.ErrText = res.PersistErr.Error()
+		return res
+	}
+
+	if err := releaseGate(); err != nil {
+		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+	}
 
 	var (
 		stderrText string
@@ -1025,6 +1199,7 @@ func (s *Supervisor) runWaveProcess(
 	res.TokenBudgetExceeded = tokenExceeded.Load()
 
 	if pgidKillErr != nil {
+		res.UnconfirmedShutdown = true
 		recordPersistErr(fmt.Errorf("terminate child process group %d: %w", childPGID, pgidKillErr))
 	}
 

@@ -31,6 +31,7 @@ const (
 	maxHookStdinBytes = 64 << 20 // 64 MiB hard cap when an active authenticated hook reads stdin
 	maskHeadLines     = 20
 	maskTailLines     = 35
+	stopOpGrace       = 15 * time.Second // Bounded grace beyond verifyTimeout for fingerprint/cleanup/commit
 )
 
 // FlexString accepts a JSON string, null, or arbitrary JSON value as string.
@@ -190,58 +191,77 @@ func resolvePayloadCwd(cwd string, workspacePaths []string) string {
 
 // openAuthenticatedContext validates DB location/ownership, opens the existing ledger,
 // and cryptographically verifies run_token + run_gen + wave + active status + cwd match.
-func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool) {
+// Distinguishes auth/path/inactive rejections (returns (nil, false, nil) -> safe no-op {})
+// from real DB/storage failures (returns (nil, false, err) -> propagated non-zero exit).
+func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool, error) {
 	inCwd := resolvePayloadCwd(rawCwd, workspacePaths)
 	if inCwd == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	normInCwd, err := store.NormalizeWorkspacePath(inCwd)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 
 	validDB, err := store.ValidateDBPath(auth.dbPath, true)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	// Defense in depth: reject any ledger located inside the target workspace checkout.
 	if store.PathWithinDir(validDB, normInCwd) {
-		return nil, false
+		return nil, false, nil
 	}
 
 	st, err := store.OpenExisting(validDB)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open ledger %s: %w", validDB, err)
 	}
 
 	goal, err := st.GetGoal(auth.goalID)
-	if err != nil || goal.Status != store.StatusActive {
+	if err != nil {
 		_ = st.Close()
-		return nil, false
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("load goal %s: %w", auth.goalID, err)
+	}
+	if goal.Status != store.StatusActive {
+		_ = st.Close()
+		return nil, false, nil
 	}
 	if goal.RunToken == "" || subtle.ConstantTimeCompare([]byte(goal.RunToken), []byte(auth.token)) != 1 {
 		_ = st.Close()
-		return nil, false
+		return nil, false, nil
 	}
 	if goal.RunGen <= 0 || goal.RunGen != auth.runGen {
 		_ = st.Close()
-		return nil, false
+		return nil, false, nil
 	}
 	if goal.CurrentWave != auth.waveNum {
 		_ = st.Close()
-		return nil, false
+		return nil, false, nil
 	}
 
 	normGoalCwd, err := store.NormalizeWorkspacePath(goal.Cwd)
 	if err != nil || normGoalCwd != normInCwd {
 		_ = st.Close()
-		return nil, false
+		return nil, false, nil
 	}
 
 	wave, err := st.GetWave(goal.ID, auth.waveNum)
-	if err != nil || wave == nil || wave.Status != store.WaveActive || wave.RunGen != auth.runGen {
+	if err != nil {
 		_ = st.Close()
-		return nil, false
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("load wave %d: %w", auth.waveNum, err)
+	}
+	if wave == nil || wave.Status != store.WaveActive || wave.RunGen != auth.runGen {
+		_ = st.Close()
+		return nil, false, nil
 	}
 
 	return &authenticatedHookCtx{
@@ -250,7 +270,7 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 		goal:  goal,
 		wave:  wave,
 		cwd:   normGoalCwd,
-	}, true
+	}, true, nil
 }
 
 func readBoundedStdin(r io.Reader) ([]byte, error) {
@@ -292,25 +312,19 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if authErr != nil {
+		return authErr
+	}
 	if !ok {
 		return writeEmpty(w)
 	}
 	defer hc.close()
 
-	if in.ConversationID != "" && hc.wave.ConversationID == "" {
-		if err := hc.store.SetWaveConversationID(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ConversationID); err != nil {
-			if errors.Is(err, store.ErrStaleGeneration) {
-				return writeEmpty(w)
-			}
-			return err
+	if err := hc.store.RecordSessionStart(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ConversationID, in.ModelName); err != nil {
+		if errors.Is(err, store.ErrStaleGeneration) {
+			return writeEmpty(w)
 		}
-	}
-	if err := hc.store.LogEvent(hc.goal.ID, hc.wave.WaveNum, "session_start", "SessionStart hook injected persistent goal context", map[string]any{
-		"conversation_id": in.ConversationID,
-		"model_name":      in.ModelName,
-		"run_gen":         hc.auth.runGen,
-	}); err != nil {
 		return err
 	}
 
@@ -373,7 +387,10 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
-	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if authErr != nil {
+		return authErr
+	}
 	if !ok {
 		return writeEmpty(w)
 	}
@@ -568,7 +585,10 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 	}
 
-	hc, ok := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	hc, ok, authErr := openAuthenticatedContext(auth, in.Cwd, in.WorkspacePaths)
+	if authErr != nil {
+		return authErr
+	}
 	if !ok {
 		return writeEmpty(w)
 	}
@@ -606,63 +626,93 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	if verifyTimeout <= 0 {
 		verifyTimeout = 120 * time.Second
 	}
+	maxReplayWindow := verifyTimeout + stopOpGrace + 2*time.Second
+	selfPID := os.Getpid()
+	selfTicks := store.ProcessStartTicks(selfPID)
 
 	// Reserve (goal_id, wave_num, run_gen, execution_num) BEFORE running verify_cmd (including execution_num == 0)
-	// so duplicate Stop deliveries NEVER re-execute verify_cmd side effects and consistently replay the stored decision.
-	resv, err := hc.store.ReserveStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
-	if err != nil {
-		if errors.Is(err, store.ErrStaleGeneration) {
-			return writeEmpty(w)
-		}
-		return err
-	}
-	if !resv.Reserved {
-		decision := resv.Decision
-		reason := resv.Reason
-		if resv.Pending {
-			waitCap := verifyTimeout + time.Second
-			if waitCap > 15*time.Second {
-				waitCap = 15 * time.Second
+	// so duplicate Stop deliveries NEVER re-execute verify_cmd side effects and consistently replay the stored
+	// decision across the FULL bounded verification deadline (with automatic reclamation if the owner dies).
+	var opDeadline time.Time
+	for {
+		opDeadline = time.Now().UTC().Add(verifyTimeout + stopOpGrace)
+		resv, err := hc.store.ReserveStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, opDeadline)
+		if err != nil {
+			if errors.Is(err, store.ErrStaleGeneration) {
+				return writeEmpty(w)
 			}
-			deadline := time.Now().Add(waitCap)
-			resolved := false
-			for time.Now().Before(deadline) {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				d, r, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
-				if gErr != nil {
-					return gErr
-				}
-				if found && d != "pending" {
-					decision = d
-					reason = r
-					resolved = true
-					break
-				}
-				timer := time.NewTimer(40 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
+			return err
+		}
+		if resv.Reserved {
+			break
+		}
+		if !resv.Pending {
+			return emitStopDecision(w, resv.Decision, resv.Reason)
+		}
+
+		// Wait up to the reserving owner's recorded deadline_at (derived from goal.VerifyTimeoutSec + grace),
+		// NEVER truncating replay at a hardcoded 15s cap!
+		waitDeadline := time.Now().Add(maxReplayWindow)
+		if resv.DeadlineAt != "" {
+			if parsed, pErr := time.Parse(time.RFC3339Nano, resv.DeadlineAt); pErr == nil {
+				candidate := parsed.Add(2 * time.Second)
+				if candidate.Before(waitDeadline) {
+					waitDeadline = candidate
 				}
 			}
-			if !resolved {
-				return fmt.Errorf("%w: goal=%s wave=%d exec=%d", store.ErrStopInFlight, hc.goal.ID, hc.wave.WaveNum, in.ExecutionNum)
+		}
+		if minDL := time.Now().Add(time.Second); waitDeadline.Before(minDL) {
+			waitDeadline = minDL
+		}
+
+		retryReserve := false
+		for time.Now().Before(waitDeadline) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rec, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+			if gErr != nil {
+				return gErr
+			}
+			if !found {
+				retryReserve = true
+				break
+			}
+			if rec.Decision != "pending" {
+				return emitStopDecision(w, rec.Decision, rec.Reason)
+			}
+			if store.IsProcessConfirmedDead(rec.OwnerPID, rec.OwnerStartTicks) {
+				retryReserve = true
+				break
+			}
+			timer := time.NewTimer(40 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
 			}
 		}
-		if decision == "continue" {
-			return writeJSON(w, StopOutput{
-				Decision: "continue",
-				Reason:   reason,
-			})
+		if retryReserve {
+			continue
 		}
-		return writeEmpty(w)
+		// One final check right at the deadline boundary before declaring ErrStopInFlight.
+		if rec, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum); gErr == nil && found && rec.Decision != "pending" {
+			return emitStopDecision(w, rec.Decision, rec.Reason)
+		}
+		return fmt.Errorf("%w: goal=%s wave=%d exec=%d", store.ErrStopInFlight, hc.goal.ID, hc.wave.WaveNum, in.ExecutionNum)
 	}
 
+	releaseOwnedPending := func() {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = hc.store.ReleasePendingStopExecution(relCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks)
+		relCancel()
+	}
+
+	// Enforce ONE shared bounded verification deadline covering BOTH workspace fingerprinting and verify_cmd.
 	workDir := hc.cwd
-	fpCtx, fpCancel := context.WithTimeout(ctx, verifyTimeout)
+	verifyDeadline := time.Now().Add(verifyTimeout)
+	fpCtx, fpCancel := context.WithDeadline(ctx, verifyDeadline)
 	fp, fpErr := verify.WorkspaceFingerprintWithDeliverablesContext(fpCtx, workDir, hc.goal.Deliverables)
 	fpCancel()
 	if fpErr != nil {
@@ -697,18 +747,62 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	if !useCached {
-		res = verify.Run(ctx, verify.Options{
-			Cwd:          workDir,
-			VerifyCmd:    hc.goal.VerifyCmd,
-			Deliverables: hc.goal.Deliverables,
-			Timeout:      verifyTimeout,
-			WorkspaceFP:  fp,
-		})
+		remVerify := time.Until(verifyDeadline)
+		if remVerify <= 0 {
+			summary := fmt.Sprintf("FAIL: verification timed out after %s during workspace fingerprinting", verifyTimeout)
+			normTail := verify.NormalizeErrorTail(summary)
+			res = verify.Result{
+				Passed:         false,
+				ExitCode:       124,
+				TimedOut:       true,
+				Output:         summary,
+				Tail:           summary,
+				NormalizedTail: normTail,
+				ErrorHash:      verify.ErrorHash(fp, 124, normTail),
+				WorkspaceFP:    fp,
+				Summary:        summary,
+			}
+		} else {
+			verifyRegistered := false
+			res = verify.Run(ctx, verify.Options{
+				Cwd:          workDir,
+				VerifyCmd:    hc.goal.VerifyCmd,
+				Deliverables: hc.goal.Deliverables,
+				Timeout:      remVerify,
+				WorkspaceFP:  fp,
+				OnProcessStart: func(regCtx context.Context, pid, pgid int) error {
+					if err := hc.store.SetWaveVerifyProcessContext(regCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, pid, pgid, store.ProcessStartTicks(pid)); err != nil {
+						return err
+					}
+					verifyRegistered = true
+					return nil
+				},
+			})
+			if res.CleanupErr != nil {
+				// Process group shutdown was not confirmed (ESRCH); keep verify metadata intact for orphan recovery.
+				return fmt.Errorf("stop verify process group cleanup unconfirmed: %w", res.CleanupErr)
+			}
+			if verifyRegistered {
+				clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				clearErr := hc.store.ClearWaveVerifyProcessContext(clearCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen)
+				clearCancel()
+				if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
+					return fmt.Errorf("clear stop verify process: %w", clearErr)
+				}
+			}
+			if res.RegisterErr != nil {
+				releaseOwnedPending()
+				if errors.Is(res.RegisterErr, store.ErrStaleGeneration) {
+					return writeEmpty(w)
+				}
+				return fmt.Errorf("register stop verify process: %w", res.RegisterErr)
+			}
+		}
 	}
 
 	if res.Passed {
 		// Record provisional pass ONLY; outer supervisor performs fresh fail-closed verification and terminal commit.
-		if _, err := hc.store.RecordHookVerifyPass(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, res.WorkspaceFP); err != nil {
+		if _, err := hc.store.RecordHookVerifyPassOwned(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, res.WorkspaceFP); err != nil {
 			if errors.Is(err, store.ErrStaleGeneration) {
 				return writeEmpty(w)
 			}
@@ -718,16 +812,18 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	outcome, err := hc.store.ProcessStopFailure(store.StopFailParams{
-		GoalID:       hc.goal.ID,
-		WaveNum:      hc.wave.WaveNum,
-		RunGen:       hc.auth.runGen,
-		ExecutionNum: in.ExecutionNum,
-		WorkspaceFP:  res.WorkspaceFP,
-		ErrorHash:    res.ErrorHash,
-		ErrorTail:    res.Tail,
-		Summary:      res.Summary,
-		ExitCode:     res.ExitCode,
-		Cached:       res.Cached,
+		GoalID:          hc.goal.ID,
+		WaveNum:         hc.wave.WaveNum,
+		RunGen:          hc.auth.runGen,
+		ExecutionNum:    in.ExecutionNum,
+		OwnerPID:        selfPID,
+		OwnerStartTicks: selfTicks,
+		WorkspaceFP:     res.WorkspaceFP,
+		ErrorHash:       res.ErrorHash,
+		ErrorTail:       res.Tail,
+		Summary:         res.Summary,
+		ExitCode:        res.ExitCode,
+		Cached:          res.Cached,
 		BuildReason: func(streak, contNum int) string {
 			return buildStopContinueReason(hc.goal, res, streak, contNum)
 		},
@@ -739,10 +835,14 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		return err
 	}
 
-	if outcome.Decision == "continue" {
+	return emitStopDecision(w, outcome.Decision, outcome.Reason)
+}
+
+func emitStopDecision(w io.Writer, decision, reason string) error {
+	if decision == "continue" {
 		return writeJSON(w, StopOutput{
 			Decision: "continue",
-			Reason:   outcome.Reason,
+			Reason:   reason,
 		})
 	}
 	return writeEmpty(w)

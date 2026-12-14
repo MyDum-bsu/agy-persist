@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -35,7 +36,7 @@ type Options struct {
 	Deliverables   []string
 	Timeout        time.Duration
 	WorkspaceFP    string // Optional precomputed fingerprint.
-	OnProcessStart func(pid, pgid int) error
+	OnProcessStart func(ctx context.Context, pid, pgid int) error
 }
 
 // Result captures the deterministic outcome of mechanical verification.
@@ -54,6 +55,7 @@ type Result struct {
 	Duration            time.Duration `json:"duration"`
 	Cached              bool          `json:"cached,omitempty"`
 	RegisterErr         error         `json:"-"`
+	CleanupErr          error         `json:"-"`
 }
 
 // ValidateDeliverables rejects empty/whitespace, absolute, NUL-containing, or lexically escaping paths.
@@ -397,15 +399,38 @@ func hashRootedRegularFile(h hash.Hash, root *os.Root, rel string) error {
 	return nil
 }
 
-func hashRootedDirRecursive(ctx context.Context, h hash.Hash, root *os.Root, dirRel string) error {
+type devIno struct {
+	dev uint64
+	ino uint64
+}
+
+func fileDevIno(info os.FileInfo) (devIno, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return devIno{}, false
+	}
+	return devIno{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+}
+
+func hashRootedDirRecursive(ctx context.Context, h hash.Hash, root *os.Root, dirRel string, visited map[devIno]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := root.Lstat(dirRel)
+	// Use Stat (rooted via os.OpenRoot) so internal directory symlinks resolve inside root and
+	// expose their target directory's (dev, ino) for deterministic cycle detection.
+	info, err := root.Stat(dirRel)
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(h, "D|%s|%s\n", filepath.ToSlash(dirRel), info.Mode().String())
+	slashDir := filepath.ToSlash(dirRel)
+	if id, ok := fileDevIno(info); ok {
+		if prev, seen := visited[id]; seen {
+			_, _ = fmt.Fprintf(h, "D_SEEN|%s|first=%s\n", slashDir, prev)
+			return nil
+		}
+		visited[id] = slashDir
+	}
+	_, _ = fmt.Fprintf(h, "D|%s|%s\n", slashDir, info.Mode().String())
 
 	f, err := root.Open(dirRel)
 	if err != nil {
@@ -433,8 +458,27 @@ func hashRootedDirRecursive(ctx context.Context, h hash.Hash, root *os.Root, dir
 				return rerr
 			}
 			_, _ = fmt.Fprintf(h, "L|%s|%s\n", filepath.ToSlash(childRel), target)
-			// Hash target content if it resolves to a regular file inside root (avoiding dir symlink cycles).
-			if sinfo, serr := root.Stat(childRel); serr == nil && sinfo.Mode().IsRegular() {
+			sinfo, serr := root.Stat(childRel)
+			if serr != nil {
+				if errors.Is(serr, os.ErrNotExist) {
+					_, _ = fmt.Fprintln(h, "  dangling")
+					continue
+				}
+				if errors.Is(serr, syscall.ELOOP) {
+					_, _ = fmt.Fprintln(h, "  symlink_loop")
+					continue
+				}
+				// Escaping symlink (outside root) or unreadable target: fail fingerprinting so
+				// callers disable cache reuse rather than hashing an incomplete tree.
+				return fmt.Errorf("rooted symlink %q rejected: %w", filepath.ToSlash(childRel), serr)
+			}
+			if sinfo.IsDir() {
+				if err := hashRootedDirRecursive(ctx, h, root, childRel, visited); err != nil {
+					return err
+				}
+				continue
+			}
+			if sinfo.Mode().IsRegular() {
 				_, _ = fmt.Fprintf(h, "  target|%s|%d\n", sinfo.Mode().String(), sinfo.Size())
 				if err := hashRootedRegularFile(h, root, childRel); err != nil {
 					return err
@@ -443,7 +487,7 @@ func hashRootedDirRecursive(ctx context.Context, h hash.Hash, root *os.Root, dir
 			continue
 		}
 		if cinfo.IsDir() {
-			if err := hashRootedDirRecursive(ctx, h, root, childRel); err != nil {
+			if err := hashRootedDirRecursive(ctx, h, root, childRel, visited); err != nil {
 				return err
 			}
 			continue
@@ -467,17 +511,21 @@ func hashRootedDeliverable(ctx context.Context, h hash.Hash, root *os.Root, rel 
 		return nil
 	}
 	cleanRel := filepath.Clean(rel)
+	if linfo, lerr := root.Lstat(cleanRel); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		if target, rerr := root.Readlink(cleanRel); rerr == nil {
+			_, _ = fmt.Fprintf(h, "L|%s|%s\n", filepath.ToSlash(cleanRel), target)
+		}
+	}
 	info, err := root.Stat(cleanRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			_, _ = fmt.Fprintf(h, "%s|MISSING\n", filepath.ToSlash(cleanRel))
 			return nil
 		}
-		_, _ = fmt.Fprintf(h, "%s|ERR|%s\n", filepath.ToSlash(cleanRel), err.Error())
-		return nil
+		return fmt.Errorf("stat rooted deliverable %q: %w", filepath.ToSlash(cleanRel), err)
 	}
 	if info.IsDir() {
-		return hashRootedDirRecursive(ctx, h, root, cleanRel)
+		return hashRootedDirRecursive(ctx, h, root, cleanRel, make(map[devIno]string))
 	}
 	_, _ = fmt.Fprintf(h, "%s|%s|%d\n", filepath.ToSlash(cleanRel), info.Mode().String(), info.Size())
 	if info.Mode().IsRegular() {
@@ -593,7 +641,7 @@ func Run(ctx context.Context, opts Options) Result {
 
 	if runCtx.Err() != nil {
 		res.Duration = time.Since(start)
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			res.TimedOut = true
 			res.ExitCode = 124
 			res.Summary = fmt.Sprintf("FAIL: verification timed out after %s during workspace fingerprinting", timeout)
@@ -611,11 +659,24 @@ func Run(ctx context.Context, opts Options) Result {
 	// Run verification command FIRST so deliverables are validated against the FINAL post-verify workspace state.
 	cmdOutput := ""
 	if hasVerifyCmd {
-		exitCode, timedOut, out, regErr := runShellWithContext(runCtx, ctx, opts.Cwd, opts.VerifyCmd, opts.OnProcessStart)
+		exitCode, timedOut, out, regErr, cleanupErr := runShellWithContext(runCtx, ctx, opts.Cwd, opts.VerifyCmd, opts.OnProcessStart)
 		res.ExitCode = exitCode
 		res.TimedOut = timedOut
 		res.RegisterErr = regErr
+		res.CleanupErr = cleanupErr
 		cmdOutput = out
+		if cleanupErr != nil {
+			res.Duration = time.Since(start)
+			if res.ExitCode == 0 {
+				res.ExitCode = 1
+			}
+			res.Output = cmdOutput
+			res.Summary = fmt.Sprintf("FAIL: verify process group cleanup unconfirmed: %v", cleanupErr)
+			res.Tail = extractTail(res.Output)
+			res.NormalizedTail = NormalizeErrorTail(res.Tail)
+			res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
+			return res
+		}
 		if regErr != nil {
 			res.Duration = time.Since(start)
 			res.Output = cmdOutput
@@ -631,7 +692,7 @@ func Run(ctx context.Context, opts Options) Result {
 	missing, empty, delivErr := CheckDeliverables(opts.Cwd, opts.Deliverables)
 	res.Duration = time.Since(start)
 
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && !res.TimedOut {
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !res.TimedOut {
 		res.TimedOut = true
 		res.ExitCode = 124
 	}
@@ -734,15 +795,69 @@ func (b *boundedBuffer) String() string {
 	return string(b.buf)
 }
 
-func runShellWithContext(runCtx, parentCtx context.Context, cwd, command string, onStart func(pid, pgid int) error) (exitCode int, timedOut bool, output string, registerErr error) {
-	if err := runCtx.Err(); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && parentCtx.Err() == nil {
-			return 124, true, "", nil
+// terminateVerifyProcessGroup terminates any remaining members in -pgid and requires
+// confirmed syscall.ESRCH before returning nil.
+func terminateVerifyProcessGroup(pgid int, grace time.Duration) error {
+	if pgid <= 1 || pgid == os.Getpid() || pgid == syscall.Getpgrp() {
+		return nil
+	}
+	if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		return nil
+	}
+	if grace > 0 {
+		if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+			return fmt.Errorf("SIGTERM verify process group %d: %w", pgid, err)
 		}
-		return 130, false, "", nil
+		graceDeadline := time.Now().Add(grace)
+		for time.Now().Before(graceDeadline) {
+			if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+				return nil
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("SIGKILL verify process group %d: %w", pgid, err)
+	}
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return nil
+		}
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("verify process group %d did not exit after SIGKILL (kill -0: %v)", pgid, err)
+	}
+	return nil
+}
+
+func runShellWithContext(runCtx, parentCtx context.Context, cwd, command string, onStart func(ctx context.Context, pid, pgid int) error) (exitCode int, timedOut bool, output string, registerErr error, cleanupErr error) {
+	_ = parentCtx
+	if err := runCtx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 124, true, "", nil, nil
+		}
+		return 130, false, "", nil, nil
 	}
 
-	cmd := exec.Command("sh", "-c", command)
+	var cmd *exec.Cmd
+	var gateR, gateW *os.File
+	if onStart != nil {
+		var pipeErr error
+		gateR, gateW, pipeErr = os.Pipe()
+		if pipeErr != nil {
+			return 127, false, fmt.Sprintf("failed to create verify gate pipe: %v", pipeErr), nil, nil
+		}
+		cmd = exec.Command("sh", "-c", `IFS= read -r g <&3 || exit 125; [ "$g" = "go" ] || exit 125; exec 3<&-; exec sh -c "$1"`, "agy-verify-gate", command)
+		cmd.ExtraFiles = []*os.File{gateR}
+	} else {
+		cmd = exec.Command("sh", "-c", command)
+	}
 	cmd.Dir = cwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
@@ -752,23 +867,50 @@ func runShellWithContext(runCtx, parentCtx context.Context, cwd, command string,
 	cmd.Stderr = buf
 
 	if err := cmd.Start(); err != nil {
-		return 127, false, fmt.Sprintf("failed to start verify command: %v", err), nil
+		if gateR != nil {
+			_ = gateR.Close()
+		}
+		if gateW != nil {
+			_ = gateW.Close()
+		}
+		return 127, false, fmt.Sprintf("failed to start verify command: %v", err), nil, nil
+	}
+	if gateR != nil {
+		_ = gateR.Close()
 	}
 
 	pid := cmd.Process.Pid
 	pgid := pid
-	if onStart != nil {
-		if err := onStart(pid, pgid); err != nil {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			_ = cmd.Wait()
-			for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
-				if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-					break
-				}
-				_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			}
-			return 1, false, fmt.Sprintf("failed to register verify process: %v", err), err
+
+	var gateMu sync.Mutex
+	gateClosed := false
+	closeGate := func() {
+		if gateW == nil {
+			return
 		}
+		gateMu.Lock()
+		if !gateClosed {
+			gateClosed = true
+			_ = gateW.Close()
+		}
+		gateMu.Unlock()
+	}
+	releaseGate := func() error {
+		if gateW == nil {
+			return nil
+		}
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		if gateClosed {
+			return os.ErrClosed
+		}
+		_, wErr := gateW.Write([]byte("go\n"))
+		gateClosed = true
+		cErr := gateW.Close()
+		if wErr != nil {
+			return wErr
+		}
+		return cErr
 	}
 
 	done := make(chan error, 1)
@@ -776,36 +918,64 @@ func runShellWithContext(runCtx, parentCtx context.Context, cwd, command string,
 		done <- cmd.Wait()
 	}()
 
-	var waitErr error
-	select {
-	case waitErr = <-done:
-	case <-runCtx.Done():
-		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil
-		// Kill entire process group so background children cannot outlive timeout or cancellation.
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		waitErr = <-done
-		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
-			if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-				break
-			}
+	// Start cancellation/deadline watcher BEFORE blocking registration so slow registration
+	// can never let the verify process exceed runCtx/wallDeadline.
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	var watchFired atomic.Bool
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-stopWatch:
+			return
+		case <-runCtx.Done():
+			watchFired.Store(true)
+			closeGate()
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+	}()
+
+	if onStart != nil {
+		if err := onStart(runCtx, pid, pgid); err != nil {
+			closeGate()
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			close(stopWatch)
+			<-watchDone
+			<-done
+			cErr := terminateVerifyProcessGroup(pgid, 0)
+			return 1, false, fmt.Sprintf("failed to register verify process: %v", err), err, cErr
+		}
+		if err := releaseGate(); err != nil {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		}
 	}
 
-	if timedOut {
-		return 124, true, buf.String(), nil
+	waitErr := <-done
+	close(stopWatch)
+	<-watchDone
+
+	// ALWAYS terminate & confirm ESRCH on -pgid even after normal leader exit so detached
+	// background children cannot outlive verification.
+	grace := 150 * time.Millisecond
+	if watchFired.Load() || runCtx.Err() != nil {
+		grace = 0
 	}
-	if parentCtx.Err() != nil {
-		return 130, false, buf.String(), nil
+	cleanupErr = terminateVerifyProcessGroup(pgid, grace)
+
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return 124, true, buf.String(), nil, cleanupErr
+	}
+	if runCtx.Err() != nil {
+		return 130, false, buf.String(), nil, cleanupErr
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode(), false, buf.String(), nil
+			return exitErr.ExitCode(), false, buf.String(), nil, cleanupErr
 		}
-		return 1, false, buf.String() + "\n" + waitErr.Error(), nil
+		return 1, false, buf.String() + "\n" + waitErr.Error(), nil, cleanupErr
 	}
-	return 0, false, buf.String(), nil
+	return 0, false, buf.String(), nil, cleanupErr
 }
 
 var (

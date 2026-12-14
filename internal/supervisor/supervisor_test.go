@@ -1247,3 +1247,368 @@ sleep 30
 		t.Fatalf("live cancel took too long under SQLite lock: %s", elapsed)
 	}
 }
+
+func TestR3Group5SupervisorPropagatesClearSupervisorProcessAndSecondaryFinishWaveErrors(t *testing.T) {
+	t.Run("propagate_clear_supervisor_process_error", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "clear_sup_err.db")
+
+		fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-clr","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`)
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective: "propagate ClearSupervisorProcess error",
+			Cwd:       cwd,
+			VerifyCmd: "true",
+			AgyBin:    fakeAgy,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject a SQLite failure specifically on ClearSupervisorProcess (setting supervisor_pid back to 0).
+		if _, err := st.DB().Exec(`
+			CREATE TRIGGER fail_clear_supervisor
+			BEFORE UPDATE ON goals
+			WHEN OLD.supervisor_pid != 0 AND NEW.supervisor_pid = 0
+			BEGIN
+				SELECT RAISE(ABORT, 'injected clear_supervisor failure');
+			END;
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		_, runErr := New(st, nil).RunGoal(context.Background(), g.ID)
+		if runErr == nil || !strings.Contains(runErr.Error(), "clear supervisor process") {
+			t.Fatalf("expected ClearSupervisorProcess error to propagate from RunGoal, got %v", runErr)
+		}
+	})
+
+	t.Run("propagate_secondary_finish_wave_error", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "finish_wave_err.db")
+
+		fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-fw","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}'
+`)
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective: "propagate secondary FinishWave error",
+			Cwd:       cwd,
+			VerifyCmd: "true",
+			AgyBin:    fakeAgy,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject a persistence error on conversation_id update AND a secondary failure on FinishWave(WaveFailed).
+		if _, err := st.DB().Exec(`
+			CREATE TRIGGER fail_conv_update
+			BEFORE UPDATE ON waves
+			WHEN NEW.conversation_id != '' AND OLD.conversation_id = ''
+			BEGIN
+				SELECT RAISE(ABORT, 'injected persist_conv failure');
+			END;
+			CREATE TRIGGER fail_wave_failed_update
+			BEFORE UPDATE ON waves
+			WHEN NEW.status = 'failed'
+			BEGIN
+				SELECT RAISE(ABORT, 'injected finish_wave failure');
+			END;
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		_, runErr := New(st, nil).RunGoal(context.Background(), g.ID)
+		if runErr == nil {
+			t.Fatalf("expected persistence + secondary FinishWave error to propagate")
+		}
+		if !strings.Contains(runErr.Error(), "injected persist_conv failure") || !strings.Contains(runErr.Error(), "injected finish_wave failure") {
+			t.Fatalf("expected BOTH persistence and secondary FinishWave errors to propagate, got: %v", runErr)
+		}
+	})
+}
+
+func TestR3Group6FullSupervisorWallDeadlineContentionRegistrationAndCommit(t *testing.T) {
+	// 1. Registration contention MUST NOT refund time to a quiet child past wallDeadline!
+	t.Run("child_registration_contention_respects_absolute_wall_deadline", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "reg_contention.db")
+
+		// Quiet child that produces no stdout and sleeps 30s.
+		fakeAgy := writeFakeAgy(t, "exec sleep 30")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:      "quiet child bounded by single wallDeadline across registration",
+			Cwd:            cwd,
+			VerifyCmd:      "false",
+			AgyBin:         fakeAgy,
+			WallBudgetSec:  1,
+			WaveTimeoutSec: 30,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, tok, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := st.StartWave(g.ID, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold BEGIN EXCLUSIVE for 550ms across child registration while absolute wallDeadline is 900ms away.
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+		lockConn, err := locker.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockConn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(550 * time.Millisecond)
+			_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+			_ = lockConn.Close()
+		}()
+
+		start := time.Now()
+		wallDeadline := start.Add(900 * time.Millisecond)
+		res := New(st, nil).runWaveProcess(
+			context.Background(), g, w, gen, tok, "prompt", "",
+			900*time.Millisecond, true, 0, true, wallDeadline,
+		)
+		elapsed := time.Since(start)
+		if !res.WallBudgetExceeded || !res.TimedOut {
+			t.Fatalf("expected WallBudgetExceeded+TimedOut, got %+v", res)
+		}
+		// If registration time (550ms) had been refunded after SetWaveProcess, elapsed would be >=1.45s!
+		if elapsed > 1350*time.Millisecond {
+			t.Fatalf("quiet child ran past absolute wallDeadline after registration contention: elapsed=%s", elapsed)
+		}
+	})
+
+	// 2. Full-supervisor contention around atomic success commit: outer verify passes BEFORE wallDeadline,
+	//    while an exclusive SQLite writer holds the DB lock across wallDeadline. Supervisor MUST NOT commit
+	//    complete after the deadline and MUST cleanly transition to budget_limited!
+	t.Run("full_supervisor_commit_contention_prevents_late_complete", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "commit_contention.db")
+		verifyStarted := filepath.Join(t.TempDir(), "verify.started")
+
+		fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-cc","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}'
+`)
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:      "full supervisor commit contention",
+			Cwd:            cwd,
+			VerifyCmd:      fmt.Sprintf("touch %q; sleep 0.15; exit 0", verifyStarted),
+			AgyBin:         fakeAgy,
+			WallBudgetSec:  1,
+			WaveTimeoutSec: 30,
+			MaxWaves:       2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+
+		type runResult struct {
+			goal *store.Goal
+			err  error
+		}
+		doneCh := make(chan runResult, 1)
+		runStart := time.Now()
+		go func() {
+			fg, rErr := New(st, nil).RunGoal(context.Background(), g.ID)
+			doneCh <- runResult{goal: fg, err: rErr}
+		}()
+
+		// Wait for outer verify to run (well before the 1s wallDeadline), then hold BEGIN EXCLUSIVE past wallDeadline!
+		locked := false
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(verifyStarted); err == nil {
+				lockConn, cErr := locker.Conn(context.Background())
+				if cErr == nil {
+					if _, lErr := lockConn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); lErr == nil {
+						locked = true
+						rem := time.Until(runStart.Add(1250 * time.Millisecond))
+						if rem > 0 {
+							time.Sleep(rem)
+						}
+						_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+						_ = lockConn.Close()
+					} else {
+						_ = lockConn.Close()
+					}
+				}
+				break
+			}
+		}
+		if !locked {
+			t.Fatalf("failed to acquire SQLite exclusive lock during outer verify/commit window")
+		}
+
+		rr := <-doneCh
+		if rr.err != nil {
+			t.Fatalf("RunGoal returned error: %v", rr.err)
+		}
+		if rr.goal == nil || rr.goal.Status != store.StatusBudgetLimited {
+			t.Fatalf("expected budget_limited when SQLite contention pushed completion past wallDeadline, got %+v", rr.goal)
+		}
+		if rr.goal.CompletedAt != "" {
+			t.Fatalf("expected empty completed_at on budget_limited goal, got %q", rr.goal.CompletedAt)
+		}
+		waves, _ := st.ListWaves(g.ID)
+		if len(waves) != 1 || waves[0].VerifyPassed {
+			t.Fatalf("expected wave verify_passed=false when commit missed wallDeadline, got %+v", waves)
+		}
+	})
+}
+
+func TestR3Group7PossessiveQuotaMessagesAndNegativeCases(t *testing.T) {
+	for _, msg := range []string{
+		"You have exceeded your rate limit",
+		"You exceeded your current quota, please check your plan and billing details",
+		"exceeded your quota",
+		"rate limit for model gemini-4-neon exceeded",
+		"rate limit has been exceeded",
+		"You have reached your daily usage limit",
+		"Your account hit its API rate limit",
+		"quota for this project was exhausted",
+	} {
+		if !IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=true for possessive/phrased quota error %q", msg)
+		}
+	}
+	for _, msg := range []string{
+		"failed to parse rate limit configuration",
+		"invalid rate_limit config option",
+		"disk quota exceeded",
+		"write failed: EDQUOT (filesystem quota exceeded)",
+		"loading quota settings from file",
+		"usage limit flag must be positive",
+		"error code 14290: unexpected EOF",
+	} {
+		if IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=false for non-provider error %q", msg)
+		}
+	}
+
+	// Exact L2_VERDICT_R3 repro: scripted ERROR "You have exceeded your rate limit" followed by passing
+	// verification MUST enter usage_limited (quota_waits > 0), NEVER complete with quota_waits=0!
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "quota_possessive.db")
+	fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-qposs","status":"ERROR","error":"You have exceeded your rate limit","num_turns":1}}'
+exit 1
+`)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:      "detect possessive rate limit message",
+		Cwd:            cwd,
+		VerifyCmd:      "true",
+		AgyBin:         fakeAgy,
+		QuotaBackoffMS: 50,
+		MaxQuotaWaits:  0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if finalGoal.Status != store.StatusUsageLimited || finalGoal.QuotaWaits != 1 {
+		t.Fatalf("expected usage_limited with quota_waits=1 for possessive rate limit error, got status=%s quota_waits=%d",
+			finalGoal.Status, finalGoal.QuotaWaits)
+	}
+}
+
+func TestR3Group3SupervisorOuterVerifyKillsDetachedBackgroundChildBeforeComplete(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "detached_verify.db")
+	bgPIDFile := filepath.Join(t.TempDir(), "outer_bg.pid")
+
+	fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-det","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "kill detached background child before committing complete",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf(`sh -c 'echo $$ > %q; exec sleep 5' </dev/null >/dev/null 2>&1 & sleep 0.08; exit 0`, bgPIDFile),
+		AgyBin:    fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if finalGoal.Status != store.StatusComplete {
+		t.Fatalf("expected complete, got %q", finalGoal.Status)
+	}
+	b, err := os.ReadFile(bgPIDFile)
+	if err != nil {
+		t.Fatalf("read outer_bg.pid: %v", err)
+	}
+	var bgPID int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &bgPID); err != nil || bgPID <= 1 {
+		t.Fatalf("invalid bg pid %q", string(b))
+	}
+	if err := syscall.Kill(bgPID, 0); !errors.Is(err, syscall.ESRCH) {
+		_ = syscall.Kill(bgPID, syscall.SIGKILL)
+		t.Fatalf("detached outer verifier child pid %d survived RunGoal completion! err=%v", bgPID, err)
+	}
+}

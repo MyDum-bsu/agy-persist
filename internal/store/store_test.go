@@ -703,6 +703,9 @@ func TestR2LegacyV1MigrationResumeValidationAndYoloConsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawDB.Close()
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Open migrates v1 -> v3 cleanly.
 	s, err := Open(dbPath)
@@ -1026,5 +1029,386 @@ func TestR2DeadlineAwareWriteTxDoesNotStallUnderBusyLock(t *testing.T) {
 	got, _ := s1.GetGoal(g.ID)
 	if got.InputTokens != 70 || got.TotalTokens != 0 || got.EffectiveTokens != 70 {
 		t.Fatalf("unexpected token accounting after recovery: input=%d total=%d effective=%d", got.InputTokens, got.TotalTokens, got.EffectiveTokens)
+	}
+}
+
+func TestR3Group1StrictDBPathValidationAndReadOnlyWorkspaceCheck(t *testing.T) {
+	// 1. ResolveDBPath and Open MUST reject any relative disk path without calling filepath.Abs or creating it.
+	relPath := filepath.Join("rel-r3-dir", "ledger.db")
+	if _, err := ResolveDBPath(relPath); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ResolveDBPath to reject relative path, got %v", err)
+	}
+	if _, err := Open(relPath); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected Open to reject relative path, got %v", err)
+	}
+	if _, err := os.Stat(relPath); !os.IsNotExist(err) {
+		t.Fatalf("relative ledger file/dir was created unexpectedly")
+	}
+
+	// 2. Open MUST fail closed on an existing 0644 DB and NEVER chmod it into 0600.
+	customDir := filepath.Join(t.TempDir(), "custom-0755")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(customDir, "existing.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	st.Close()
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dbPath); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected Open to reject existing 0644 DB, got %v", err)
+	}
+	info, err := os.Lstat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("Open silently chmodded existing 0644 DB to %04o!", info.Mode().Perm())
+	}
+
+	// Same for an existing 0644 -wal sidecar: Open MUST fail closed without chmodding it.
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walPath := dbPath + "-wal"
+	if err := os.WriteFile(walPath, []byte("wal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(walPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dbPath); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected Open to reject existing 0644 -wal sidecar, got %v", err)
+	}
+	if winfo, err := os.Lstat(walPath); err != nil || winfo.Mode().Perm() != 0o644 {
+		t.Fatalf("Open mutated existing 0644 -wal sidecar: mode=%v err=%v", winfo, err)
+	}
+	_ = os.Remove(walPath)
+
+	// 3. ValidateDBPath MUST return non-os.ErrNotExist stat errors on -wal/-shm sidecars.
+	// A 253-byte filename is valid (<= NAME_MAX=255), while filename+"-wal" (257 bytes) triggers ENAMETOOLONG.
+	longDir := filepath.Join(t.TempDir(), "longdir")
+	if err := os.MkdirAll(longDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	longDB := filepath.Join(longDir, strings.Repeat("a", 253))
+	if err := os.WriteFile(longDB, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateDBPath(longDB, true); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ValidateDBPath to propagate ENAMETOOLONG sidecar stat error, got %v", err)
+	}
+
+	// 4. OpenExisting rejects DB inside invocation cwd (before opening) AND DB inside recorded goal.Cwd
+	// strictly read-only BEFORE any SQLite migration/write!
+	t.Run("open_existing_rejects_invocation_cwd_and_recorded_goal_cwd_without_migration", func(t *testing.T) {
+		// 4a. DB inside invocation cwd.
+		invDir := t.TempDir()
+		inInvDB := filepath.Join(invDir, "state", "inv.db")
+		stInv, err := Open(inInvDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stInv.Close()
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(invDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		if _, err := OpenExisting(inInvDB); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected OpenExisting to reject DB inside invocation cwd, got %v", err)
+		}
+		if err := os.Chdir(origWD); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4b. Unmigrated v1 DB inside its own recorded goal.Cwd (opened from a DIFFERENT invocation cwd):
+		// OpenExisting MUST reject BEFORE running migrations!
+		goalWork := t.TempDir()
+		inGoalDB := filepath.Join(goalWork, "state", "v1-in-work.db")
+		if err := CreateMissingDirs0700(filepath.Dir(inGoalDB)); err != nil {
+			t.Fatal(err)
+		}
+		rawDB, err := sql.Open("sqlite", sqliteDSN(inGoalDB, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(migrations[0].sql); err != nil {
+			t.Fatal(err)
+		}
+		now := nowUTC()
+		if _, err := rawDB.Exec(`INSERT INTO schema_migrations VALUES (1, 'init_goals_waves_events', ?)`, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rawDB.Exec(`INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, status, created_at, updated_at) VALUES ('g-in-work', 'test', ?, 'true', '[]', 'paused', ?, ?)`, goalWork, now, now); err != nil {
+			t.Fatal(err)
+		}
+		rawDB.Close()
+		if err := os.Chmod(inGoalDB, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := OpenExisting(inGoalDB); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected OpenExisting to reject DB inside recorded goal.Cwd, got %v", err)
+		}
+
+		// Confirm schema_migrations was NOT bumped (zero writes / zero migrations occurred!).
+		checkDB, err := sql.Open("sqlite", sqliteReadOnlyDSN(inGoalDB))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer checkDB.Close()
+		var maxVer int
+		if err := checkDB.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err != nil {
+			t.Fatal(err)
+		}
+		if maxVer != 1 {
+			t.Fatalf("OpenExisting migrated workspace-resident DB before rejecting it! schema version=%d, want 1", maxVer)
+		}
+	})
+}
+
+func TestR3Group3SessionStartFencingAndUnresolvedProcessOwnership(t *testing.T) {
+	// 1. RecordSessionStart atomically checks active goal + current_wave + active wave row.
+	t.Run("session_start_single_tx_fencing", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "state", "ss_fence.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		g, err := s.CreateGoal(CreateGoalParams{Objective: "ss fence", Cwd: t.TempDir(), VerifyCmd: "true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1, err := s.StartWave(g.ID, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishWave(g.ID, w1.WaveNum, gen, WaveRotated, "wave_rotation", "NO_TOOL_CALL", "", false, 0.5); err != nil {
+			t.Fatal(err)
+		}
+		w2, err := s.StartWave(g.ID, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Stale wave 1 in the SAME generation MUST fail with ErrStaleGeneration and write neither conv_id nor event!
+		if err := s.RecordSessionStart(g.ID, w1.WaveNum, gen, "stale-conv", "gemini-4-neon"); !errors.Is(err, ErrStaleGeneration) {
+			t.Fatalf("expected ErrStaleGeneration for stale wave 1 RecordSessionStart, got %v", err)
+		}
+		w1After, _ := s.GetWave(g.ID, w1.WaveNum)
+		if w1After.ConversationID != "" {
+			t.Fatalf("stale RecordSessionStart wrote conversation_id=%q to rotated wave 1!", w1After.ConversationID)
+		}
+		events, _ := s.ListEvents(g.ID, 50)
+		for _, ev := range events {
+			if ev.EventType == "session_start" {
+				t.Fatalf("stale RecordSessionStart appended session_start event: %+v", ev)
+			}
+		}
+
+		// Active wave 2 succeeds and records both conversation_id and session_start event.
+		if err := s.RecordSessionStart(g.ID, w2.WaveNum, gen, "conv-w2", "gemini-4-neon"); err != nil {
+			t.Fatalf("active wave 2 RecordSessionStart failed: %v", err)
+		}
+		w2After, _ := s.GetWave(g.ID, w2.WaveNum)
+		if w2After.ConversationID != "conv-w2" {
+			t.Fatalf("expected conv-w2, got %q", w2After.ConversationID)
+		}
+
+		// After pausing goal, RecordSessionStart on wave 2 MUST fail fenced too!
+		if _, err := s.PauseGoal(g.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordSessionStart(g.ID, w2.WaveNum, gen, "paused-conv", "gemini-4-neon"); !errors.Is(err, ErrStaleGeneration) {
+			t.Fatalf("expected ErrStaleGeneration for paused goal RecordSessionStart, got %v", err)
+		}
+	})
+
+	// 2. proc.go distinguishes confirmed ESRCH absence from ErrUnresolvedProcessOwnership, NEVER signals unverified groups,
+	//    and RecoverOrphanedWaves refuses resume on uncertainty while retaining active wave metadata.
+	t.Run("unresolved_ownership_refuses_signal_and_resume", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "state", "proc_uncertain.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		g, err := s.CreateGoal(CreateGoalParams{Objective: "unresolved pgid", Cwd: t.TempDir(), VerifyCmd: "true"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.StartWave(g.ID, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := exec.Command("sh", "-c", "sleep 30")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := cmd.Process.Pid
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		defer func() {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			<-done
+		}()
+		realTicks := ProcessStartTicks(pid)
+		if realTicks == "" {
+			t.Fatalf("failed to read real start ticks for pid %d", pid)
+		}
+
+		// Case A: empty start_ticks on live group -> ErrUnresolvedProcessOwnership, NOT signaled!
+		if sig, err := TerminateProcessGroup(pid, pid, "", 100*time.Millisecond); !errors.Is(err, ErrUnresolvedProcessOwnership) || sig {
+			t.Fatalf("expected (false, ErrUnresolvedProcessOwnership) for missing ticks, got sig=%v err=%v", sig, err)
+		}
+		if !ProcessGroupAlive(pid) {
+			t.Fatalf("unverified live group with empty ticks was signaled!")
+		}
+
+		// Case B: mismatched start_ticks on live group -> ErrUnresolvedProcessOwnership, NOT signaled!
+		if sig, err := TerminateProcessGroup(pid, pid, "999999999999", 100*time.Millisecond); !errors.Is(err, ErrUnresolvedProcessOwnership) || sig {
+			t.Fatalf("expected (false, ErrUnresolvedProcessOwnership) for mismatched ticks, got sig=%v err=%v", sig, err)
+		}
+		if !ProcessGroupAlive(pid) {
+			t.Fatalf("unverified live group with mismatched ticks was signaled!")
+		}
+
+		// Case C: /proc unavailable -> ErrUnresolvedProcessOwnership, NOT signaled!
+		origProc := procFSRoot
+		procFSRoot = filepath.Join(t.TempDir(), "no-proc")
+		if sig, err := TerminateProcessGroup(pid, pid, realTicks, 100*time.Millisecond); !errors.Is(err, ErrUnresolvedProcessOwnership) || sig {
+			procFSRoot = origProc
+			t.Fatalf("expected (false, ErrUnresolvedProcessOwnership) when /proc unavailable, got sig=%v err=%v", sig, err)
+		}
+		procFSRoot = origProc
+		if !ProcessGroupAlive(pid) {
+			t.Fatalf("live group was signaled when /proc was unreadable!")
+		}
+
+		// Case D: RecoverOrphanedWaves refuses resume when active wave records live group with wrong start_ticks,
+		// leaving the process untouched and the wave still active with metadata intact.
+		if err := s.SetWaveProcess(g.ID, w.WaveNum, gen, pid, pid, "999999999999"); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := s.RecoverOrphanedWaves(g.ID); !errors.Is(err, ErrUnresolvedProcessOwnership) || rec != 0 {
+			t.Fatalf("expected RecoverOrphanedWaves to fail with ErrUnresolvedProcessOwnership, got rec=%d err=%v", rec, err)
+		}
+		if !ProcessGroupAlive(pid) {
+			t.Fatalf("RecoverOrphanedWaves signaled an unverified process group!")
+		}
+		wStill, _ := s.GetWave(g.ID, w.WaveNum)
+		if wStill.Status != WaveActive || wStill.ChildPGID != pid {
+			t.Fatalf("RecoverOrphanedWaves mutated wave despite unresolved ownership: %+v", wStill)
+		}
+
+		// Case E: Once group is truly absent (ESRCH), TerminateProcessGroup returns (false, nil) and recovery succeeds!
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {
+			if !ProcessGroupAlive(pid) {
+				break
+			}
+		}
+		if sig, err := TerminateProcessGroup(pid, pid, "999999999999", 100*time.Millisecond); err != nil || sig {
+			t.Fatalf("expected (false, nil) on confirmed ESRCH absence, got sig=%v err=%v", sig, err)
+		}
+		if rec, err := s.RecoverOrphanedWaves(g.ID); err != nil || rec != 1 {
+			t.Fatalf("expected RecoverOrphanedWaves to succeed after confirmed ESRCH, got rec=%d err=%v", rec, err)
+		}
+	})
+}
+
+func TestR3Group6CommitWaveAndGoalCompleteChecksWallDeadlineInsideTx(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "commit_wall_dl.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	g, err := s.CreateGoal(CreateGoalParams{
+		Objective:     "inside-tx wall deadline check",
+		Cwd:           t.TempDir(),
+		VerifyCmd:     "true",
+		WallBudgetSec: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Acquire exclusive SQLite write lock from a second connection and hold it past wallDeadline.
+	locker, err := sql.Open("sqlite", sqliteDSN(dbPath, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockConn, err := locker.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockConn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Even with context.Background() (so BEGIN IMMEDIATE waits until lock releases AFTER wallDeadline),
+	//    the inside-tx wallDeadline check right after acquiring BEGIN IMMEDIATE MUST reject with ErrWallBudgetExceeded!
+	wallDL := time.Now().Add(200 * time.Millisecond)
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = lockConn.Close()
+	}()
+
+	err = s.CommitWaveAndGoalCompleteContext(context.Background(), g.ID, w.WaveNum, gen, "fp1", "NO_TOOL_CALL", 0.3, wallDL)
+	if !errors.Is(err, ErrWallBudgetExceeded) {
+		t.Fatalf("expected ErrWallBudgetExceeded inside BEGIN IMMEDIATE after writer delay, got %v", err)
+	}
+
+	gAfter, err := s.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != StatusActive || gAfter.CompletedAt != "" {
+		t.Fatalf("late commit mutated goal to %q (completed_at=%q)!", gAfter.Status, gAfter.CompletedAt)
+	}
+	wAfter, err := s.GetWave(g.ID, w.WaveNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wAfter.VerifyPassed || wAfter.Status != WaveActive {
+		t.Fatalf("late commit mutated wave: %+v", wAfter)
 	}
 }

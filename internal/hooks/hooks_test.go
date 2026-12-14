@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -979,6 +980,321 @@ func TestR2StopHookRecursiveIgnoredDeliverableDirInvalidatesCachedFailure(t *tes
 	}
 	if gAfter.Status != store.StatusActive || gAfter.LastVerifyStatus != "provisional_pass" || gAfter.NoProgressStreak != 0 {
 		t.Fatalf("expected active + provisional_pass + streak 0 after fixing ignored out/file, got status=%s verify=%s streak=%d",
+			gAfter.Status, gAfter.LastVerifyStatus, gAfter.NoProgressStreak)
+	}
+}
+
+func TestR3Group3StopHookRegistersVerifyPGIDAndSessionStartFenced(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+	readyFile := filepath.Join(t.TempDir(), "verify.ready")
+	releaseFile := filepath.Join(t.TempDir(), "verify.go")
+
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective: "register stop verify pgid",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf("touch %q; while [ ! -f %q ]; do sleep 0.02; done", readyFile, releaseFile),
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	stopDone := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		stopDone <- HandleStop(context.Background(), strings.NewReader(payload), &out)
+	}()
+
+	// Wait for Stop verify_cmd to start and confirm its PGID + start_ticks were durably stored on the active wave.
+	var recordedPGID int
+	var recordedTicks string
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(readyFile); err == nil {
+			st, err := store.OpenExisting(dbPath)
+			if err == nil {
+				wv, gErr := st.GetWave(g.ID, w.WaveNum)
+				st.Close()
+				if gErr == nil && wv.VerifyPGID > 1 {
+					recordedPGID = wv.VerifyPGID
+					recordedTicks = wv.VerifyStartTicks
+					break
+				}
+			}
+		}
+	}
+	if err := os.WriteFile(releaseFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopDone; err != nil {
+		t.Fatalf("HandleStop: %v", err)
+	}
+	if recordedPGID <= 1 || recordedTicks == "" {
+		t.Fatalf("expected Stop-hook verify PGID and start_ticks registered on active wave, got pgid=%d ticks=%q", recordedPGID, recordedTicks)
+	}
+
+	// Verify metadata is cleared once verify process group is confirmed gone.
+	stAfter, err := store.OpenExisting(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stAfter.Close()
+	wAfter, err := stAfter.GetWave(g.ID, w.WaveNum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wAfter.VerifyPGID != 0 || wAfter.VerifyPID != 0 {
+		t.Fatalf("expected Stop verify metadata cleared after exit, got %+v", wAfter)
+	}
+}
+
+func TestR3Group5FullDeadlineStopReplayAbandonedReclaimAndStorageErrors(t *testing.T) {
+	// 1. Exact L2_VERDICT_R3 repro: two authenticated executionNum=0 Stops 200ms apart with a 16-second
+	//    failing verification (VerifyTimeoutSec=30). BOTH MUST return the exact same continue decision/reason
+	//    and exit without ErrStopInFlight, running verify_cmd strictly ONCE!
+	t.Run("long_16s_stop_replay_matches_owner_decision", func(t *testing.T) {
+		clearHookEnv(t)
+		cwd := t.TempDir()
+		counterFile := filepath.Join(t.TempDir(), "verify16.count")
+
+		dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+			Objective:               "16s failing verify stop replay",
+			Cwd:                     cwd,
+			VerifyCmd:               fmt.Sprintf("echo run >> %q; sleep 16; echo boom; exit 1", counterFile),
+			VerifyTimeoutSec:        30,
+			MaxContinuationsPerWave: 5,
+			MaxNoProgress:           3,
+		})
+		setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+		payload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+		var out1, out2 bytes.Buffer
+		err1Ch := make(chan error, 1)
+		err2Ch := make(chan error, 1)
+
+		go func() {
+			err1Ch <- HandleStop(context.Background(), strings.NewReader(payload), &out1)
+		}()
+		time.Sleep(200 * time.Millisecond)
+		go func() {
+			err2Ch <- HandleStop(context.Background(), strings.NewReader(payload), &out2)
+		}()
+
+		err1 := <-err1Ch
+		err2 := <-err2Ch
+		if err1 != nil {
+			t.Fatalf("owner Stop failed: %v", err1)
+		}
+		if err2 != nil {
+			t.Fatalf("duplicate Stop failed (should wait past 15s and replay!): %v", err2)
+		}
+		if out1.String() != out2.String() || !strings.Contains(out1.String(), `"continue"`) {
+			t.Fatalf("expected identical replayed continue decision:\nowner=%s\ndup=%s", out1.String(), out2.String())
+		}
+		raw, _ := os.ReadFile(counterFile)
+		if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected verify_cmd to execute ONCE across 16s duplicate Stops, got %d runs", len(lines))
+		}
+	})
+
+	// 2. Abandoned pending row whose reserving owner PID died (even leaving an orphaned Stop verify_pgid)
+	//    is cleanly reclaimed after terminating the orphaned verify_pgid, preserving a single new execution!
+	t.Run("abandoned_pending_owner_reclaimed_with_orphan_verify_cleanup", func(t *testing.T) {
+		clearHookEnv(t)
+		cwd := t.TempDir()
+		counterFile := filepath.Join(t.TempDir(), "reclaim.count")
+
+		dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+			Objective:        "reclaim abandoned stop pending row",
+			Cwd:              cwd,
+			VerifyCmd:        fmt.Sprintf("echo reclaimed >> %q; exit 1", counterFile),
+			VerifyTimeoutSec: 20,
+		})
+
+		// Spawn a real dummy owner process, capture its PID & start_ticks, reserve the row, then kill it.
+		ownerCmd := exec.Command("sh", "-c", "sleep 30")
+		if err := ownerCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadOwnerPID := ownerCmd.Process.Pid
+		deadOwnerTicks := store.ProcessStartTicks(deadOwnerPID)
+		if deadOwnerTicks == "" {
+			_ = ownerCmd.Process.Kill()
+			_ = ownerCmd.Wait()
+			t.Fatalf("failed to read dummy owner start_ticks")
+		}
+
+		// Also spawn an orphaned Stop verify process group recorded on the active wave.
+		orphanVerify := exec.Command("sh", "-c", "sleep 30")
+		orphanVerify.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := orphanVerify.Start(); err != nil {
+			_ = ownerCmd.Process.Kill()
+			_ = ownerCmd.Wait()
+			t.Fatal(err)
+		}
+		orphanVPID := orphanVerify.Process.Pid
+		orphanVTicks := store.ProcessStartTicks(orphanVPID)
+		orphanDone := make(chan error, 1)
+		go func() { orphanDone <- orphanVerify.Wait() }()
+		defer func() { _ = syscall.Kill(-orphanVPID, syscall.SIGKILL) }()
+
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resv, err := st.ReserveStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 0, deadOwnerPID, deadOwnerTicks, time.Now().Add(30*time.Second))
+		if err != nil || !resv.Reserved {
+			st.Close()
+			t.Fatalf("seed pending reservation: resv=%+v err=%v", resv, err)
+		}
+		if err := st.SetWaveVerifyProcess(g.ID, w.WaveNum, runGen, orphanVPID, orphanVPID, orphanVTicks); err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+		st.Close()
+
+		// Kill the simulated reserving owner process so the pending row is truly abandoned!
+		_ = ownerCmd.Process.Kill()
+		_ = ownerCmd.Wait()
+
+		setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+		payload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+		var out bytes.Buffer
+		if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+			t.Fatalf("reclaim HandleStop failed: %v", err)
+		}
+		if !strings.Contains(out.String(), `"continue"`) {
+			t.Fatalf("expected continue decision after reclaiming abandoned Stop, got %s", out.String())
+		}
+		<-orphanDone
+		if store.ProcessGroupAlive(orphanVPID) {
+			t.Fatalf("orphaned Stop verify group %d survived abandoned row reclamation!", orphanVPID)
+		}
+		raw, _ := os.ReadFile(counterFile)
+		if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected reclaimed verify_cmd to run ONCE, got %d", len(lines))
+		}
+	})
+
+	// 3. Separate DB/storage errors from auth failures across all three hooks.
+	t.Run("storage_errors_propagated_separately_from_auth_rejections", func(t *testing.T) {
+		clearHookEnv(t)
+		cwd := t.TempDir()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		corruptDB := filepath.Join(stateDir, "corrupt.db")
+		if err := os.WriteFile(corruptDB, []byte("not-a-valid-sqlite-header-payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setHookEnv(t, "g-any", 1, 1, "tok-any", corruptDB)
+
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{"session-start", fmt.Sprintf(`{"conversationId":"c1","cwd":%q}`, cwd)},
+			{"post-tool-use", fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"%s","cwd":%q}`, strings.Repeat("A", 128), cwd)},
+			{"stop", fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)},
+		}
+		for _, tc := range cases {
+			var out bytes.Buffer
+			if err := Dispatch(context.Background(), tc.name, strings.NewReader(tc.payload), &out); err == nil {
+				t.Fatalf("hook %s swallowed corrupt DB storage error instead of propagating it!", tc.name)
+			}
+		}
+	})
+}
+
+func TestR3Group7StopHookInternalDirSymlinkInvalidatesCachedFailure(t *testing.T) {
+	clearHookEnv(t)
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(gitDir, ".gitignore"), []byte("out/\ndata/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore")
+	runGit("commit", "-m", "init")
+
+	if err := os.MkdirAll(filepath.Join(gitDir, "out"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(gitDir, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "data", "file"), []byte("bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../data", filepath.Join(gitDir, "out", "current")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact L2_VERDICT_R3 repro: ignored out/ and data/, deliverable out/, internal dir symlink out/current -> ../data,
+	// verify_cmd reads out/current/file. Two failed Stops, then data/file changes "bad" -> "yes" before Stop 3!
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective:               "fix file behind internal directory symlink",
+		Cwd:                     gitDir,
+		VerifyCmd:               "grep -qx yes out/current/file",
+		Deliverables:            []string{"out/"},
+		MaxNoProgress:           3,
+		MaxContinuationsPerWave: 5,
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	callStop := func(execNum int) StopOutput {
+		t.Helper()
+		payload := fmt.Sprintf(`{"executionNum":%d,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, execNum, gitDir)
+		var out bytes.Buffer
+		if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+			t.Fatalf("Stop %d: %v", execNum, err)
+		}
+		var res StopOutput
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	if r := callStop(1); r.Decision != "continue" {
+		t.Fatalf("stop 1 expected continue, got %+v", r)
+	}
+	if r := callStop(2); r.Decision != "continue" {
+		t.Fatalf("stop 2 expected continue, got %+v", r)
+	}
+
+	if err := os.WriteFile(filepath.Join(gitDir, "data", "file"), []byte("yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := callStop(3); r.Decision != "" {
+		t.Fatalf("stop 3 expected {} (provisional_pass, NOT blocked) after fixing data/file behind out/current, got %+v", r)
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gAfter, err := st.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != store.StatusActive || gAfter.LastVerifyStatus != "provisional_pass" || gAfter.NoProgressStreak != 0 {
+		t.Fatalf("expected active + provisional_pass + streak 0 after editing data/file behind out/current, got status=%s verify=%s streak=%d",
 			gAfter.Status, gAfter.LastVerifyStatus, gAfter.NoProgressStreak)
 	}
 }

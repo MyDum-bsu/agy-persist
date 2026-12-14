@@ -174,6 +174,62 @@ func validateWholeSecondsFlag(name string, d time.Duration) error {
 	return nil
 }
 
+// openExistingValidatedCLIStore resolves an absolute disk DB path, validates file/dir/sidecar
+// safety BEFORE opening SQLite, rejects ledgers inside invocation cwd or explicitCwd, inspects
+// recorded goal workspace(s) strictly read-only BEFORE any SQLite write/migration/execution,
+// and finally opens the ledger (WAL-enabled if forWrite, else read-compatible OpenExisting).
+func openExistingValidatedCLIStore(dbPath, goalID, explicitCwd string, forWrite bool) (*store.Store, error) {
+	resolvedDB, err := store.ResolveDBPath(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	absDB, err := store.ValidateDBPath(resolvedDB, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.ValidateDBOutsideWorkingDir(absDB); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(explicitCwd) != "" && store.PathWithinDir(absDB, explicitCwd) {
+		return nil, fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, absDB, explicitCwd)
+	}
+	if err := store.InspectExistingDBWorkspacesReadOnly(absDB, goalID); err != nil {
+		return nil, err
+	}
+	if forWrite {
+		return store.Open(absDB)
+	}
+	return store.OpenExisting(absDB)
+}
+
+func validateRunDBPath(dbPath, absCwd string) (string, error) {
+	resolvedDB, err := store.ResolveDBPath(dbPath)
+	if err != nil {
+		return "", err
+	}
+	isMem := resolvedDB == ":memory:" || strings.HasPrefix(resolvedDB, "file::memory:")
+	if isMem {
+		return "", fmt.Errorf("%w: in-memory db is not permitted for CLI ledger", store.ErrInvalidPath)
+	}
+	if store.PathWithinDir(resolvedDB, absCwd) {
+		return "", fmt.Errorf("%w: ledger path %q must be outside workspace %q", store.ErrInvalidPath, resolvedDB, absCwd)
+	}
+	if err := store.ValidateDBOutsideWorkingDir(resolvedDB); err != nil {
+		return "", err
+	}
+	if _, statErr := os.Lstat(resolvedDB); statErr == nil {
+		if _, vErr := store.ValidateDBPath(resolvedDB, true); vErr != nil {
+			return "", vErr
+		}
+		if rErr := store.InspectExistingDBWorkspacesReadOnly(resolvedDB, ""); rErr != nil {
+			return "", rErr
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: stat db %s: %v", store.ErrInvalidPath, resolvedDB, statErr)
+	}
+	return resolvedDB, nil
+}
+
 func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -295,17 +351,13 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	resolvedDB, err := store.ResolveDBPath(dbPath)
+	resolvedDB, err := validateRunDBPath(dbPath, absCwd)
 	if err != nil {
-		fmt.Fprintf(stderr, "error resolving ledger path: %v\n", err)
-		return 1
-	}
-	if resolvedDB != ":memory:" && !strings.HasPrefix(resolvedDB, "file::memory:") && store.PathWithinDir(resolvedDB, absCwd) {
-		fmt.Fprintf(stderr, "error: ledger path %q must be outside workspace %q\n", resolvedDB, absCwd)
+		fmt.Fprintf(stderr, "error validating ledger path: %v\n", err)
 		return 1
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := store.Open(resolvedDB)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -424,7 +476,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	})
 
-	st, err := store.Open(dbPath)
+	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -491,8 +543,12 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		goalID = fs.Arg(0)
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := openExistingValidatedCLIStore(dbPath, goalID, cwd, false)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, store.ErrNotFound) {
+			fmt.Fprintln(stderr, "no goal found")
+			return 1
+		}
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
 	}
@@ -575,7 +631,27 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	st, err := store.Open(dbPath)
+	resolvedDB, err := store.ResolveDBPath(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
+		return 1
+	}
+	if resolvedDB == ":memory:" || strings.HasPrefix(resolvedDB, "file::memory:") {
+		fmt.Fprintf(stderr, "error opening ledger: %v: in-memory db is not permitted\n", store.ErrInvalidPath)
+		return 1
+	}
+	if err := store.ValidateDBOutsideWorkingDir(resolvedDB); err != nil {
+		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
+		return 1
+	}
+	if _, statErr := os.Lstat(resolvedDB); errors.Is(statErr, os.ErrNotExist) {
+		if asJSON {
+			return writeJSONOut(stdout, []*store.Goal{})
+		}
+		fmt.Fprintln(stdout, "No goals recorded.")
+		return 0
+	}
+	st, err := openExistingValidatedCLIStore(resolvedDB, "", "", false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -637,7 +713,7 @@ func cmdPause(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := store.Open(dbPath)
+	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -678,7 +754,7 @@ func cmdCancel(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := store.Open(dbPath)
+	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", true)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
@@ -715,7 +791,7 @@ func cmdReport(args []string, stdout, stderr io.Writer) int {
 	}
 	goalID := fs.Arg(0)
 
-	st, err := store.Open(dbPath)
+	st, err := openExistingValidatedCLIStore(dbPath, goalID, "", false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
