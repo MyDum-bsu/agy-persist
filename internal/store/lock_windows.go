@@ -13,21 +13,19 @@ import (
 const windowsLockOffset uint32 = 0x40000000
 
 func openAndLockWorkspaceFile(lockPath, normCwd string) (*os.File, error) {
-	if linfo, lerr := os.Lstat(lockPath); lerr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
+	f, err := OpenPrivateFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		if isSymlinkError(err) {
 			return nil, fmt.Errorf("%w: workspace lock %s must not be a symlink", ErrInvalidPath, lockPath)
 		}
-	}
-
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err == nil {
-		if chmodErr := chmodFile0600(f); chmodErr != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("chmod workspace lock %s: %w", lockPath, chmodErr)
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("open workspace lock %s: %w", lockPath, err)
 		}
-	} else if errors.Is(err, os.ErrExist) {
-		f, err = os.OpenFile(lockPath, os.O_RDWR, 0)
+		f, err = openNoFollow(lockPath, os.O_RDWR, 0)
 		if err != nil {
+			if isSymlinkError(err) {
+				return nil, fmt.Errorf("%w: workspace lock %s must not be a symlink", ErrInvalidPath, lockPath)
+			}
 			return nil, fmt.Errorf("open workspace lock %s: %w", lockPath, err)
 		}
 		info, statErr := f.Stat()
@@ -35,21 +33,14 @@ func openAndLockWorkspaceFile(lockPath, normCwd string) (*os.File, error) {
 			_ = f.Close()
 			return nil, fmt.Errorf("stat workspace lock: %w", statErr)
 		}
-		linfo, lerr := os.Lstat(lockPath)
-		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, info) {
-			_ = f.Close()
-			return nil, fmt.Errorf("%w: workspace lock %s must not be a symlink", ErrInvalidPath, lockPath)
-		}
 		if !info.Mode().IsRegular() {
 			_ = f.Close()
-			return nil, fmt.Errorf("workspace lock %s is not a regular file", lockPath)
+			return nil, fmt.Errorf("%w: workspace lock %s is not a regular file", ErrInvalidPath, lockPath)
 		}
 		if secErr := checkFileOwnerAndMode(lockPath, "workspace lock", info); secErr != nil {
 			_ = f.Close()
 			return nil, secErr
 		}
-	} else {
-		return nil, fmt.Errorf("open workspace lock %s: %w", lockPath, err)
 	}
 
 	ol := &windows.Overlapped{Offset: windowsLockOffset}
@@ -72,21 +63,19 @@ func openAndLockWorkspaceFile(lockPath, normCwd string) (*os.File, error) {
 }
 
 func openAndLockArmedFile(lockPath string) (*os.File, error) {
-	if linfo, lerr := os.Lstat(lockPath); lerr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
+	f, err := OpenPrivateFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		if isSymlinkError(err) {
 			return nil, fmt.Errorf("%w: armed lock %s must not be a symlink", ErrInvalidPath, lockPath)
 		}
-	}
-
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err == nil {
-		if chmodErr := chmodFile0600(f); chmodErr != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("chmod armed lock %s: %w", lockPath, chmodErr)
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("open armed lock %s: %w", lockPath, err)
 		}
-	} else if errors.Is(err, os.ErrExist) {
-		f, err = os.OpenFile(lockPath, os.O_RDWR, 0)
+		f, err = openNoFollow(lockPath, os.O_RDWR, 0)
 		if err != nil {
+			if isSymlinkError(err) {
+				return nil, fmt.Errorf("%w: armed lock %s must not be a symlink", ErrInvalidPath, lockPath)
+			}
 			return nil, fmt.Errorf("open armed lock %s: %w", lockPath, err)
 		}
 		info, statErr := f.Stat()
@@ -94,8 +83,7 @@ func openAndLockArmedFile(lockPath string) (*os.File, error) {
 			_ = f.Close()
 			return nil, fmt.Errorf("stat armed lock %s: %w", lockPath, statErr)
 		}
-		linfo, lerr := os.Lstat(lockPath)
-		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, info) || !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() {
 			_ = f.Close()
 			return nil, fmt.Errorf("%w: armed lock %s must be a regular non-symlink file", ErrInvalidPath, lockPath)
 		}
@@ -103,8 +91,6 @@ func openAndLockArmedFile(lockPath string) (*os.File, error) {
 			_ = f.Close()
 			return nil, secErr
 		}
-	} else {
-		return nil, fmt.Errorf("open armed lock %s: %w", lockPath, err)
 	}
 
 	ol := &windows.Overlapped{Offset: windowsLockOffset}

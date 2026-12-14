@@ -1623,3 +1623,69 @@ exit 1
 			finalGoal.Status, finalGoal.QuotaWaits)
 	}
 }
+
+func TestV02R3ProgressDisplayPathNeverBlocksOnUnopenedFIFO(t *testing.T) {
+	cwd := t.TempDir()
+	extDir := t.TempDir()
+	extFIFO := filepath.Join(extDir, "no-writer.fifo")
+	if err := syscall.Mkfifo(extFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo external: %v", err)
+	}
+	innerFIFO := filepath.Join(cwd, "nested", "pipe.fifo")
+	if err := os.MkdirAll(filepath.Dir(innerFIFO), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(innerFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo inner: %v", err)
+	}
+
+	done := make(chan []string, 1)
+	go func() {
+		var lines []string
+		obs := newWaveProgressObserver(1, cwd, false, func(line string) {
+			lines = append(lines, line)
+		})
+		obs.Observe(StreamEvent{
+			Event: "step_update",
+			StepUpdate: &StepUpdateEvent{
+				StepIndex:       1,
+				State:           "DONE",
+				StepType:        "tool",
+				ToolName:        "read_file",
+				DurationSeconds: 0.1,
+				ToolInfo: &ToolInfoPayload{
+					Name:       "read_file",
+					Parameters: map[string]any{"Path": extFIFO},
+				},
+			},
+		}, StreamSummary{})
+		obs.Observe(StreamEvent{
+			Event: "step_update",
+			StepUpdate: &StepUpdateEvent{
+				StepIndex:       2,
+				State:           "DONE",
+				StepType:        "tool",
+				ToolName:        "read_file",
+				DurationSeconds: 0.1,
+				ToolInfo: &ToolInfoPayload{
+					Name:       "read_file",
+					Parameters: map[string]any{"Path": innerFIFO},
+				},
+			},
+		}, StreamSummary{})
+		done <- lines
+	}()
+
+	select {
+	case lines := <-done:
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, "● read no-writer.fifo (0.1s)") {
+			t.Fatalf("expected lexical basename for external FIFO, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "● read nested/pipe.fifo (0.1s)") {
+			t.Fatalf("expected lexical relative path for inner FIFO, got:\n%s", joined)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("P1 REGRESSION: formatDisplayPath blocked on an unopened FIFO!")
+	}
+}

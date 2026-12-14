@@ -386,14 +386,11 @@ func CreateMissingDirs0700(dir string) error {
 	}
 	for i := len(toCreate) - 1; i >= 0; i-- {
 		p := toCreate[i]
-		if err := os.Mkdir(p, 0o700); err != nil {
+		if err := mkdirPrivate0700(p); err != nil {
 			if !os.IsExist(err) {
 				return err
 			}
 			continue
-		}
-		if err := chmodDir0700(p); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -419,6 +416,22 @@ func ValidatePrivateDir(dir string, strictPrivate bool) error {
 		return err
 	}
 	return nil
+}
+
+// ValidatePrivateFile verifies path exists, is a regular non-symlink file, and passes strict
+// owner and private mode/DACL checks (0600 on Unix; current user + trusted-SID allowlist on Windows).
+func ValidatePrivateFile(path, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
+			return fmt.Errorf("%w: stat %s %s: %w", ErrInvalidPath, label, path, err)
+		}
+		return fmt.Errorf("%w: stat %s %s: %w", ErrStorageIO, label, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s %s must be a regular non-symlink file", ErrInvalidPath, label, path)
+	}
+	return checkFileOwnerAndMode(path, label, info)
 }
 
 func validateDBSidecars(abs string) error {
@@ -619,21 +632,22 @@ func copyRegularNoFollowWithHash(srcPath, dstPath string) ([sha256.Size]byte, er
 	if !info.Mode().IsRegular() {
 		return zero, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
 	}
-	dst, err := openNoFollow(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// Remove any prior disposable snapshot file so OpenPrivateFile creates a fresh private file
+	// with creation-time protected DACL (Windows) / 0600 mode (Unix) before copying any bytes.
+	_ = os.Remove(dstPath)
+	dst, err := OpenPrivateFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
 	if err != nil {
 		return zero, err
 	}
 	h := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(dst, h), src)
-	chmodErr := chmodFile0600(dst)
 	closeErr := dst.Close()
 	if copyErr != nil {
+		_ = os.Remove(dstPath)
 		return zero, copyErr
 	}
-	if chmodErr != nil {
-		return zero, chmodErr
-	}
 	if closeErr != nil {
+		_ = os.Remove(dstPath)
 		return zero, closeErr
 	}
 	var sum [sha256.Size]byte
@@ -753,14 +767,11 @@ func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) er
 }
 
 func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
-	tmpDir, err := os.MkdirTemp("", "agy-persist-preflight-*")
+	tmpDir, err := mkdirTempPrivate("agy-persist-preflight-")
 	if err != nil {
 		return fmt.Errorf("%w: create preflight temp dir: %w", ErrStorageIO, err)
 	}
 	defer os.RemoveAll(tmpDir)
-	if err := chmodDir0700(tmpDir); err != nil {
-		return fmt.Errorf("%w: chmod preflight temp dir: %w", ErrStorageIO, err)
-	}
 
 	tmpDB := filepath.Join(tmpDir, "ledger.db")
 	walSrc := absDB + "-wal"
@@ -1055,13 +1066,9 @@ func Open(dbPath string) (*Store, error) {
 		}
 
 		// Separate atomic new-file creation from existing-file validation so we NEVER chmod an existing unsafe DB.
-		f, openErr := openNoFollow(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		// OpenPrivateFile applies creation-time protected DACL (Windows) / 0600 (Unix) atomically.
+		f, openErr := OpenPrivateFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 		if openErr == nil {
-			if chmodErr := chmodFile0600(f); chmodErr != nil {
-				_ = f.Close()
-				_ = os.Remove(path)
-				return nil, fmt.Errorf("chmod new db file: %w", chmodErr)
-			}
 			if closeErr := f.Close(); closeErr != nil {
 				_ = os.Remove(path)
 				return nil, fmt.Errorf("close new db file: %w", closeErr)
@@ -1105,7 +1112,7 @@ func Open(dbPath string) (*Store, error) {
 // migrates only the disposable copy if schema < latestSchemaVersion, and returns a query_only Store
 // that removes tmpDir on Close().
 func openReadOnlyViaTempSnapshot(absDB, goalID string) (*Store, error) {
-	tmpDir, err := os.MkdirTemp("", "agy-persist-ro-*")
+	tmpDir, err := mkdirTempPrivate("agy-persist-ro-")
 	if err != nil {
 		return nil, fmt.Errorf("%w: create read-only snapshot dir: %w", ErrStorageIO, err)
 	}
@@ -1115,9 +1122,6 @@ func openReadOnlyViaTempSnapshot(absDB, goalID string) (*Store, error) {
 			_ = os.RemoveAll(tmpDir)
 		}
 	}()
-	if err := chmodDir0700(tmpDir); err != nil {
-		return nil, fmt.Errorf("%w: chmod read-only snapshot dir: %w", ErrStorageIO, err)
-	}
 
 	tmpDB := filepath.Join(tmpDir, "ledger.db")
 	walSrc := absDB + "-wal"

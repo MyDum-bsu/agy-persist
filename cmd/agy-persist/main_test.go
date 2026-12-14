@@ -378,11 +378,10 @@ func TestV02R2CLIReadOnlyInspectionKeepsZeroByteDBUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 	zeroDB := filepath.Join(stateDir, "ledger.db")
-	f, err := os.OpenFile(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := store.OpenPrivateFile(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.ApplyPrivateFileACL(f)
 	_ = f.Close()
 
 	// Run CLI list, list --json, status, status <id>, report <id> from fakeHome!

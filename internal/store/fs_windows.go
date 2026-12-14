@@ -3,6 +3,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -16,33 +18,6 @@ import (
 
 var errSymlinkNotAllowed = errors.New("symlink not allowed")
 
-func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
-	if linfo, lerr := os.Lstat(path); lerr == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return nil, &os.PathError{Op: "open", Path: path, Err: errSymlinkNotAllowed}
-		}
-	}
-	f, err := os.OpenFile(path, flag, perm)
-	if err != nil {
-		return nil, err
-	}
-	finfo, serr := f.Stat()
-	linfo, lerr := os.Lstat(path)
-	if serr != nil || lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, finfo) {
-		_ = f.Close()
-		return nil, &os.PathError{Op: "open", Path: path, Err: errSymlinkNotAllowed}
-	}
-	return f, nil
-}
-
-func isSymlinkError(err error) bool {
-	return errors.Is(err, errSymlinkNotAllowed) || errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
-}
-
-func isNotDirError(err error) bool {
-	return errors.Is(err, windows.ERROR_DIRECTORY)
-}
-
 func currentUserSID() (*windows.SID, error) {
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -54,16 +29,16 @@ func currentUserSID() (*windows.SID, error) {
 	return tu.User.Sid.Copy()
 }
 
-// buildPrivateWindowsDACL constructs a restricted DACL granting access ONLY to the current user
-// and Local SYSTEM (no Everyone, Users, or Authenticated Users ACEs).
-func buildPrivateWindowsDACL(isDir bool) (*windows.ACL, error) {
+// buildPrivateWindowsDACL constructs a restricted DACL granting GENERIC_ALL ONLY to the current
+// process user SID and Local SYSTEM (S-1-5-18).
+func buildPrivateWindowsDACL(isDir bool) (*windows.ACL, *windows.SID, error) {
 	userSID, err := currentUserSID()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
-		return nil, fmt.Errorf("create SYSTEM SID: %w", err)
+		return nil, nil, fmt.Errorf("create SYSTEM SID: %w", err)
 	}
 
 	var pinner runtime.Pinner
@@ -100,13 +75,203 @@ func buildPrivateWindowsDACL(isDir bool) (*windows.ACL, error) {
 	}
 	dacl, err := windows.ACLFromEntries(entries, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build private DACL: %w", err)
+		return nil, nil, fmt.Errorf("build private DACL: %w", err)
 	}
-	return dacl, nil
+	return dacl, userSID, nil
+}
+
+// withPrivateWindowsSecurityAttributes constructs a creation-time SECURITY_ATTRIBUTES containing
+// a protected DACL (SE_DACL_PROTECTED) granting GENERIC_ALL ONLY to the current user and Local
+// SYSTEM (blocking all inherited ACEs from parent directories) and owner set to the current user.
+func withPrivateWindowsSecurityAttributes(isDir bool, fn func(sa *windows.SecurityAttributes) error) error {
+	dacl, userSID, err := buildPrivateWindowsDACL(isDir)
+	if err != nil {
+		return err
+	}
+	sd, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return fmt.Errorf("initialize security descriptor: %w", err)
+	}
+
+	var pinner runtime.Pinner
+	pinner.Pin(dacl)
+	pinner.Pin(userSID)
+	pinner.Pin(sd)
+	defer pinner.Unpin()
+
+	if err := sd.SetOwner(userSID, false); err != nil {
+		return fmt.Errorf("set security descriptor owner: %w", err)
+	}
+	if err := sd.SetDACL(dacl, true, false); err != nil {
+		return fmt.Errorf("set security descriptor DACL: %w", err)
+	}
+	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
+		return fmt.Errorf("set SE_DACL_PROTECTED on security descriptor: %w", err)
+	}
+
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+		InheritHandle:      0,
+	}
+	err = fn(sa)
+	runtime.KeepAlive(sa)
+	return err
+}
+
+func mkdirPrivate0700(path string) error {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return &os.PathError{Op: "mkdir", Path: path, Err: err}
+	}
+	return withPrivateWindowsSecurityAttributes(true, func(sa *windows.SecurityAttributes) error {
+		if err := windows.CreateDirectory(ptr, sa); err != nil {
+			return &os.PathError{Op: "mkdir", Path: path, Err: err}
+		}
+		return nil
+	})
+}
+
+func mkdirTempPrivate(prefix string) (string, error) {
+	base := os.TempDir()
+	for attempt := 0; attempt < 32; attempt++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", fmt.Errorf("generate private temp dir name: %w", err)
+		}
+		candidate := filepath.Join(base, prefix+hex.EncodeToString(rnd[:]))
+		if err := mkdirPrivate0700(candidate); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return "", err
+		}
+		return candidate, nil
+	}
+	return "", errors.New("failed to allocate unique private temp directory")
+}
+
+// openNoFollow opens or creates a regular non-symlink file via windows.CreateFile with
+// FILE_FLAG_OPEN_REPARSE_POINT. When creating a file (O_CREATE), it supplies creation-time
+// SECURITY_ATTRIBUTES with a protected DACL (SE_DACL_PROTECTED, current user + SYSTEM only) so
+// the file is born private before any bytes are written and without requiring post-open WRITE_DAC.
+func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
+	_ = perm
+	if path == "" {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+	}
+	if linfo, lerr := os.Lstat(path); lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: errSymlinkNotAllowed}
+		}
+	}
+
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+
+	accessFlags := flag & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+	var access uint32
+	switch accessFlags {
+	case os.O_RDONLY:
+		access = windows.GENERIC_READ
+	case os.O_WRONLY:
+		access = windows.GENERIC_WRITE
+	case os.O_RDWR:
+		access = windows.GENERIC_READ | windows.GENERIC_WRITE
+	}
+	if flag&os.O_CREATE != 0 {
+		access |= windows.GENERIC_WRITE
+	}
+	if flag&os.O_APPEND != 0 {
+		if flag&os.O_TRUNC == 0 {
+			access &^= windows.GENERIC_WRITE
+		}
+		access |= windows.FILE_APPEND_DATA | windows.FILE_WRITE_ATTRIBUTES | windows.FILE_WRITE_EA | windows.STANDARD_RIGHTS_WRITE | windows.SYNCHRONIZE
+	}
+
+	var createmode uint32
+	switch {
+	case flag&(os.O_CREATE|os.O_EXCL) == (os.O_CREATE | os.O_EXCL):
+		createmode = windows.CREATE_NEW
+	case flag&(os.O_CREATE|os.O_TRUNC) == (os.O_CREATE | os.O_TRUNC):
+		createmode = windows.CREATE_ALWAYS
+	case flag&os.O_CREATE != 0:
+		createmode = windows.OPEN_ALWAYS
+	case flag&os.O_TRUNC != 0:
+		createmode = windows.TRUNCATE_EXISTING
+	default:
+		createmode = windows.OPEN_EXISTING
+	}
+
+	sharemode := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	attrs := uint32(windows.FILE_ATTRIBUTE_NORMAL | windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if flag&os.O_SYNC != 0 {
+		attrs |= windows.FILE_FLAG_WRITE_THROUGH
+	}
+
+	var h windows.Handle
+	create := func(sa *windows.SecurityAttributes) error {
+		var cErr error
+		h, cErr = windows.CreateFile(ptr, access, sharemode, sa, createmode, attrs, 0)
+		return cErr
+	}
+
+	if flag&os.O_CREATE != 0 {
+		err = withPrivateWindowsSecurityAttributes(false, create)
+	} else {
+		err = create(nil)
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+
+	var fi windows.ByHandleFileInformation
+	if infoErr := windows.GetFileInformationByHandle(h, &fi); infoErr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: infoErr}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: errSymlinkNotAllowed}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+	}
+
+	f := os.NewFile(uintptr(h), path)
+	if f == nil {
+		_ = windows.CloseHandle(h)
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("os.NewFile returned nil")}
+	}
+	finfo, serr := f.Stat()
+	linfo, lerr := os.Lstat(path)
+	if serr != nil || lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: errSymlinkNotAllowed}
+	}
+	return f, nil
+}
+
+// OpenPrivateFile opens or creates a private non-symlink file. When O_CREATE is set, it applies
+// a creation-time protected DACL (SE_DACL_PROTECTED, current user + SYSTEM only) atomically so
+// the file is born private before a single byte is written.
+func OpenPrivateFile(path string, flag int) (*os.File, error) {
+	return openNoFollow(path, flag, 0o600)
+}
+
+func isSymlinkError(err error) bool {
+	return errors.Is(err, errSymlinkNotAllowed) || errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
+}
+
+func isNotDirError(err error) bool {
+	return errors.Is(err, windows.ERROR_DIRECTORY)
 }
 
 func chmodDir0700(path string) error {
-	dacl, err := buildPrivateWindowsDACL(true)
+	dacl, _, err := buildPrivateWindowsDACL(true)
 	if err != nil {
 		return err
 	}
@@ -124,13 +289,69 @@ func chmodDir0700(path string) error {
 	return nil
 }
 
+// chmodFile0600 enforces a protected private DACL on f. If f's handle lacks WRITE_DAC (e.g., an
+// ordinary Go os.OpenFile handle), it opens a verified-identity WRITE_DAC handle with
+// FILE_FLAG_OPEN_REPARSE_POINT so it never fails with ERROR_ACCESS_DENIED or follows symlinks.
 func chmodFile0600(f *os.File) error {
-	dacl, err := buildPrivateWindowsDACL(false)
+	if f == nil {
+		return errors.New("nil file handle")
+	}
+	var origInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &origInfo); err != nil {
+		return fmt.Errorf("query file identity for %s: %w", f.Name(), err)
+	}
+	if origInfo.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return fmt.Errorf("%w: %s must be a regular non-symlink file", ErrInvalidPath, f.Name())
+	}
+
+	dacl, _, err := buildPrivateWindowsDACL(false)
 	if err != nil {
 		return err
 	}
 	if err := windows.SetSecurityInfo(
 		windows.Handle(f.Fd()),
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err == nil {
+		return nil
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return fmt.Errorf("set private DACL on file %s: %w", f.Name(), err)
+	}
+
+	ptr, err := windows.UTF16PtrFromString(f.Name())
+	if err != nil {
+		return fmt.Errorf("encode file path %s: %w", f.Name(), err)
+	}
+	wh, err := windows.CreateFile(
+		ptr,
+		windows.WRITE_DAC|windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("open WRITE_DAC handle for %s: %w", f.Name(), err)
+	}
+	defer windows.CloseHandle(wh)
+
+	var writeInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(wh, &writeInfo); err != nil {
+		return fmt.Errorf("verify WRITE_DAC handle identity for %s: %w", f.Name(), err)
+	}
+	if writeInfo.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+		writeInfo.VolumeSerialNumber != origInfo.VolumeSerialNumber ||
+		writeInfo.FileIndexHigh != origInfo.FileIndexHigh ||
+		writeInfo.FileIndexLow != origInfo.FileIndexLow {
+		return fmt.Errorf("%w: file %s changed before DACL update", ErrInvalidPath, f.Name())
+	}
+	if err := windows.SetSecurityInfo(
+		wh,
 		windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 		nil,
@@ -148,23 +369,22 @@ func ApplyPrivateFileACL(f *os.File) error {
 	return chmodFile0600(f)
 }
 
-func isForbiddenWindowsACEPrincipal(sid *windows.SID) bool {
-	if sid == nil || !sid.IsValid() {
+func isTrustedWindowsACEPrincipal(sid, curUserSID *windows.SID) bool {
+	if sid == nil || !sid.IsValid() || curUserSID == nil || !curUserSID.IsValid() {
+		return false
+	}
+	if sid.Equals(curUserSID) ||
+		sid.IsWellKnown(windows.WinLocalSystemSid) ||
+		sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 		return true
 	}
-	if sid.IsWellKnown(windows.WinWorldSid) ||
-		sid.IsWellKnown(windows.WinAnonymousSid) ||
-		sid.IsWellKnown(windows.WinBuiltinUsersSid) ||
-		sid.IsWellKnown(windows.WinBuiltinGuestsSid) ||
-		sid.IsWellKnown(windows.WinAuthenticatedUserSid) {
-		return true
-	}
-	return isForbiddenWindowsBroadSID(sid.String())
+	return isTrustedWindowsSID(sid.String(), curUserSID.String())
 }
 
 // verifyWindowsOwnerAndDACL verifies path is owned by the current process user AND has a non-null
-// DACL containing no ALLOW ACE granting forbidden access to Everyone (S-1-1-0), Users (S-1-5-32-545),
-// or Authenticated Users (S-1-5-11). Fails closed on any security query or ACL inspection error.
+// DACL enforcing a strict trusted-SID allowlist ({currentUserSID, SYSTEM, Built-in Administrators}).
+// Under strictPrivate=true, ANY allow ACE granting non-zero access to any other user or group
+// principal (including another ordinary account) is rejected. Fails closed on any query or ACE error.
 func verifyWindowsOwnerAndDACL(path, label string, strictPrivate bool) error {
 	sd, err := windows.GetNamedSecurityInfo(
 		path,
@@ -196,20 +416,32 @@ func verifyWindowsOwnerAndDACL(path, label string, strictPrivate bool) error {
 		return fmt.Errorf("%w: %s %s has a NULL (world-accessible) DACL", ErrInvalidPath, label, path)
 	}
 
+	curSIDStr := curSID.String()
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil {
 			return fmt.Errorf("%w: inspect ACE %d of %s %s: %v", ErrInvalidPath, i, label, path, err)
 		}
-		if isUnsupportedWindowsAllowACEType(ace.Header.AceType) {
-			return fmt.Errorf("%w: %s %s contains unverifiable allow ACE type %d", ErrInvalidPath, label, path, ace.Header.AceType)
-		}
-		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+		if isDeniedWindowsACEType(ace.Header.AceType) {
 			continue
 		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return fmt.Errorf("%w: %s %s contains unverifiable/unsupported DACL ACE type %d", ErrInvalidPath, label, path, ace.Header.AceType)
+		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if isForbiddenWindowsACEPrincipal(sid) && isForbiddenWindowsAccessMask(uint32(ace.Mask), strictPrivate) {
-			return fmt.Errorf("%w: %s %s grants unsafe access (mask=0x%x) to %s", ErrInvalidPath, label, path, uint32(ace.Mask), sid.String())
+		if sid == nil || !sid.IsValid() {
+			return fmt.Errorf("%w: %s %s contains allow ACE %d with invalid SID", ErrInvalidPath, label, path, i)
+		}
+		if isTrustedWindowsACEPrincipal(sid, curSID) {
+			continue
+		}
+		entry := windowsACEEntry{
+			AceType: ace.Header.AceType,
+			Mask:    uint32(ace.Mask),
+			SID:     sid.String(),
+		}
+		if err := evaluateWindowsACE(entry, curSIDStr, strictPrivate); err != nil {
+			return fmt.Errorf("%s %s: %w", label, path, err)
 		}
 	}
 	return nil
@@ -243,7 +475,7 @@ func tightenSidecarMode0600(path string) {
 	if err != nil || !ownerSID.Equals(curSID) {
 		return
 	}
-	dacl, err := buildPrivateWindowsDACL(false)
+	dacl, _, err := buildPrivateWindowsDACL(false)
 	if err != nil {
 		return
 	}

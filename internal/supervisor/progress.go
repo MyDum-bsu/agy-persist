@@ -29,9 +29,70 @@ const (
 	ansiGreen  = "\x1b[32m"
 	ansiRed    = "\x1b[31m"
 	ansiDimRed = "\x1b[2;31m"
+
+	redactedPlaceholder = "[REDACTED]"
 )
 
-var commandExitCodeRE = regexp.MustCompile(`(?i)(?:(?:command\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)\s*[:=]?)\s*(-?\d+)`)
+var (
+	commandExitCodeRE = regexp.MustCompile(`(?i)(?:(?:command\s+)?exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+(?:code|status)\s*[:=]?)\s*(-?\d+)`)
+
+	// Quoted sensitive HTTP header flags: -H "Authorization: ..." / --header='X-API-Key: ...'
+	redactHeaderDoubleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-H|--header)(?:\s+|=)")((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^"]+)(")`)
+	redactHeaderSingleQuoteRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-H|--header)(?:\s+|=)')((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|x-access-token|x-session-token|cookie|set-cookie)(\s*:\s*)([^']+)(')`)
+
+	// Standalone sensitive HTTP headers (e.g. Authorization: Bearer ..., Authorization: Basic ..., X-API-Key: ..., Cookie: ...).
+	redactAuthHeaderRE = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey|oauth|bot)\s+)?)([^\s"',;)]+)`)
+	redactKeyHeaderRE  = regexp.MustCompile(`(?i)(\b(?:x-api-key|api-key|x-auth-token|x-access-token|x-session-token|set-cookie|cookie)\s*:\s*)([^\s"',;)]+)`)
+
+	// Standalone "Bearer <tok>" and "Basic <tok>" tokens.
+	redactBearerBasicRE = regexp.MustCompile(`(?i)(\b(?:bearer|basic)\s+)([^\s"',;)]+)`)
+
+	// URL userinfo credentials: scheme://user:pass@host or scheme://token@host.
+	redactURLCredsRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)(@)`)
+
+	// Long CLI flags taking a space-separated secret value (--token ..., --password ..., --api-key ...).
+	redactCLIFlagDQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+")([^"]+)(")`)
+	redactCLIFlagSQRE    = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+')([^']+)(')`)
+	redactCLIFlagPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])--[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie)\s+)([^\s"';|&()]+)`)
+
+	// curl-style user:pass flags (-u user:pass, --user user:pass); requires ':' so benign flags like `git push -u origin main` stay intact.
+	redactUserPassFlagRE = regexp.MustCompile(`(?i)((?:^|[\s(,;])(?:-u|--user|--proxy-user)(?:\s+|=))(?:"[^":\s]+:[^"]*"|'[^':\s]+:[^']*'|[^\s"':;|&=]+:[^\s"';|&()]+)`)
+
+	// Key=value / JSON "key": "value" / query-param assignments for sensitive keys.
+	// '=' assignments allow sensitive keywords anywhere in the identifier (e.g. API_KEY_PROD=...,
+	// SECRET_VAL=...); ':' assignments require the key to end with a sensitive suffix so file:line
+	// references like auth_test.go:42 are never altered.
+	redactKeyAssignDQRE    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*["']?\s*=\s*|["']?\s*:\s*)")([^"]+)(")`)
+	redactKeyAssignSQRE    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*["']?\s*=\s*|["']?\s*:\s*)')([^']+)(')`)
+	redactKeyAssignPlainRE = regexp.MustCompile(`(?i)((?:^|[\s(,;?&{])(?:--)?[A-Za-z0-9_-]*(?:token|password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth|cookie|credentials?)(?:[A-Za-z0-9_-]*\s*=\s*|\s*:\s*))([^\s"',;&|()}]+)`)
+
+	// Standalone high-signal secret token formats (GitHub, Google AIza, sk-, AWS, Slack, JWT).
+	redactKnownTokensRE = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AIza[0-9A-Za-z_-]{8,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{6,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b`)
+)
+
+// RedactSensitiveText replaces credentials, tokens, passwords, secret assignments, auth headers,
+// and URL userinfo with [REDACTED] before progress lines or error tails are rendered.
+func RedactSensitiveText(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := s
+	out = redactHeaderDoubleQuoteRE.ReplaceAllString(out, `${1}${2}${3}`+redactedPlaceholder+`${5}`)
+	out = redactHeaderSingleQuoteRE.ReplaceAllString(out, `${1}${2}${3}`+redactedPlaceholder+`${5}`)
+	out = redactAuthHeaderRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactKeyHeaderRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactBearerBasicRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactURLCredsRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactCLIFlagDQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactCLIFlagSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactCLIFlagPlainRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactUserPassFlagRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactKeyAssignDQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactKeyAssignSQRE.ReplaceAllString(out, `${1}`+redactedPlaceholder+`${3}`)
+	out = redactKeyAssignPlainRE.ReplaceAllString(out, `${1}`+redactedPlaceholder)
+	out = redactKnownTokensRE.ReplaceAllString(out, redactedPlaceholder)
+	return out
+}
 
 // SanitizeTerminalText strips ANSI/OSC/CSI/DCS/APC/PM/SOS escape sequences and all ASCII C0
 // (\x00-\x1f), DEL (\x7f), and C1 (\x80-\x9f) control characters so untrusted model output,
@@ -171,17 +232,24 @@ func skipStringTerminated(s string, i int, allowBEL bool) int {
 	return len(s)
 }
 
-// TruncateSanitized sanitizes terminal text and truncates cleanly to maxRunes (adding "..." when clipped).
-func TruncateSanitized(s string, maxRunes int) string {
-	clean := SanitizeTerminalText(s)
-	if maxRunes <= 0 || utf8.RuneCountInString(clean) <= maxRunes {
-		return clean
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
-	runes := []rune(clean)
+	runes := []rune(s)
 	if maxRunes <= 3 {
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-3]) + "..."
+}
+
+// TruncateSanitized sanitizes terminal text and truncates cleanly to maxRunes (adding "..." when clipped).
+func TruncateSanitized(s string, maxRunes int) string {
+	return truncateRunes(SanitizeTerminalText(s), maxRunes)
+}
+
+func truncateSanitizedRedacted(s string, maxRunes int) string {
+	return truncateRunes(RedactSensitiveText(SanitizeTerminalText(s)), maxRunes)
 }
 
 // formatSanitizedMultiline preserves up to maxLines crisp non-empty lines capped at maxTotalRunes,
@@ -288,17 +356,14 @@ type waveProgressObserver struct {
 }
 
 func newWaveProgressObserver(waveNum int, cwd string, isTTY bool, emit func(line string)) *waveProgressObserver {
-	normCwd := ""
-	if strings.TrimSpace(cwd) != "" {
-		if n, err := store.NormalizeWorkspacePath(cwd); err == nil {
-			normCwd = n
-		} else {
-			normCwd = filepath.Clean(cwd)
-		}
+	// Keep observer path handling strictly lexical (zero filesystem syscalls / zero blocking open).
+	cleanCwd := ""
+	if trimmed := strings.TrimSpace(cwd); trimmed != "" {
+		cleanCwd = filepath.Clean(trimmed)
 	}
 	return &waveProgressObserver{
 		waveNum: waveNum,
-		cwd:     normCwd,
+		cwd:     cleanCwd,
 		isTTY:   isTTY,
 		emit:    emit,
 		steps:   make(map[int]*stepProgressState),
@@ -319,26 +384,21 @@ func (o *waveProgressObserver) formatDuration(sec float64) string {
 	return o.style(ansiDim, fmt.Sprintf("(%.1fs)", sec))
 }
 
+// formatDisplayPath computes a compact display path strictly lexically using filepath.Clean,
+// filepath.Rel, and filepath.Base with ZERO filesystem I/O (never calling os.Open, os.Stat,
+// filepath.EvalSymlinks, or store.NormalizeWorkspacePath inside the stream callback).
 func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
-	p := strings.TrimSpace(rawPath)
+	p := RedactSensitiveText(strings.TrimSpace(rawPath))
 	if p == "" {
 		return ""
 	}
 	cleanP := filepath.Clean(p)
-	if o.cwd != "" && filepath.IsAbs(cleanP) {
+	if o.cwd != "" && filepath.IsAbs(o.cwd) && filepath.IsAbs(cleanP) {
 		if rel, err := filepath.Rel(o.cwd, cleanP); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			if rel == "." {
 				return "."
 			}
 			return TruncateSanitized(filepath.ToSlash(rel), maxDisplayPathRunes)
-		}
-		if normP, err := store.NormalizeWorkspacePath(cleanP); err == nil {
-			if rel, err := filepath.Rel(o.cwd, normP); err == nil && rel != "" && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				if rel == "." {
-					return "."
-				}
-				return TruncateSanitized(filepath.ToSlash(rel), maxDisplayPathRunes)
-			}
 		}
 	}
 	if filepath.IsAbs(cleanP) {
@@ -398,28 +458,27 @@ func paramInt(params map[string]any, keys ...string) (int, bool) {
 	return 0, false
 }
 
-func compactGenericArg(params map[string]any) string {
+// compactSafeToolArg extracts ONLY explicitly allowlisted non-secret structural keys for
+// unknown tools (never arbitrary scalar values like password, token, api_key, secret, or
+// lone unknown arguments). Returns "" when no safe structural key is present so only the
+// tool name is rendered.
+func (o *waveProgressObserver) compactSafeToolArg(params map[string]any) string {
 	if len(params) == 0 {
 		return ""
 	}
-	preferred := []string{
-		"goal_id", "conversation_id", "query", "Query", "pattern", "Pattern",
-		"name", "Name", "path", "Path", "TargetFile", "AbsolutePath",
-		"url", "URL", "CommandLine", "command", "Action", "action", "id", "ID",
+	pathKeys := []string{
+		"path", "Path", "file", "File", "file_path", "TargetFile", "AbsolutePath",
+		"dir", "Dir", "DirectoryPath", "SearchPath", "SearchDirectory", "target", "Target",
 	}
-	for _, k := range preferred {
+	for _, k := range pathKeys {
 		if s := paramString(params, k); s != "" {
-			return TruncateSanitized(s, maxGenericArgRunes)
+			return o.formatDisplayPath(RedactSensitiveText(s))
 		}
 	}
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	safeStructKeys := []string{"goal_id", "pattern", "Pattern"}
+	for _, k := range safeStructKeys {
 		if s := paramString(params, k); s != "" {
-			return TruncateSanitized(k+"="+s, maxGenericArgRunes)
+			return truncateSanitizedRedacted(s, maxGenericArgRunes)
 		}
 	}
 	return ""
@@ -461,7 +520,7 @@ func extractErrorTail(output string) string {
 		if strings.HasPrefix(lower, "command exited with code ") && strings.HasSuffix(lower, ".") {
 			continue
 		}
-		meaningful = append(meaningful, clean)
+		meaningful = append(meaningful, RedactSensitiveText(clean))
 	}
 	if len(meaningful) == 0 {
 		return ""
@@ -474,7 +533,7 @@ func extractErrorTail(output string) string {
 			tail = combined
 		}
 	}
-	return TruncateSanitized(tail, maxErrorTailRunes)
+	return truncateRunes(tail, maxErrorTailRunes)
 }
 
 func (o *waveProgressObserver) renderToolStep(st *stepProgressState) {
@@ -492,7 +551,7 @@ func (o *waveProgressObserver) renderToolStep(st *stepProgressState) {
 
 	switch toolName {
 	case "run_command":
-		cmd := TruncateSanitized(paramString(st.params, "CommandLine", "command", "cmd", "Command"), maxCommandRunes)
+		cmd := truncateSanitizedRedacted(paramString(st.params, "CommandLine", "command", "cmd", "Command"), maxCommandRunes)
 		exitCode, hasExit := parseCommandExitCode(st.output)
 		failed := stateFailed || (hasExit && exitCode != 0)
 		if !hasExit && !failed && strings.HasPrefix(strings.ToLower(strings.TrimSpace(st.output)), "error:") {
@@ -568,7 +627,7 @@ func (o *waveProgressObserver) renderToolStep(st *stepProgressState) {
 		}
 
 	case "grep_search", "find_by_name", "list_dir":
-		query := TruncateSanitized(paramString(st.params, "Query", "Pattern", "query", "pattern"), maxSearchQueryRunes)
+		query := truncateSanitizedRedacted(paramString(st.params, "Query", "Pattern", "query", "pattern"), maxSearchQueryRunes)
 		searchPath := o.formatDisplayPath(paramString(st.params, "SearchPath", "SearchDirectory", "DirectoryPath", "Path", "path", "dir"))
 		line := bullet + " " + o.style(ansiCyan, "search")
 		switch {
@@ -590,7 +649,7 @@ func (o *waveProgressObserver) renderToolStep(st *stepProgressState) {
 		}
 
 	default:
-		arg := compactGenericArg(st.params)
+		arg := o.compactSafeToolArg(st.params)
 		line := bullet + " " + o.style(ansiCyan, TruncateSanitized(toolName, 48))
 		if arg != "" {
 			line += " " + arg

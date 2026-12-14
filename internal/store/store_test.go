@@ -1538,11 +1538,10 @@ func TestV02R2ReadOnlyInspectionNeverMutatesZeroByteOrLegacyDB(t *testing.T) {
 		t.Fatalf("CreateMissingDirs0700: %v", err)
 	}
 	zeroDB := filepath.Join(stateDir, "ledger.db")
-	f, err := openNoFollow(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := OpenPrivateFile(zeroDB, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		t.Fatalf("create 0-byte db: %v", err)
 	}
-	_ = chmodFile0600(f)
 	_ = f.Close()
 
 	st, err := OpenExistingForGoal(zeroDB, "")
@@ -1592,11 +1591,10 @@ func TestV02R2ReadOnlyInspectionNeverMutatesZeroByteOrLegacyDB(t *testing.T) {
 		t.Fatalf("CreateMissingDirs0700 legacy: %v", err)
 	}
 	legacyDB := filepath.Join(legacyDir, "ledger.db")
-	lf, err := openNoFollow(legacyDB, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	lf, err := OpenPrivateFile(legacyDB, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		t.Fatalf("create legacy db: %v", err)
 	}
-	_ = chmodFile0600(lf)
 	_ = lf.Close()
 
 	rawDB, err := sql.Open("sqlite", sqliteDSN(legacyDB, false))
@@ -1721,27 +1719,83 @@ func TestV02R2WorkspaceIdentityCanonicalizationAndCasePolicy(t *testing.T) {
 		t.Fatalf("expected sibling /tmp/foobar/ledger.db NOT to be within /tmp/foo")
 	}
 
-	// 3. Windows broad SID & access mask policy checks.
-	for _, sid := range []string{winSIDEveryone, winSIDAuthenticatedUsers, winSIDBuiltinUsers, winSIDAnonymousLogon, winSIDBuiltinGuests} {
-		if !isForbiddenWindowsBroadSID(sid) {
-			t.Fatalf("expected %s to be forbidden broad Windows SID", sid)
+	// 3. Windows strict trusted-SID allowlist & DACL policy checks (pure-Go, runs on all OSes).
+	const curUserSID = "S-1-5-21-3623811015-3361044348-30300820-1001"
+	const otherUserSID = "S-1-5-21-3623811015-3361044348-30300820-1005"
+	const otherGroupSID = "S-1-5-21-3623811015-3361044348-30300820-2001"
+
+	// Strict allowlist: ONLY {currentUserSID, S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators)} are trusted.
+	for _, trusted := range []string{curUserSID, winSIDLocalSystem, winSIDBuiltinAdmins, "s-1-5-18"} {
+		if !isTrustedWindowsSID(trusted, curUserSID) {
+			t.Fatalf("expected %s to be trusted Windows SID", trusted)
 		}
 	}
-	for _, safeSID := range []string{"S-1-5-18", "S-1-5-32-544", "S-1-5-21-12345-67890-1001"} {
-		if isForbiddenWindowsBroadSID(safeSID) {
-			t.Fatalf("expected %s NOT to be flagged as forbidden broad SID", safeSID)
+	for _, untrusted := range []string{
+		otherUserSID,
+		otherGroupSID,
+		"S-1-1-0",      // Everyone
+		"S-1-5-7",      // Anonymous Logon
+		"S-1-5-11",     // Authenticated Users
+		"S-1-5-32-545", // Builtin Users
+		"S-1-5-32-546", // Builtin Guests
+		"S-1-3-0",      // Creator Owner
+		"S-1-15-2-1",   // All Application Packages
+		"",
+	} {
+		if isTrustedWindowsSID(untrusted, curUserSID) {
+			t.Fatalf("expected %q NOT to be trusted Windows SID", untrusted)
 		}
 	}
-	// Under strictPrivate, even read-only mask (0x120089) is forbidden for broad SIDs.
-	if !isForbiddenWindowsAccessMask(0x00120089, true) {
-		t.Fatalf("expected read mask to be forbidden under strictPrivate=true")
+
+	// Full DACL containing ONLY {currentUser, SYSTEM, Administrators} MUST be accepted.
+	trustedDACL := []windowsACEEntry{
+		{AceType: winACEAccessAllowed, Mask: 0x001F01FF, SID: curUserSID},
+		{AceType: winACEAccessAllowed, Mask: 0x001F01FF, SID: winSIDLocalSystem},
+		{AceType: winACEAccessAllowed, Mask: 0x001F01FF, SID: winSIDBuiltinAdmins},
 	}
-	// Under non-strict parent dir, read-only is allowed while write/modify is forbidden.
-	if isForbiddenWindowsAccessMask(0x00120089, false) {
-		t.Fatalf("expected read-only mask to be permitted for non-strict custom parent dir")
+	if err := evaluateWindowsDACL(trustedDACL, curUserSID, true); err != nil {
+		t.Fatalf("expected {currentUser, SYSTEM, Administrators} DACL to be accepted, got %v", err)
 	}
-	if !isForbiddenWindowsAccessMask(0x00000002, false) {
-		t.Fatalf("expected FILE_WRITE_DATA to be forbidden even for non-strict parent dir")
+
+	// Explicit read grant to ANOTHER ordinary user SID (S-1-5-21-...-1005) MUST be rejected under strictPrivate=true!
+	otherUserReadDACL := []windowsACEEntry{
+		{AceType: winACEAccessAllowed, Mask: 0x001F01FF, SID: curUserSID},
+		{AceType: winACEAccessAllowed, Mask: 0x001F01FF, SID: winSIDLocalSystem},
+		{AceType: winACEAccessAllowed, Mask: 0x00120089, SID: otherUserSID}, // FILE_GENERIC_READ
+	}
+	if err := evaluateWindowsDACL(otherUserReadDACL, curUserSID, true); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected explicit read grant to another ordinary user SID %s to be REJECTED with ErrInvalidPath, got %v", otherUserSID, err)
+	}
+
+	// Explicit read grant to an untrusted custom group or Creator Owner MUST also be rejected under strictPrivate=true.
+	for _, sid := range []string{otherGroupSID, "S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-3-0", "S-1-15-2-1"} {
+		err := evaluateWindowsACE(windowsACEEntry{AceType: winACEAccessAllowed, Mask: 0x00000001, SID: sid}, curUserSID, true)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected read grant to untrusted SID %s to be REJECTED with ErrInvalidPath, got %v", sid, err)
+		}
+	}
+
+	// Under non-strict custom parent dir (strictPrivate=false): read-only for another user is allowed,
+	// while ANY write/modify/ACL-mutation right is rejected!
+	if err := evaluateWindowsDACL(otherUserReadDACL, curUserSID, false); err != nil {
+		t.Fatalf("expected read-only grant on non-strict parent dir to be allowed, got %v", err)
+	}
+	for _, writeMask := range []uint32{0x00000002, 0x00040000, 0x10000000, 0x40000000, 0x02000000} {
+		err := evaluateWindowsACE(windowsACEEntry{AceType: winACEAccessAllowed, Mask: writeMask, SID: otherUserSID}, curUserSID, false)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected write/modify mask 0x%x for %s to be REJECTED even on non-strict parent dir, got %v", writeMask, otherUserSID, err)
+		}
+	}
+
+	// Deny ACEs do not grant access (accepted); unverifiable allow/unknown ACE types MUST fail closed!
+	if err := evaluateWindowsACE(windowsACEEntry{AceType: winACEAccessDenied, Mask: 0x001F01FF, SID: otherUserSID}, curUserSID, true); err != nil {
+		t.Fatalf("expected ACCESS_DENIED_ACE to be accepted, got %v", err)
+	}
+	for _, badType := range []uint8{winACEAccessAllowedCompound, winACEAccessAllowedObject, winACEAccessAllowedCallback, winACEAccessAllowedCallbackObject, 99} {
+		err := evaluateWindowsACE(windowsACEEntry{AceType: badType, Mask: 0x00120089, SID: curUserSID}, curUserSID, true)
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected unverifiable ACE type %d to fail closed with ErrInvalidPath, got %v", badType, err)
+		}
 	}
 	if !isUnsupportedWindowsAllowACEType(winACEAccessAllowedCallback) || isUnsupportedWindowsAllowACEType(winACEAccessAllowed) {
 		t.Fatalf("unexpected allow ACE type classification")

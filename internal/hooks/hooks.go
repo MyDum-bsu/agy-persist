@@ -664,15 +664,10 @@ func writeUniqueMaskedLog(logDir, goalPart string, stepIdx int, toolID, content 
 			return "", err
 		}
 		_, writeErr := io.WriteString(f, content)
-		chmodErr := chmodPrivateFile(f)
 		closeErr := f.Close()
 		if writeErr != nil {
 			_ = os.Remove(logPath)
 			return "", writeErr
-		}
-		if chmodErr != nil {
-			_ = os.Remove(logPath)
-			return "", chmodErr
 		}
 		if closeErr != nil {
 			_ = os.Remove(logPath)

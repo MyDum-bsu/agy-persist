@@ -13,6 +13,44 @@ func openNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
 }
 
+// OpenPrivateFile opens or creates a private non-symlink file, enforcing owner-only 0600
+// permissions before returning (and before any caller bytes are written).
+func OpenPrivateFile(path string, flag int) (*os.File, error) {
+	f, err := openNoFollow(path, flag, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if flag&os.O_CREATE != 0 {
+		if err := chmodFile0600(f); err != nil {
+			_ = f.Close()
+			if flag&os.O_EXCL != 0 {
+				_ = os.Remove(path)
+			}
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+func mkdirPrivate0700(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return err
+	}
+	return chmodDir0700(path)
+}
+
+func mkdirTempPrivate(prefix string) (string, error) {
+	tmpDir, err := os.MkdirTemp("", prefix+"*")
+	if err != nil {
+		return "", err
+	}
+	if err := chmodDir0700(tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	return tmpDir, nil
+}
+
 func isSymlinkError(err error) bool {
 	return errors.Is(err, syscall.ELOOP)
 }

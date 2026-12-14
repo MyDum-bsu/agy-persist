@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,10 +21,14 @@ func configureDetached(cmd *exec.Cmd) {
 }
 
 func openPrivateAppendLog(path string) (*os.File, error) {
-	if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: run log %s must not be a symlink", store.ErrInvalidPath, path)
+	f, err := store.OpenPrivateFile(path, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_WRONLY)
+	if err == nil {
+		return f, nil
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	f, err = store.OpenPrivateFile(path, os.O_APPEND|os.O_WRONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -33,9 +38,9 @@ func openPrivateAppendLog(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: run log %s must be a regular non-symlink file", store.ErrInvalidPath, path)
 	}
-	if err := store.ApplyPrivateFileACL(f); err != nil {
+	if err := store.ValidatePrivateFile(path, "run log"); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("apply private ACL to run log %s: %w", path, err)
+		return nil, err
 	}
 	return f, nil
 }

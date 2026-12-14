@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -450,5 +451,196 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 	supNoOSC.emitOSC7501("working", "wave-1")
 	if nonTTYBuf.Len() != 0 {
 		t.Fatalf("expected zero OSC output when EnableOSC=false, got %q", nonTTYBuf.String())
+	}
+}
+
+func TestV02R3ProgressSecretRedactionAndLexicalPaths(t *testing.T) {
+	root := string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
+	cwd := filepath.Join(root, "nonexistent-root-dir", "workspace-demo")
+
+	var lines []string
+	obs := newWaveProgressObserver(1, cwd, false, func(line string) {
+		lines = append(lines, line)
+	})
+
+	// 1. Unknown tool with a lone secret/password/api_key/token/arbitrary scalar arg MUST NOT print the argument!
+	unknownCases := []struct {
+		idx    int
+		tool   string
+		params map[string]any
+		secret string
+	}{
+		{1, "vault_login", map[string]any{"password": "hunter2-secret-pass"}, "hunter2-secret-pass"},
+		{2, "cloud_auth", map[string]any{"api_key": "sk-proj-supersecret999"}, "sk-proj-supersecret999"},
+		{3, "session_init", map[string]any{"token": "ghp_loneSecretToken12345"}, "ghp_loneSecretToken12345"},
+		{4, "custom_rpc", map[string]any{"lone_arg": "very-short-secret"}, "very-short-secret"},
+		{5, "http_fetch", map[string]any{"url": "https://alice:topsecret@api.example.com/v1?api_key=k123"}, "topsecret"},
+		{6, "auth_hdr", map[string]any{"authorization": "Bearer xyzSecretBearer"}, "xyzSecretBearer"},
+	}
+	for _, tc := range unknownCases {
+		obs.Observe(StreamEvent{
+			Event: "step_update",
+			StepUpdate: &StepUpdateEvent{
+				StepIndex:       tc.idx,
+				State:           "DONE",
+				StepType:        "tool",
+				ToolName:        tc.tool,
+				DurationSeconds: 0.1,
+				ToolInfo: &ToolInfoPayload{
+					Name:       tc.tool,
+					Parameters: tc.params,
+				},
+			},
+		}, StreamSummary{})
+	}
+
+	// Unknown tool with a safe structural path key AND a secret key prints ONLY the lexical path, never the secret.
+	obs.Observe(StreamEvent{
+		Event: "step_update",
+		StepUpdate: &StepUpdateEvent{
+			StepIndex:       7,
+			State:           "DONE",
+			StepType:        "tool",
+			ToolName:        "custom_linter",
+			DurationSeconds: 0.2,
+			ToolInfo: &ToolInfoPayload{
+				Name: "custom_linter",
+				Parameters: map[string]any{
+					"path":  filepath.Join(cwd, "pkg", "auth", "verify.go"),
+					"token": "must-never-leak-token",
+				},
+			},
+		},
+	}, StreamSummary{})
+
+	// 2. run_command with API_KEY=..., Bearer ..., Basic ..., CLI flags, -H Authorization, URL creds,
+	//    ghp_/github_pat_/AIza/sk- tokens AND error tail containing tokens MUST all be [REDACTED]!
+	cmdCases := []struct {
+		idx       int
+		cmd       string
+		output    string
+		forbidden []string
+	}{
+		{
+			idx:       10,
+			cmd:       `API_KEY=secret123 curl -H "Authorization: Bearer xyz" https://u:p@host/v1`,
+			output:    "Command exited with code 1.\n\nCommand output:\nauth failed: Authorization: Bearer tailSecretTok999 and ghp_errorTailToken12345\n",
+			forbidden: []string{"secret123", "xyz", "u:p", "tailSecretTok999", "ghp_errorTailToken12345"},
+		},
+		{
+			idx:       11,
+			cmd:       `mycli --token tokFlagVal --password "my secret pw" -u admin:pass99 --header 'X-API-Key: hdrSecret'`,
+			output:    "Command exited with code 0.\n",
+			forbidden: []string{"tokFlagVal", "my secret pw", "admin:pass99", "hdrSecret"},
+		},
+		{
+			idx:       12,
+			cmd:       `echo ghp_1234567890abcd github_pat_11ABCDEF_xyz123 AIzaSyTestKey123456 sk-proj-OpenAISecret99`,
+			output:    "Command exited with code 1.\n\nCommand output:\ninvalid Basic dXNlcjpwYXNz token=inlineErrTok42\n",
+			forbidden: []string{"ghp_1234567890abcd", "github_pat_11ABCDEF_xyz123", "AIzaSyTestKey123456", "sk-proj-OpenAISecret99", "dXNlcjpwYXNz", "inlineErrTok42"},
+		},
+		{
+			idx:       13,
+			cmd:       `passwd=pw1 pwd=pw2 secret=sec3 access_key=ak4 cookie=ck5 auth=au6`,
+			output:    "Command exited with code 0.\n",
+			forbidden: []string{"pw1", "pw2", "sec3", "ak4", "ck5", "au6"},
+		},
+	}
+	for _, tc := range cmdCases {
+		obs.Observe(StreamEvent{
+			Event: "step_update",
+			StepUpdate: &StepUpdateEvent{
+				StepIndex:       tc.idx,
+				State:           "DONE",
+				StepType:        "tool",
+				ToolName:        "run_command",
+				DurationSeconds: 0.3,
+				ToolInfo: &ToolInfoPayload{
+					Name:       "run_command",
+					Parameters: map[string]any{"CommandLine": tc.cmd},
+					Output:     tc.output,
+				},
+			},
+		}, StreamSummary{})
+	}
+
+	// 3. Lexical-only display paths for non-existent paths (inside and outside cwd) work with zero fs access.
+	obs.Observe(StreamEvent{
+		Event: "step_update",
+		StepUpdate: &StepUpdateEvent{
+			StepIndex:       20,
+			State:           "DONE",
+			StepType:        "tool",
+			ToolName:        "read_file",
+			DurationSeconds: 0.1,
+			ToolInfo: &ToolInfoPayload{
+				Name:       "read_file",
+				Parameters: map[string]any{"Path": filepath.Join(cwd, "sub", "..", "internal", "missing.go")},
+			},
+		},
+	}, StreamSummary{})
+	obs.Observe(StreamEvent{
+		Event: "step_update",
+		StepUpdate: &StepUpdateEvent{
+			StepIndex:       21,
+			State:           "DONE",
+			StepType:        "tool",
+			ToolName:        "read_file",
+			DurationSeconds: 0.1,
+			ToolInfo: &ToolInfoPayload{
+				Name:       "read_file",
+				Parameters: map[string]any{"Path": filepath.Join(root, "does-not-exist-anywhere", "deep", "ghost.fifo")},
+			},
+		},
+	}, StreamSummary{})
+
+	joined := strings.Join(lines, "\n")
+
+	for _, tc := range unknownCases {
+		if strings.Contains(joined, tc.secret) {
+			t.Fatalf("SECRET LEAK: unknown tool %s leaked secret %q in progress output:\n%s", tc.tool, tc.secret, joined)
+		}
+		wantToolOnly := "● " + tc.tool + " (0.1s)"
+		if !strings.Contains(joined, wantToolOnly) {
+			t.Fatalf("expected unknown tool %s to render tool name only (%q), got:\n%s", tc.tool, wantToolOnly, joined)
+		}
+	}
+	if strings.Contains(joined, "must-never-leak-token") {
+		t.Fatalf("SECRET LEAK: custom_linter leaked token in:\n%s", joined)
+	}
+	if !strings.Contains(joined, "● custom_linter pkg/auth/verify.go (0.2s)") {
+		t.Fatalf("expected custom_linter to render safe lexical path, got:\n%s", joined)
+	}
+
+	for _, tc := range cmdCases {
+		for _, secret := range tc.forbidden {
+			if strings.Contains(joined, secret) {
+				t.Fatalf("SECRET LEAK: command/tail secret %q survived redaction in:\n%s", secret, joined)
+			}
+		}
+	}
+	if !strings.Contains(joined, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in progress output, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "● read internal/missing.go (0.1s)") {
+		t.Fatalf("expected lexical relative display path internal/missing.go, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "● read ghost.fifo (0.1s)") {
+		t.Fatalf("expected lexical basename ghost.fifo for external non-existent path, got:\n%s", joined)
+	}
+
+	// Verify benign commands and test failures are NOT corrupted by redaction.
+	for _, benign := range []string{
+		"go test ./...",
+		"git push -u origin main",
+		"--- FAIL: TestAuth (0.01s) | auth_test.go:42: expected 401",
+		"curl https://api.example.com/v1/health",
+	} {
+		if got := RedactSensitiveText(benign); got != benign {
+			t.Fatalf("RedactSensitiveText altered benign text:\n  in:  %q\n  out: %q", benign, got)
+		}
 	}
 }

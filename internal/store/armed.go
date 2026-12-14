@@ -360,21 +360,18 @@ func saveArmedSessionUnlocked(stateDir string, sess ArmedSession) (string, error
 		return "", fmt.Errorf("generate temp armed filename: %w", err)
 	}
 	tmpPath := filepath.Join(armedDir, fmt.Sprintf(".tmp-%s.json", hex.EncodeToString(rnd[:])))
-	f, err := openNoFollow(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	// OpenPrivateFile applies the creation-time protected DACL (Windows) / 0600 (Unix)
+	// BEFORE a single byte (including run_token) is written to disk.
+	f, err := OpenPrivateFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
 	if err != nil {
 		return "", fmt.Errorf("create temp armed session file: %w", err)
 	}
 	_, writeErr := f.Write(payload)
-	chmodErr := chmodFile0600(f)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if writeErr != nil {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("write armed session: %w", writeErr)
-	}
-	if chmodErr != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("chmod armed session: %w", chmodErr)
 	}
 	if syncErr != nil {
 		_ = os.Remove(tmpPath)
