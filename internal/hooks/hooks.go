@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -253,7 +252,7 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 	}
 
 	normGoalCwd, err := store.NormalizeWorkspacePath(goal.Cwd)
-	if err != nil || normGoalCwd != normInCwd {
+	if err != nil || !store.SameWorkspacePath(normGoalCwd, normInCwd) {
 		_ = st.Close()
 		return nil, false, nil
 	}
@@ -459,7 +458,7 @@ func writeUniqueMaskedLog(logDir, goalPart string, stepIdx int, toolID, content 
 		}
 		logName := fmt.Sprintf("%s-step-%d-%s-%s.log", goalPart, stepIdx, toolID, hex.EncodeToString(rnd[:]))
 		logPath := filepath.Join(logDir, logName)
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		f, err := openExclusivePrivateFile(logPath)
 		if err != nil {
 			if os.IsExist(err) {
 				continue
@@ -467,7 +466,7 @@ func writeUniqueMaskedLog(logDir, goalPart string, stepIdx int, toolID, content 
 			return "", err
 		}
 		_, writeErr := io.WriteString(f, content)
-		chmodErr := f.Chmod(0o600)
+		chmodErr := chmodPrivateFile(f)
 		closeErr := f.Close()
 		if writeErr != nil {
 			_ = os.Remove(logPath)

@@ -10,8 +10,19 @@ permissions:
   contents: read
 
 jobs:
-  test-and-build:
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            race: true
+          - os: macos-latest
+            race: true
+          - os: windows-latest
+            race: false
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,13 +33,52 @@ jobs:
           go-version-file: go.mod
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: test -z "$(gofmt -l .)"
+
+      - name: Check install.sh syntax
+        if: runner.os == 'Linux'
+        run: |
+          sh -n install.sh
+          bash -n install.sh
 
       - name: Vet
         run: go vet ./...
 
-      - name: Test
+      - name: Test (race)
+        if: matrix.race
         run: go test -race -count=1 ./...
 
-      - name: Build
-        run: CGO_ENABLED=0 go build -trimpath -o bin/agy-persist ./cmd/agy-persist
+      - name: Test (Windows CGO_ENABLED=0)
+        if: ${{ !matrix.race }}
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test -count=1 ./...
+
+      - name: Cross-platform vet and 5-target release build smoke check
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+          for pkg in ./cmd/agy-persist ./internal/store ./internal/verify ./internal/supervisor ./internal/hooks ./internal/mcp; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -c "$pkg" -o /dev/null
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -c "$pkg" -o /dev/null
+          done
+          mkdir -p dist
+          for pair in "linux amd64" "linux arm64" "darwin arm64" "darwin amd64" "windows amd64"; do
+            set -- $pair
+            os="$1"; arch="$2"; ext=""
+            [ "$os" = "windows" ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "dist/agy-persist-${os}-${arch}${ext}" ./cmd/agy-persist
+            test -s "dist/agy-persist-${os}-${arch}${ext}"
+          done
+
+      - name: Native binary build
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          ext=""
+          [ "${RUNNER_OS}" = "Windows" ] && ext=".exe"
+          CGO_ENABLED=0 go build -trimpath -o "bin/agy-persist${ext}" ./cmd/agy-persist
+          test -s "bin/agy-persist${ext}"

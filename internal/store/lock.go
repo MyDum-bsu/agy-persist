@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 )
 
 // ErrWorkspaceLocked indicates another active supervisor already holds the exclusive workspace lock.
 var ErrWorkspaceLocked = errors.New("workspace is locked by another active agy-persist supervisor")
 
-// WorkspaceLock holds an OS-level exclusive flock for a normalized workspace path.
+// WorkspaceLock holds an OS-level exclusive lock for a normalized workspace path.
 type WorkspaceLock struct {
 	file *os.File
 	path string
@@ -52,6 +52,15 @@ func NormalizeWorkspacePath(cwd string) (string, error) {
 	}
 }
 
+// SameWorkspacePath returns true when two normalized workspace paths refer to the same directory
+// (case-insensitive on Windows, exact match on Unix).
+func SameWorkspacePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 // PathWithinDir returns true when targetPath is equal to or inside dirPath after canonicalization.
 // Fails closed (returns true) if either path cannot be normalized.
 func PathWithinDir(targetPath, dirPath string) bool {
@@ -60,16 +69,26 @@ func PathWithinDir(targetPath, dirPath string) bool {
 	if err1 != nil || err2 != nil {
 		return true
 	}
-	rel, err := filepath.Rel(normDir, normTarget)
+	volTarget := filepath.VolumeName(normTarget)
+	volDir := filepath.VolumeName(normDir)
+	if (volTarget != "" || volDir != "") && !strings.EqualFold(volTarget, volDir) {
+		return false
+	}
+	cmpDir, cmpTarget := normDir, normTarget
+	if runtime.GOOS == "windows" {
+		cmpDir = strings.ToLower(cmpDir)
+		cmpTarget = strings.ToLower(cmpTarget)
+	}
+	rel, err := filepath.Rel(cmpDir, cmpTarget)
 	if err != nil {
 		return true
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// AcquireWorkspaceLock acquires a non-blocking exclusive flock stored under the absolute private
-// 0700 state locks directory (~/.local/state/agy-persist/locks/<sha256(normCwd)>.lock), never
-// inside cwd and never falling back to a relative path.
+// AcquireWorkspaceLock acquires a non-blocking exclusive lock stored under the absolute private
+// state locks directory (<stateDir>/locks/<sha256(normCwd)>.lock), never inside cwd and never
+// falling back to a relative path.
 func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 	normCwd, err := NormalizeWorkspacePath(cwd)
 	if err != nil {
@@ -102,35 +121,16 @@ func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 		return nil, fmt.Errorf("validate locks dir: %w", err)
 	}
 
-	sum := sha256.Sum256([]byte(normCwd))
+	hashInput := normCwd
+	if runtime.GOOS == "windows" {
+		hashInput = strings.ToLower(normCwd)
+	}
+	sum := sha256.Sum256([]byte(hashInput))
 	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := openAndLockWorkspaceFile(lockPath, normCwd)
 	if err != nil {
-		return nil, fmt.Errorf("open workspace lock %s: %w", lockPath, err)
-	}
-
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("stat workspace lock: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fmt.Errorf("workspace lock %s is not a regular file", lockPath)
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
-		_ = f.Close()
-		return nil, fmt.Errorf("workspace lock %s is not owned by current user", lockPath)
-	}
-	_ = f.Chmod(0o600)
-
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, fmt.Errorf("%w (%s)", ErrWorkspaceLocked, normCwd)
-		}
-		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+		return nil, err
 	}
 
 	// Best-effort diagnostic metadata inside the held lock file.
@@ -153,14 +153,14 @@ func (l *WorkspaceLock) Path() string {
 	return l.path
 }
 
-// Release unlocks and closes the workspace lock file without unlinking it (avoiding flock unlink races).
+// Release unlocks and closes the workspace lock file without unlinking it (avoiding lock unlink races).
 func (l *WorkspaceLock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
 	f := l.file
 	l.file = nil
-	unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	unlockErr := unlockWorkspaceFile(f)
 	closeErr := f.Close()
 	if unlockErr != nil {
 		return unlockErr

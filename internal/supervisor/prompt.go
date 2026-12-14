@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"agy-persist/internal/store"
@@ -138,13 +137,7 @@ func BuildWavePromptContext(ctx context.Context, g *store.Goal, waveNum int, pre
 func runGitSnapCmd(ctx context.Context, cwd string, args ...string) ([]byte, error) {
 	full := append([]string{"-C", cwd}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
+	configureGitSnapCmd(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd.Output()
 }

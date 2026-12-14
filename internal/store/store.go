@@ -14,8 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"agy-persist/internal/verify"
@@ -292,50 +292,6 @@ type Store struct {
 	dbPath string
 }
 
-// ResolveStateDir resolves a trusted absolute persistent state directory from
-// XDG_STATE_HOME or HOME. It rejects relative paths and NEVER falls back to cwd.
-func ResolveStateDir() (string, error) {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		if !filepath.IsAbs(xdg) {
-			return "", fmt.Errorf("%w: XDG_STATE_HOME must be an absolute path (%q)", ErrInvalidPath, xdg)
-		}
-		return filepath.Join(filepath.Clean(xdg), "agy-persist"), nil
-	}
-	home, err := os.UserHomeDir()
-	home = strings.TrimSpace(home)
-	if err != nil || home == "" || !filepath.IsAbs(home) {
-		return "", fmt.Errorf("%w: cannot resolve trusted absolute state directory (set absolute HOME or XDG_STATE_HOME)", ErrInvalidPath)
-	}
-	return filepath.Join(filepath.Clean(home), ".local", "state", "agy-persist"), nil
-}
-
-// resolveLockDir resolves an absolute private locks directory (and optional stateDir parent).
-// Rejects relative XDG_STATE_HOME, HOME, or AGY_PERSIST_DB and fails closed if none are set.
-func resolveLockDir() (lockDir string, stateDir string, err error) {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		if !filepath.IsAbs(xdg) {
-			return "", "", fmt.Errorf("%w: XDG_STATE_HOME must be an absolute path (%q)", ErrInvalidPath, xdg)
-		}
-		sd := filepath.Join(filepath.Clean(xdg), "agy-persist")
-		return filepath.Join(sd, "locks"), sd, nil
-	}
-	if home, hErr := os.UserHomeDir(); hErr == nil && strings.TrimSpace(home) != "" {
-		home = strings.TrimSpace(home)
-		if !filepath.IsAbs(home) {
-			return "", "", fmt.Errorf("%w: HOME must be an absolute path (%q)", ErrInvalidPath, home)
-		}
-		sd := filepath.Join(filepath.Clean(home), ".local", "state", "agy-persist")
-		return filepath.Join(sd, "locks"), sd, nil
-	}
-	if envDB := strings.TrimSpace(os.Getenv("AGY_PERSIST_DB")); envDB != "" {
-		if !filepath.IsAbs(envDB) {
-			return "", "", fmt.Errorf("%w: AGY_PERSIST_DB must be an absolute path (%q)", ErrInvalidPath, envDB)
-		}
-		return filepath.Join(filepath.Dir(filepath.Clean(envDB)), "locks"), "", nil
-	}
-	return "", "", fmt.Errorf("%w: cannot resolve trusted absolute locks directory (set absolute HOME, XDG_STATE_HOME, or AGY_PERSIST_DB)", ErrInvalidPath)
-}
-
 // DefaultDBPath returns the resolved absolute default SQLite ledger path, failing closed
 // on relative AGY_PERSIST_DB/XDG_STATE_HOME/HOME or when no trusted home/state env is set.
 func DefaultDBPath() (string, error) {
@@ -412,19 +368,19 @@ func CreateMissingDirs0700(dir string) error {
 			}
 			continue
 		}
-		if err := os.Chmod(p, 0o700); err != nil {
+		if err := chmodDir0700(p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ValidatePrivateDir verifies dir exists, is NOT a symlink, is a directory, is owned by euid,
-// and has safe permissions (0700 if strictPrivate, else not group/world-writable).
+// ValidatePrivateDir verifies dir exists, is NOT a symlink, is a directory, and on Unix is owned
+// by euid with safe permissions (0700 if strictPrivate, else not group/world-writable).
 func ValidatePrivateDir(dir string, strictPrivate bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 			return fmt.Errorf("%w: stat dir %s: %w", ErrInvalidPath, dir, err)
 		}
 		return fmt.Errorf("%w: stat dir %s: %w", ErrStorageIO, dir, err)
@@ -435,20 +391,8 @@ func ValidatePrivateDir(dir string, strictPrivate bool) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a directory", ErrInvalidPath, dir)
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		if st.Uid != uint32(os.Geteuid()) {
-			return fmt.Errorf("%w: directory %s is owned by uid %d (expected %d)", ErrInvalidPath, dir, st.Uid, os.Geteuid())
-		}
-	}
-	perm := info.Mode().Perm()
-	if strictPrivate {
-		if perm&0o077 != 0 {
-			return fmt.Errorf("%w: private directory %s has unsafe mode %04o (expected 0700)", ErrInvalidPath, dir, perm)
-		}
-	} else {
-		if perm&0o022 != 0 {
-			return fmt.Errorf("%w: directory %s is group- or world-writable (%04o)", ErrInvalidPath, dir, perm)
-		}
+	if err := checkDirOwnerAndMode(dir, info, strictPrivate); err != nil {
+		return err
 	}
 	return nil
 }
@@ -465,11 +409,8 @@ func validateDBSidecars(abs string) error {
 		if sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() {
 			return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, sidecar)
 		}
-		if st, ok := sinfo.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
-			return fmt.Errorf("%w: db sidecar %s is owned by uid %d (expected %d)", ErrInvalidPath, sidecar, st.Uid, os.Geteuid())
-		}
-		if perm := sinfo.Mode().Perm(); perm&0o077 != 0 {
-			return fmt.Errorf("%w: db sidecar %s is group- or world-accessible (%04o; max 0600 required)", ErrInvalidPath, sidecar, perm)
+		if err := checkFileOwnerAndMode(sidecar, "db sidecar", sinfo); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -493,7 +434,7 @@ func ValidateDBPath(dbPath string, requireExists bool) (string, error) {
 	abs := filepath.Clean(trimmed)
 	dir := filepath.Dir(abs)
 	strictDir := false
-	if stateDir, sErr := ResolveStateDir(); sErr == nil && filepath.Clean(dir) == filepath.Clean(stateDir) {
+	if stateDir, sErr := ResolveStateDir(); sErr == nil && SameWorkspacePath(dir, stateDir) {
 		strictDir = true
 	}
 	if err := ValidatePrivateDir(dir, strictDir); err != nil {
@@ -510,7 +451,7 @@ func ValidateDBPath(dbPath string, requireExists bool) (string, error) {
 			}
 			return "", fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, abs, err)
 		}
-		if errors.Is(err, syscall.ENOTDIR) {
+		if isNotDirError(err) {
 			return "", fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, abs, err)
 		}
 		return "", fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, abs, err)
@@ -521,11 +462,8 @@ func ValidateDBPath(dbPath string, requireExists bool) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%w: db file %s is not a regular file", ErrInvalidPath, abs)
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
-		return "", fmt.Errorf("%w: db file %s is owned by uid %d (expected %d)", ErrInvalidPath, abs, st.Uid, os.Geteuid())
-	}
-	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return "", fmt.Errorf("%w: db file %s is group- or world-accessible (%04o; max 0600 required)", ErrInvalidPath, abs, perm)
+	if err := checkFileOwnerAndMode(abs, "db file", info); err != nil {
+		return "", err
 	}
 	if sideErr := validateDBSidecars(abs); sideErr != nil {
 		return "", sideErr
@@ -545,22 +483,33 @@ func ValidateDBOutsideWorkingDir(absDB string) error {
 	return nil
 }
 
-func sqliteReadOnlyDSN(path string) string {
+func sqliteFileURI(path, rawQuery string) string {
+	slashed := filepath.ToSlash(path)
 	u := &url.URL{
 		Scheme:   "file",
-		Path:     path,
-		RawQuery: "mode=ro&immutable=1&_pragma=query_only(1)",
+		RawQuery: rawQuery,
 	}
+	if runtime.GOOS == "windows" && strings.HasPrefix(slashed, "//") {
+		rest := strings.TrimPrefix(slashed, "//")
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			u.Host = rest[:idx]
+			u.Path = rest[idx:]
+			return u.String()
+		}
+	}
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u.Path = slashed
 	return u.String()
 }
 
+func sqliteReadOnlyDSN(path string) string {
+	return sqliteFileURI(path, "mode=ro&immutable=1&_pragma=query_only(1)")
+}
+
 func sqliteSnapshotInspectDSN(path string) string {
-	u := &url.URL{
-		Scheme:   "file",
-		Path:     path,
-		RawQuery: "_pragma=busy_timeout(5000)",
-	}
-	return u.String()
+	return sqliteFileURI(path, "_pragma=busy_timeout(5000)")
 }
 
 // Package-internal seams (defaulting to real OS behavior in production) for deterministic
@@ -575,7 +524,7 @@ const preflightSnapshotMaxAttempts = 5
 func lstatRegularDB(absDB string) (os.FileInfo, error) {
 	info, err := preflightLstat(absDB)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 			return nil, fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, absDB, err)
 		}
 		return nil, fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, absDB, err)
@@ -601,12 +550,12 @@ func lstatOptionalSidecar(path string) (os.FileInfo, error) {
 }
 
 func readDBHeaderNoFollow(srcPath string) ([]byte, error) {
-	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	src, err := openNoFollow(srcPath, os.O_RDONLY, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if isSymlinkError(err) {
 			return nil, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
 		}
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 			return nil, fmt.Errorf("%w: open db %s: %w", ErrInvalidPath, srcPath, err)
 		}
 		return nil, fmt.Errorf("%w: open db %s: %w", ErrStorageIO, srcPath, err)
@@ -628,9 +577,9 @@ func readDBHeaderNoFollow(srcPath string) ([]byte, error) {
 
 func copyRegularNoFollowWithHash(srcPath, dstPath string) ([sha256.Size]byte, error) {
 	var zero [sha256.Size]byte
-	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	src, err := openNoFollow(srcPath, os.O_RDONLY, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if isSymlinkError(err) {
 			return zero, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
 		}
 		return zero, err
@@ -643,13 +592,13 @@ func copyRegularNoFollowWithHash(srcPath, dstPath string) ([sha256.Size]byte, er
 	if !info.Mode().IsRegular() {
 		return zero, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
 	}
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	dst, err := openNoFollow(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return zero, err
 	}
 	h := sha256.New()
 	_, copyErr := io.Copy(io.MultiWriter(dst, h), src)
-	chmodErr := dst.Chmod(0o600)
+	chmodErr := chmodFile0600(dst)
 	closeErr := dst.Close()
 	if copyErr != nil {
 		return zero, copyErr
@@ -672,9 +621,9 @@ func copyRegularNoFollow(srcPath, dstPath string) error {
 
 func hashRegularNoFollow(srcPath string) ([sha256.Size]byte, error) {
 	var zero [sha256.Size]byte
-	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	src, err := openNoFollow(srcPath, os.O_RDONLY, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if isSymlinkError(err) {
 			return zero, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
 		}
 		return zero, err
@@ -706,14 +655,7 @@ func statChanged(a, b os.FileInfo) bool {
 	if a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime()) || a.Mode() != b.Mode() {
 		return true
 	}
-	sa, oka := a.Sys().(*syscall.Stat_t)
-	sb, okb := b.Sys().(*syscall.Stat_t)
-	if oka && okb {
-		if sa.Dev != sb.Dev || sa.Ino != sb.Ino || sa.Ctim != sb.Ctim || sa.Mtim != sb.Mtim {
-			return true
-		}
-	}
-	return false
+	return statChangedPlatform(a, b)
 }
 
 func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) error {
@@ -774,7 +716,7 @@ func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
 		return fmt.Errorf("%w: create preflight temp dir: %w", ErrStorageIO, err)
 	}
 	defer os.RemoveAll(tmpDir)
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
+	if err := chmodDir0700(tmpDir); err != nil {
 		return fmt.Errorf("%w: chmod preflight temp dir: %w", ErrStorageIO, err)
 	}
 
@@ -809,7 +751,7 @@ func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
 			if errors.Is(err, ErrInvalidPath) {
 				return err
 			}
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 				return fmt.Errorf("%w: copy db %s: %w", ErrInvalidPath, absDB, err)
 			}
 			return fmt.Errorf("%w: copy db for preflight: %w", ErrStorageIO, err)
@@ -885,7 +827,7 @@ func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
 				if errors.Is(hErr, ErrInvalidPath) {
 					return hErr
 				}
-				if errors.Is(hErr, os.ErrNotExist) || errors.Is(hErr, syscall.ENOTDIR) {
+				if errors.Is(hErr, os.ErrNotExist) || isNotDirError(hErr) {
 					return fmt.Errorf("%w: verify db digest %s: %w", ErrInvalidPath, absDB, hErr)
 				}
 				return fmt.Errorf("%w: verify db digest for preflight: %w", ErrStorageIO, hErr)
@@ -1038,28 +980,7 @@ func sqliteDSN(path string, isMem bool) string {
 	if isMem {
 		return path
 	}
-	u := &url.URL{
-		Scheme:   "file",
-		Path:     path,
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-	}
-	return u.String()
-}
-
-func tightenSidecarMode0600(path string) {
-	// CRITICAL: NEVER open()+close() a live SQLite DB/WAL/SHM file from a process holding
-	// an open SQLite connection — POSIX close() releases ALL fcntl locks held by the process
-	// on that inode, causing other processes to unlink the active WAL/SHM out from under us!
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
-		return
-	}
-	if info.Mode().Perm() != 0o600 {
-		_ = os.Chmod(path, 0o600)
-	}
+	return sqliteFileURI(path, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
 }
 
 // Open opens or initializes the SQLite WAL ledger at dbPath with strict file permissions.
@@ -1081,7 +1002,7 @@ func Open(dbPath string) (*Store, error) {
 		path = filepath.Clean(path)
 		dir := filepath.Dir(path)
 		strictDir := false
-		if stateDir, sErr := ResolveStateDir(); sErr == nil && filepath.Clean(dir) == filepath.Clean(stateDir) {
+		if stateDir, sErr := ResolveStateDir(); sErr == nil && SameWorkspacePath(dir, stateDir) {
 			strictDir = true
 		}
 		if err := CreateMissingDirs0700(dir); err != nil {
@@ -1092,9 +1013,9 @@ func Open(dbPath string) (*Store, error) {
 		}
 
 		// Separate atomic new-file creation from existing-file validation so we NEVER chmod an existing unsafe DB.
-		f, openErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		f, openErr := openNoFollow(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if openErr == nil {
-			if chmodErr := f.Chmod(0o600); chmodErr != nil {
+			if chmodErr := chmodFile0600(f); chmodErr != nil {
 				_ = f.Close()
 				_ = os.Remove(path)
 				return nil, fmt.Errorf("chmod new db file: %w", chmodErr)
@@ -1111,6 +1032,8 @@ func Open(dbPath string) (*Store, error) {
 			if _, vErr := ValidateDBPath(path, true); vErr != nil {
 				return nil, vErr
 			}
+		} else if isSymlinkError(openErr) {
+			return nil, fmt.Errorf("%w: db file %s must not be a symlink", ErrInvalidPath, path)
 		} else {
 			return nil, fmt.Errorf("create db file: %w", openErr)
 		}
@@ -1622,6 +1545,11 @@ func (s *Store) migrate() error {
 
 func nowUTC() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// GenerateGoalID generates a unique timestamped goal identifier (e.g. g-20261214-100155-5a37216a).
+func GenerateGoalID() (string, error) {
+	return generateGoalID()
 }
 
 func generateGoalID() (string, error) {

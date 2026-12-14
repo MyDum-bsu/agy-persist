@@ -8,11 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"agy-persist/internal/hooks"
@@ -154,7 +154,7 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 
 func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoal *store.Goal, runErr error) {
 	supPID := os.Getpid()
-	supPGID := syscall.Getpgrp()
+	supPGID := currentProcessGroupID()
 	supTicks := store.ProcessStartTicks(supPID)
 
 	runGen, runToken, err := s.Store.StartSupervisorRun(goalID, supPID, supPGID, supTicks)
@@ -860,7 +860,8 @@ func (s *Supervisor) handleInterruptPause(goalID string, waveNum int, runGen int
 func buildChildEnv(base []string, g *store.Goal, waveNum int, runGen int64, runToken, dbPath string) []string {
 	filtered := make([]string, 0, len(base)+5)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "AGY_PERSIST_") {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "AGY_PERSIST_") || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToUpper(key), "AGY_PERSIST_")) {
 			continue
 		}
 		filtered = append(filtered, kv)
@@ -922,99 +923,28 @@ func (s *Supervisor) runWaveProcess(
 		res.ExitCode = 127
 		return res
 	}
-	if binfo, statErr := os.Stat(absBin); statErr != nil || binfo.IsDir() || binfo.Mode().Perm()&0o111 == 0 {
-		res.LaunchFailed = true
-		res.ErrText = fmt.Sprintf("start %s: executable not accessible", agyBin)
-		res.ExitCode = 127
-		return res
-	}
-
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		res.LaunchFailed = true
-		res.ErrText = fmt.Sprintf("stdout pipe: %v", err)
-		res.ExitCode = 1
-		return res
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		res.LaunchFailed = true
-		res.ErrText = fmt.Sprintf("stderr pipe: %v", err)
-		res.ExitCode = 1
-		return res
-	}
-	gateR, gateW, err := os.Pipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		res.LaunchFailed = true
-		res.ErrText = fmt.Sprintf("gate pipe: %v", err)
-		res.ExitCode = 1
-		return res
-	}
-
-	gateArgs := make([]string, 0, len(args)+4)
-	gateArgs = append(gateArgs, "-c", `IFS= read -r g <&3 || exit 125; [ "$g" = "go" ] || exit 125; exec 3<&-; exec "$@"`, "agy-gate", absBin)
-	gateArgs = append(gateArgs, args...)
-	cmd := exec.Command("sh", gateArgs...)
-	cmd.Dir = g.Cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = pipeDrainTimeout
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-	cmd.ExtraFiles = []*os.File{gateR}
-	cmd.Env = buildChildEnv(os.Environ(), g, w.WaveNum, runGen, runToken, s.Store.DBPath())
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
-		_ = gateR.Close()
-		_ = gateW.Close()
+	if err := checkExecutableAccessible(absBin); err != nil {
 		res.LaunchFailed = true
 		res.ErrText = fmt.Sprintf("start %s: %v", agyBin, err)
 		res.ExitCode = 127
 		return res
 	}
 
-	// Close parent write ends (and child gate read end) immediately so EOF propagates cleanly.
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	_ = gateR.Close()
+	childEnv := buildChildEnv(os.Environ(), g, w.WaveNum, runGen, runToken, s.Store.DBPath())
+	proc, err := startGatedWaveProcess(absBin, args, g.Cwd, childEnv)
+	if err != nil {
+		res.LaunchFailed = true
+		res.ErrText = fmt.Sprintf("start %s: %v", agyBin, err)
+		res.ExitCode = 127
+		return res
+	}
 
-	childPID := cmd.Process.Pid
-	childPGID := childPID
+	cmd := proc.cmd
+	stdoutR := proc.stdoutR
+	stderrR := proc.stderrR
+	childPID := proc.pid
+	childPGID := proc.pgid
 	childTicks := store.ProcessStartTicks(childPID)
-
-	var gateMu sync.Mutex
-	gateClosed := false
-	closeGate := func() {
-		gateMu.Lock()
-		if !gateClosed {
-			gateClosed = true
-			_ = gateW.Close()
-		}
-		gateMu.Unlock()
-	}
-	releaseGate := func() error {
-		gateMu.Lock()
-		defer gateMu.Unlock()
-		if gateClosed {
-			return os.ErrClosed
-		}
-		_, wErr := gateW.Write([]byte("go\n"))
-		gateClosed = true
-		cErr := gateW.Close()
-		if wErr != nil {
-			return wErr
-		}
-		return cErr
-	}
 
 	var waveCtx context.Context
 	var waveCancel context.CancelFunc
@@ -1064,26 +994,24 @@ func (s *Supervisor) runWaveProcess(
 		defer killerWG.Done()
 		select {
 		case <-procDone:
-			// Leader exited on its own; verify no stray same-pgid descendants outlive the wave.
-			if store.ProcessGroupAlive(childPGID) {
-				pgidKillErr = store.TerminateOwnedProcessGroup(childPGID, 500*time.Millisecond)
-			}
+			// Leader exited on its own; verify no stray descendants outlive the wave.
+			pgidKillErr = proc.cleanupAfterNormalExit(500 * time.Millisecond)
 			return
 		case <-waveCtx.Done():
-			closeGate()
-			pgidKillErr = store.TerminateOwnedProcessGroup(childPGID, 1500*time.Millisecond)
+			proc.closeGate()
+			pgidKillErr = proc.terminateGroup(1500 * time.Millisecond)
 		}
 	}()
 
 	// Durably register child process identity BEFORE releasing the execution gate!
 	if regErr := s.Store.SetWaveProcessContext(waveCtx, g.ID, w.WaveNum, runGen, childPID, childPGID, childTicks); regErr != nil {
-		closeGate()
-		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+		proc.closeGate()
+		proc.forceKillNow()
 		_ = cmd.Wait()
 		close(procDone)
 		killerWG.Wait()
 		if pgidKillErr == nil {
-			pgidKillErr = store.TerminateOwnedProcessGroup(childPGID, 200*time.Millisecond)
+			pgidKillErr = proc.terminateGroup(200 * time.Millisecond)
 		}
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
@@ -1116,8 +1044,8 @@ func (s *Supervisor) runWaveProcess(
 		return res
 	}
 
-	if err := releaseGate(); err != nil {
-		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+	if err := proc.releaseGate(); err != nil {
+		proc.forceKillNow()
 	}
 
 	var (

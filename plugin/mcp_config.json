@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agy-persist": {
+      "command": "agy-persist",
+      "args": ["mcp"]
+    }
+  }
+}

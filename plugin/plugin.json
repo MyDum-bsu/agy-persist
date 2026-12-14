@@ -1,6 +1,8 @@
 {
   "name": "agy-persist",
-  "version": "0.1.0",
-  "description": "Two-layer persistent execution harness for Antigravity with mechanical verification gates, observation masking, and context-rot-free wave shifting.",
+  "version": "0.2.0",
+  "description": "Cross-platform two-layer persistent execution harness for Antigravity with native MCP tools, mechanical verification gates, observation masking, and context-rot-free wave shifting.",
+  "repository": "https://github.com/MyDum-bsu/agy-persist",
+  "homepage": "https://github.com/MyDum-bsu/agy-persist",
   "logo": "assets/logo.svg"
 }

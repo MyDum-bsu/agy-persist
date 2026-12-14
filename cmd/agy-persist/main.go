@@ -12,18 +12,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"agy-persist/internal/hooks"
+	"agy-persist/internal/mcp"
 	"agy-persist/internal/store"
 	"agy-persist/internal/supervisor"
 	"agy-persist/internal/verify"
 )
 
 var (
-	version = "0.1.0"
+	version = "0.2.0"
 	commit  = "dev"
 )
 
@@ -45,7 +45,7 @@ func (s *stringSliceFlag) Set(val string) error {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals...)
 	defer stop()
 
 	code := runCLI(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
@@ -75,6 +75,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return cmdReport(args[1:], stdout, stderr)
 	case "hook":
 		return cmdHook(ctx, args[1:], stdin, stdout, stderr)
+	case "mcp":
+		return cmdMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "agy-persist %s (%s, %s %s/%s)\n", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -103,6 +105,7 @@ Commands:
   cancel    Cancel a non-complete goal and signal running workers
   report    Emit a Markdown telemetry report suitable for A/B comparison
   hook      Antigravity lifecycle hook handler (session-start|post-tool-use|stop)
+  mcp       Run native stdio JSON-RPC 2.0 MCP server for Antigravity
   version   Print version and build info`)
 }
 
@@ -253,6 +256,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		quotaBackoff            time.Duration
 		maxQuotaWaits           int
 		name                    string
+		goalID                  string
 		dbPath                  string
 		agyBin                  string
 		useNativeGoal           bool
@@ -278,6 +282,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&quotaBackoff, "quota-backoff", 5*time.Minute, "Base backoff duration when resting on 429/quota limits")
 	fs.IntVar(&maxQuotaWaits, "max-quota-waits", 6, "Maximum quota rest cycles before stopping as usage_limited")
 	fs.StringVar(&name, "name", "", "Optional short human-readable goal name")
+	fs.StringVar(&goalID, "goal-id", "", "Optional explicit goal ID (alphanumeric, '-', '_')")
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
 	fs.StringVar(&agyBin, "agy-bin", "agy", "Path to agy binary")
 	fs.BoolVar(&useNativeGoal, "use-native-goal", false, "Prefix wave prompts with /goal")
@@ -295,6 +300,13 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		goalText = string(b)
+	}
+	if strings.TrimSpace(goalID) != "" {
+		goalID = strings.TrimSpace(goalID)
+		if !isValidGoalID(goalID) {
+			fmt.Fprintf(stderr, "error: invalid --goal-id %q (only ASCII letters, digits, '-', '_' allowed, max 128 chars)\n", goalID)
+			return 1
+		}
 	}
 	if strings.TrimSpace(goalText) == "" {
 		fmt.Fprintln(stderr, "error: --goal or --goal-file is required")
@@ -365,6 +377,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer st.Close()
 
 	goal, err := st.CreateGoal(store.CreateGoalParams{
+		ID:                      goalID,
 		Name:                    name,
 		Objective:               goalText,
 		Cwd:                     absCwd,
@@ -884,6 +897,37 @@ func cmdHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return 1
 	}
 	return 0
+}
+
+func cmdMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var dbPath string
+	fs.StringVar(&dbPath, "db", "", "Optional default path to SQLite WAL ledger")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	srv := mcp.NewServer(version, stderr)
+	srv.DefaultDB = dbPath
+	if err := srv.Serve(ctx, stdin, stdout); err != nil {
+		fmt.Fprintf(stderr, "mcp server error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func isValidGoalID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 func truncateOneLine(s string, max int) string {
