@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1842,4 +1843,705 @@ func TestR4Group3And5PerExecutionVerifySlotIsolationAndReclaim(t *testing.T) {
 	if recBAfter.VerifyPGID != 0 || recBAfter.VerifyPID != 0 {
 		t.Fatalf("expected RecoverOrphanedWaves to clear stop_executions verify metadata, got %+v", recBAfter)
 	}
+}
+
+func TestR5Group1SnapshotPreflightFailClosedOnRetryExhaustion(t *testing.T) {
+	// Helper that creates a v1 workspace-resident WAL ledger where Goal 1 (outside workspace) is
+	// checkpointed into main.db while Goal 2 (inside goalWork) exists ONLY in the uncheckpointed -wal.
+	setupUncheckpointedWorkspaceWAL := func(t *testing.T, name string) (goalWork, otherWork, stateDir, dbPath string, rawDB *sql.DB) {
+		t.Helper()
+		goalWork = t.TempDir()
+		otherWork = t.TempDir()
+		stateDir = filepath.Join(goalWork, "state")
+		if err := CreateMissingDirs0700(stateDir); err != nil {
+			t.Fatalf("create stateDir: %v", err)
+		}
+		dbPath = filepath.Join(stateDir, name)
+		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatalf("create db file: %v", err)
+		}
+		_ = f.Close()
+
+		rawDB, err = sql.Open("sqlite", sqliteDSN(dbPath, false))
+		if err != nil {
+			t.Fatalf("open raw sqlite: %v", err)
+		}
+		rawDB.SetMaxOpenConns(1)
+		rawDB.SetMaxIdleConns(1)
+		setupSQL := []string{
+			`PRAGMA journal_mode=WAL;`,
+			`PRAGMA wal_autocheckpoint=0;`,
+			`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');`,
+			`CREATE TABLE goals (id TEXT PRIMARY KEY, cwd TEXT NOT NULL);`,
+		}
+		for _, q := range setupSQL {
+			if _, err := rawDB.Exec(q); err != nil {
+				rawDB.Close()
+				t.Fatalf("setup sql %q: %v", q, err)
+			}
+		}
+		if _, err := rawDB.Exec(`INSERT INTO goals(id, cwd) VALUES ('g-outside', ?)`, otherWork); err != nil {
+			rawDB.Close()
+			t.Fatalf("insert outside goal: %v", err)
+		}
+		if _, err := rawDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			rawDB.Close()
+			t.Fatalf("checkpoint outside goal: %v", err)
+		}
+		// Tighten sidecars created by raw sql.Open so ValidateDBPath accepts the DB itself.
+		tightenSidecarMode0600(dbPath + "-wal")
+		tightenSidecarMode0600(dbPath + "-shm")
+
+		// Insert workspace-resident goal strictly into the uncheckpointed -wal!
+		if _, err := rawDB.Exec(`INSERT INTO goals(id, cwd) VALUES ('g-workspace', ?)`, goalWork); err != nil {
+			rawDB.Close()
+			t.Fatalf("insert workspace goal: %v", err)
+		}
+		walInfo, err := os.Lstat(dbPath + "-wal")
+		if err != nil || walInfo.Size() == 0 {
+			rawDB.Close()
+			t.Fatalf("expected non-empty uncheckpointed -wal, got info=%v err=%v", walInfo, err)
+		}
+		// Confirm immutable main.db alone does NOT contain g-workspace (it lives only in -wal).
+		if err := inspectSQLiteWorkspacesDSN(sqliteReadOnlyDSN(dbPath), dbPath, "", true); err != nil {
+			rawDB.Close()
+			t.Fatalf("expected main.db before checkpoint to omit g-workspace, got err=%v", err)
+		}
+		return goalWork, otherWork, stateDir, dbPath, rawDB
+	}
+
+	// 1. Exact L2_VERDICT_R5 P1 repro:
+	//    Attempts 1..4 mutate -wal between main copy and WAL copy (exhausting retries while keeping
+	//    g-workspace exclusively in -wal). On Attempt 5 (final attempt), PRAGMA wal_checkpoint(TRUNCATE)
+	//    runs RIGHT AFTER main.db is copied (without g-workspace) and BEFORE -wal is copied (truncated to 0).
+	//    Previously attempt 5 skipped the change check, read the stale/torn snapshot, authorized the
+	//    workspace-resident ledger, and migrated schema_migrations past v1!
+	//    Now attempt 5 MUST fail closed with ErrStorageIO and MUST NOT migrate or authorize the DB!
+	t.Run("checkpoint_truncates_wal_through_retry_exhaustion_fails_closed_without_migrating", func(t *testing.T) {
+		_, otherWork, stateDir, dbPath, rawDB := setupUncheckpointedWorkspaceWAL(t, "torn_truncate.db")
+		defer rawDB.Close()
+
+		var hookCalls int
+		origHook := preflightAfterMainCopyHook
+		preflightAfterMainCopyHook = func(attempt int, absDB string) {
+			if absDB != dbPath {
+				return
+			}
+			hookCalls++
+			if attempt+1 < preflightSnapshotMaxAttempts {
+				// Mutate WAL on attempts 0..3 so all retries are consumed while g-workspace stays uncheckpointed.
+				if _, err := rawDB.Exec(`INSERT INTO goals(id, cwd) VALUES (?, ?)`, fmt.Sprintf("g-churn-%d", attempt), otherWork); err != nil {
+					t.Errorf("attempt %d churn insert failed: %v", attempt, err)
+				}
+				return
+			}
+			// Final attempt (attempt 4 / 5th attempt): checkpoint & truncate WAL right after main.db copy!
+			if _, err := rawDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+				t.Errorf("attempt %d checkpoint truncate failed: %v", attempt, err)
+			}
+		}
+		defer func() { preflightAfterMainCopyHook = origHook }()
+
+		st, err := OpenExisting(dbPath)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("P1 REGRESSION: OpenExisting authorized workspace-resident DB on torn 5th-attempt checkpoint!")
+		}
+		if hookCalls != preflightSnapshotMaxAttempts {
+			t.Fatalf("expected all %d snapshot attempts to run, got %d", preflightSnapshotMaxAttempts, hookCalls)
+		}
+		if !errors.Is(err, ErrStorageIO) || errors.Is(err, ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected fail-closed ErrStorageIO (not ErrInvalidPath/ErrNotExist), got %v", err)
+		}
+
+		// Confirm schema_migrations was NEVER mutated/migrated past version 1!
+		var maxVer int
+		if qErr := rawDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); qErr != nil {
+			t.Fatalf("query schema_migrations: %v", qErr)
+		}
+		if maxVer != 1 {
+			t.Fatalf("P1 REGRESSION: OpenExisting migrated workspace-resident DB to schema version %d (want 1)!", maxVer)
+		}
+
+		// Once quiescent (no hook), OpenExisting MUST reject the now-checkpointed workspace-resident DB
+		// with ErrInvalidPath, and after clean close leaves target directory 100% unchanged!
+		preflightAfterMainCopyHook = nil
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+		before := snapshotDirState(t, stateDir)
+		if _, err := OpenExisting(dbPath); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected idle workspace-resident DB to be rejected with ErrInvalidPath, got %v", err)
+		}
+		assertDirUnchanged(t, stateDir, before)
+	})
+
+	// 2. Same-size WAL restart checkpoint (PRAGMA wal_checkpoint(RESTART) + overwrite) on the final attempt
+	//    keeps main.db and -wal sizes identical; even when filesystem stat metadata appears unchanged
+	//    (simulating a coarse kernel mtime/ctime tick), content-digest verification MUST still detect
+	//    the torn snapshot and fail closed with ErrStorageIO without authorizing or migrating!
+	t.Run("same_size_wal_restart_checkpoint_through_retry_exhaustion_fails_closed", func(t *testing.T) {
+		_, otherWork, _, dbPath, rawDB := setupUncheckpointedWorkspaceWAL(t, "torn_restart.db")
+		defer rawDB.Close()
+
+		walSrc := dbPath + "-wal"
+		var (
+			hookCalls       int
+			attempt4DBInfo  os.FileInfo
+			attempt4WALInfo os.FileInfo
+			freezeAfterStat bool
+		)
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if freezeAfterStat {
+				if name == dbPath && attempt4DBInfo != nil {
+					return attempt4DBInfo, nil
+				}
+				if name == walSrc && attempt4WALInfo != nil {
+					return attempt4WALInfo, nil
+				}
+			}
+			info, err := os.Lstat(name)
+			if err == nil && hookCalls == preflightSnapshotMaxAttempts-1 {
+				if name == dbPath {
+					attempt4DBInfo = info
+				} else if name == walSrc {
+					attempt4WALInfo = info
+				}
+			}
+			return info, err
+		}
+		origHook := preflightAfterMainCopyHook
+		preflightAfterMainCopyHook = func(attempt int, absDB string) {
+			if absDB != dbPath {
+				return
+			}
+			hookCalls++
+			if attempt+1 < preflightSnapshotMaxAttempts {
+				if _, err := rawDB.Exec(`INSERT INTO goals(id, cwd) VALUES (?, ?)`, fmt.Sprintf("g-churn-%d", attempt), otherWork); err != nil {
+					t.Errorf("attempt %d churn insert failed: %v", attempt, err)
+				}
+				return
+			}
+			// Final attempt: RESTART checkpoint keeps -wal allocated (non-truncated) while moving
+			// g-workspace into main.db and resetting the WAL salt on next write!
+			beforeDB, err1 := os.Lstat(dbPath)
+			beforeWAL, err2 := os.Lstat(walSrc)
+			if err1 != nil || err2 != nil {
+				t.Errorf("pre-restart stat failed: err1=%v err2=%v", err1, err2)
+				return
+			}
+			if _, err := rawDB.Exec(`PRAGMA wal_checkpoint(RESTART);`); err != nil {
+				t.Errorf("attempt %d wal_checkpoint(RESTART) failed: %v", attempt, err)
+			}
+			if _, err := rawDB.Exec(`UPDATE goals SET cwd = ? WHERE id = 'g-outside'`, filepath.Join(otherWork, "restarted")); err != nil {
+				t.Errorf("attempt %d post-restart write failed: %v", attempt, err)
+			}
+			afterDB, err3 := os.Lstat(dbPath)
+			afterWAL, err4 := os.Lstat(walSrc)
+			if err3 != nil || err4 != nil {
+				t.Errorf("post-restart stat failed: err3=%v err4=%v", err3, err4)
+				return
+			}
+			if beforeWAL.Size() != afterWAL.Size() {
+				t.Errorf("expected RESTART checkpoint to keep -wal size unchanged (before=%d after=%d)", beforeWAL.Size(), afterWAL.Size())
+			}
+			_ = beforeDB
+			_ = afterDB
+			// Freeze dbAfter/walAfter lstat metadata to attempt4DBInfo/attempt4WALInfo so statChanged
+			// returns false, proving SHA-256 content-digest verification alone catches the torn snapshot!
+			freezeAfterStat = true
+		}
+		defer func() {
+			preflightAfterMainCopyHook = origHook
+			preflightLstat = origLstat
+		}()
+
+		st, err := OpenExisting(dbPath)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("P1 REGRESSION: OpenExisting authorized workspace-resident DB on same-size RESTART checkpoint!")
+		}
+		if hookCalls != preflightSnapshotMaxAttempts {
+			t.Fatalf("expected %d attempts, got %d (err=%v)", preflightSnapshotMaxAttempts, hookCalls, err)
+		}
+		if !errors.Is(err, ErrStorageIO) || errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected fail-closed ErrStorageIO on RESTART retry exhaustion, got %v", err)
+		}
+		var maxVer int
+		if qErr := rawDB.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&maxVer); qErr != nil || maxVer != 1 {
+			t.Fatalf("expected unmigrated schema version 1, got ver=%d err=%v", maxVer, qErr)
+		}
+	})
+
+	// 3. WAL disappears mid-copy through retry exhaustion: MUST return ErrStorageIO and MUST NOT
+	//    wrap os.ErrNotExist (so hooks never misclassify snapshot instability as silent auth rejection).
+	t.Run("wal_vanishes_mid_copy_through_retry_exhaustion_returns_storage_io_not_enoent", func(t *testing.T) {
+		goalWork, _, stateDir, dbPath, rawDB := setupUncheckpointedWorkspaceWAL(t, "vanish_wal.db")
+		// Copy main.db + -wal into an isolated quiescent copy so we can safely remove/restore -wal per attempt.
+		isoDir := filepath.Join(goalWork, "iso")
+		if err := CreateMissingDirs0700(isoDir); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		isoDB := filepath.Join(isoDir, "vanish.db")
+		if err := copyRegularNoFollow(dbPath, isoDB); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		walBytes, err := os.ReadFile(dbPath + "-wal")
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		rawDB.Close()
+		_ = stateDir
+
+		isoWAL := isoDB + "-wal"
+		if err := os.WriteFile(isoWAL, walBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var hookCalls int
+		origHook := preflightAfterMainCopyHook
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			// Restore isoWAL before each attempt's walBefore check if it was removed on the previous attempt.
+			if name == isoWAL {
+				if _, err := os.Lstat(isoWAL); os.IsNotExist(err) {
+					_ = os.WriteFile(isoWAL, walBytes, 0o600)
+				}
+			}
+			return os.Lstat(name)
+		}
+		preflightAfterMainCopyHook = func(attempt int, absDB string) {
+			if absDB == isoDB {
+				hookCalls++
+				_ = os.Remove(isoWAL)
+			}
+		}
+		defer func() {
+			preflightAfterMainCopyHook = origHook
+			preflightLstat = origLstat
+		}()
+
+		err = InspectExistingDBWorkspacesReadOnly(isoDB, "")
+		if hookCalls != preflightSnapshotMaxAttempts {
+			t.Fatalf("expected %d attempts, got %d", preflightSnapshotMaxAttempts, hookCalls)
+		}
+		if !errors.Is(err, ErrStorageIO) {
+			t.Fatalf("expected ErrStorageIO when WAL vanishes across all retries, got %v", err)
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("transient WAL-vanish ErrStorageIO MUST NOT match os.ErrNotExist or ErrInvalidPath: %v", err)
+		}
+	})
+
+	// 4. Real concurrent active writer & checkpoint stress (NO hooks!):
+	//    - Workspace-resident DB under active continuous commits + TRUNCATE/RESTART checkpoints MUST
+	//      NEVER be authorized by OpenExisting (every call returns ErrInvalidPath or ErrStorageIO).
+	//    - External DB with an actively writing & checkpointing goroutine opens cleanly during burst
+	//      pauses without corrupting locks or racing under -race.
+	t.Run("real_active_concurrent_writer_and_checkpoints_stress", func(t *testing.T) {
+		// Part A: workspace-resident DB under continuous concurrent writes & checkpoints.
+		wsWork := t.TempDir()
+		otherWork := t.TempDir()
+		wsDB := filepath.Join(wsWork, "state", "active_ws.db")
+		stWS, err := Open(wsDB)
+		if err != nil {
+			t.Fatalf("Open wsDB: %v", err)
+		}
+		if _, err := stWS.CreateGoal(CreateGoalParams{
+			Objective: "outside seed",
+			Cwd:       otherWork,
+			VerifyCmd: "true",
+		}); err != nil {
+			stWS.Close()
+			t.Fatal(err)
+		}
+		if _, err := stWS.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			stWS.Close()
+			t.Fatal(err)
+		}
+		if _, err := stWS.CreateGoal(CreateGoalParams{
+			Objective: "workspace resident target",
+			Cwd:       wsWork,
+			VerifyCmd: "true",
+		}); err != nil {
+			stWS.Close()
+			t.Fatal(err)
+		}
+
+		stopWS := make(chan struct{})
+		var wsWrites atomic.Int64
+		var wgWS sync.WaitGroup
+		wgWS.Add(1)
+		go func() {
+			defer wgWS.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopWS:
+					return
+				default:
+				}
+				_, _ = stWS.CreateGoal(CreateGoalParams{
+					Objective: fmt.Sprintf("ws churn %d", i),
+					Cwd:       otherWork,
+					VerifyCmd: "true",
+				})
+				if i%2 == 0 {
+					_, _ = stWS.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+				} else {
+					_, _ = stWS.DB().Exec(`PRAGMA wal_checkpoint(RESTART);`)
+				}
+				wsWrites.Add(1)
+			}
+		}()
+
+		// Wait until background writer has performed active writes + checkpoints.
+		for dl := time.Now().Add(2 * time.Second); wsWrites.Load() < 3 && time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		}
+		for i := 0; i < 20; i++ {
+			opened, err := OpenExisting(wsDB)
+			if opened != nil {
+				_ = opened.Close()
+				close(stopWS)
+				wgWS.Wait()
+				stWS.Close()
+				t.Fatalf("iteration %d: OpenExisting authorized workspace-resident DB under active concurrent checkpoints!", i)
+			}
+			if !errors.Is(err, ErrInvalidPath) && !errors.Is(err, ErrStorageIO) {
+				close(stopWS)
+				wgWS.Wait()
+				stWS.Close()
+				t.Fatalf("iteration %d: expected ErrInvalidPath or ErrStorageIO, got %v", i, err)
+			}
+		}
+		close(stopWS)
+		wgWS.Wait()
+		if err := stWS.Close(); err != nil {
+			t.Fatalf("close stWS: %v", err)
+		}
+
+		// Part B: valid external DB with an ACTUALLY ACTIVE concurrent writer bursting writes + checkpoints.
+		extWork := t.TempDir()
+		extDB := filepath.Join(t.TempDir(), "state", "active_ext.db")
+		stExt, err := Open(extDB)
+		if err != nil {
+			t.Fatalf("Open extDB: %v", err)
+		}
+		seedGoal, err := stExt.CreateGoal(CreateGoalParams{
+			Objective: "external seed",
+			Cwd:       extWork,
+			VerifyCmd: "true",
+		})
+		if err != nil {
+			stExt.Close()
+			t.Fatal(err)
+		}
+
+		stopExt := make(chan struct{})
+		var extWrites atomic.Int64
+		var wgExt sync.WaitGroup
+		wgExt.Add(1)
+		go func() {
+			defer wgExt.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopExt:
+					return
+				default:
+				}
+				if _, wErr := stExt.CreateGoal(CreateGoalParams{
+					Objective: fmt.Sprintf("active external write %d", i),
+					Cwd:       extWork,
+					VerifyCmd: "true",
+				}); wErr == nil {
+					if i%3 == 0 {
+						_, _ = stExt.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+					}
+					extWrites.Add(1)
+				}
+				select {
+				case <-stopExt:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}()
+
+		for dl := time.Now().Add(2 * time.Second); extWrites.Load() < 2 && time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		}
+		successes := 0
+		for i := 0; i < 12; i++ {
+			st2, err := OpenExisting(extDB)
+			if err != nil {
+				if !errors.Is(err, ErrStorageIO) {
+					close(stopExt)
+					wgExt.Wait()
+					stExt.Close()
+					t.Fatalf("iteration %d: unexpected non-ErrStorageIO failure on valid external DB: %v", i, err)
+				}
+				continue
+			}
+			got, gErr := st2.GetGoal(seedGoal.ID)
+			_ = st2.Close()
+			if gErr != nil || got.ID != seedGoal.ID {
+				close(stopExt)
+				wgExt.Wait()
+				stExt.Close()
+				t.Fatalf("iteration %d: GetGoal after concurrent OpenExisting failed: got=%+v err=%v", i, got, gErr)
+			}
+			successes++
+		}
+		close(stopExt)
+		wgExt.Wait()
+		if err := stExt.Close(); err != nil {
+			t.Fatalf("close stExt: %v", err)
+		}
+		if extWrites.Load() < 2 {
+			t.Fatalf("expected active background writer to perform >= 2 commits, got %d", extWrites.Load())
+		}
+		if successes == 0 {
+			t.Fatalf("expected at least one concurrent OpenExisting on valid external DB to succeed alongside active writer")
+		}
+	})
+}
+
+func TestR5Group5ImmutableReadPostLstatErrorsPropagateAsStorageIO(t *testing.T) {
+	createCleanClosedDB := func(t *testing.T, name string) (stateDir, dbPath string) {
+		t.Helper()
+		workDir := t.TempDir()
+		stateDir = filepath.Join(t.TempDir(), "state")
+		dbPath = filepath.Join(stateDir, name)
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := st.CreateGoal(CreateGoalParams{
+			Objective: "clean closed db for immutable read recheck",
+			Cwd:       workDir,
+			VerifyCmd: "true",
+		}); err != nil {
+			st.Close()
+			t.Fatalf("CreateGoal: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Ensure neither -wal nor -journal exists so InspectExistingDBWorkspacesReadOnly uses immutable=1.
+		if _, err := os.Lstat(dbPath + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("expected no -wal after clean close, got %v", err)
+		}
+		if _, err := os.Lstat(dbPath + "-journal"); !os.IsNotExist(err) {
+			t.Fatalf("expected no -journal after clean close, got %v", err)
+		}
+		return stateDir, dbPath
+	}
+
+	// 1. Post-immutable-read Lstat(walSrc) returns EIO: MUST propagate as ErrStorageIO (NEVER return nil!).
+	t.Run("post_immutable_read_wal_lstat_eio_propagates_as_storage_io", func(t *testing.T) {
+		stateDir, dbPath := createCleanClosedDB(t, "post_wal_eio.db")
+		walSrc := dbPath + "-wal"
+		before := snapshotDirState(t, stateDir)
+
+		var walCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == walSrc {
+				walCalls++
+				if walCalls == 2 {
+					return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() { preflightLstat = origLstat }()
+
+		st, err := OpenExisting(dbPath)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("Group 5 REGRESSION: OpenExisting returned success despite post-immutable-read WAL Lstat EIO!")
+		}
+		if walCalls != 2 {
+			t.Fatalf("expected exactly 2 Lstat calls on %s (initial + post-read), got %d", walSrc, walCalls)
+		}
+		if !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected ErrStorageIO wrapping EIO (not ErrInvalidPath/ErrNotExist), got %v", err)
+		}
+		assertDirUnchanged(t, stateDir, before)
+	})
+
+	// 2. Post-immutable-read Lstat(journalSrc) returns EIO: MUST propagate as ErrStorageIO (NEVER return nil!).
+	t.Run("post_immutable_read_journal_lstat_eio_propagates_as_storage_io", func(t *testing.T) {
+		stateDir, dbPath := createCleanClosedDB(t, "post_journal_eio.db")
+		journalSrc := dbPath + "-journal"
+		before := snapshotDirState(t, stateDir)
+
+		var jCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == journalSrc {
+				jCalls++
+				if jCalls == 2 {
+					return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() { preflightLstat = origLstat }()
+
+		st, err := OpenExisting(dbPath)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("Group 5 REGRESSION: OpenExisting returned success despite post-immutable-read journal Lstat EIO!")
+		}
+		if jCalls != 2 {
+			t.Fatalf("expected exactly 2 Lstat calls on %s (initial + post-read), got %d", journalSrc, jCalls)
+		}
+		if !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected ErrStorageIO wrapping EIO (not ErrInvalidPath/ErrNotExist), got %v", err)
+		}
+		assertDirUnchanged(t, stateDir, before)
+	})
+
+	// 3. Post-immutable-read Lstat(absDB) returns EIO: MUST propagate as ErrStorageIO (NEVER return nil!).
+	t.Run("post_immutable_read_main_db_lstat_eio_propagates_as_storage_io", func(t *testing.T) {
+		stateDir, dbPath := createCleanClosedDB(t, "post_db_eio.db")
+		before := snapshotDirState(t, stateDir)
+
+		var dbCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == dbPath {
+				dbCalls++
+				if dbCalls == 2 {
+					return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() { preflightLstat = origLstat }()
+
+		st, err := OpenExisting(dbPath)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("OpenExisting returned success despite post-immutable-read main DB Lstat EIO!")
+		}
+		if dbCalls != 2 {
+			t.Fatalf("expected 2 Lstat calls on %s, got %d", dbPath, dbCalls)
+		}
+		if !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.EIO) || errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected ErrStorageIO wrapping EIO, got %v", err)
+		}
+		assertDirUnchanged(t, stateDir, before)
+	})
+
+	// 4. Real kernel EACCES on post-immutable-read sidecar Lstat (non-root): chmod stateDir 0000
+	//    immediately before the post-read WAL Lstat so the real OS lstat(2) returns EACCES.
+	t.Run("post_immutable_read_real_kernel_eacces_propagates_as_storage_io", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not trigger EACCES for root")
+		}
+		stateDir, dbPath := createCleanClosedDB(t, "post_wal_eacces.db")
+		walSrc := dbPath + "-wal"
+
+		var walCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == walSrc {
+				walCalls++
+				if walCalls == 2 {
+					_ = os.Chmod(stateDir, 0o000)
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() {
+			preflightLstat = origLstat
+			_ = os.Chmod(stateDir, 0o700)
+		}()
+
+		st, err := OpenExisting(dbPath)
+		_ = os.Chmod(stateDir, 0o700)
+		if st != nil {
+			_ = st.Close()
+			t.Fatalf("OpenExisting returned success despite real kernel EACCES on post-read WAL Lstat!")
+		}
+		if !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.EACCES) || errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected ErrStorageIO wrapping EACCES, got %v", err)
+		}
+	})
+
+	// 5. Post-immutable-read sidecar replaced by symlink MUST be rejected with ErrInvalidPath.
+	t.Run("post_immutable_read_wal_symlink_rejected_as_invalid_path", func(t *testing.T) {
+		_, dbPath := createCleanClosedDB(t, "post_wal_symlink.db")
+		walSrc := dbPath + "-wal"
+		decoy := filepath.Join(t.TempDir(), "decoy.wal")
+		if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var walCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == walSrc {
+				walCalls++
+				if walCalls == 2 {
+					_ = os.Symlink(decoy, walSrc)
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() { preflightLstat = origLstat }()
+
+		err := InspectExistingDBWorkspacesReadOnly(dbPath, "")
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected ErrInvalidPath for symlink -wal appearing during immutable read, got %v", err)
+		}
+	})
+
+	// 6. Snapshot inspect error retry re-check Lstat EIO MUST propagate as ErrStorageIO instead of being discarded.
+	t.Run("snapshot_inspect_error_recheck_lstat_eio_propagates_as_storage_io", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+		if err := CreateMissingDirs0700(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		corruptDB := filepath.Join(stateDir, "corrupt.db")
+		walSrc := corruptDB + "-wal"
+		if err := os.WriteFile(corruptDB, []byte("not a valid sqlite database header at all!!"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(walSrc, []byte("non-empty-wal-bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Lstat sequence on walSrc inside InspectExistingDBWorkspacesReadOnly -> inspectExistingDBViaTempSnapshot:
+		// 1: InspectExistingDBWorkspacesReadOnly initial check
+		// 2: snapshot attempt 0 walBefore
+		// 3: snapshot attempt 0 walAfter
+		// 4: snapshot attempt 0 post-inspectErr re-check (walNow) -> inject EIO!
+		var walCalls int
+		origLstat := preflightLstat
+		preflightLstat = func(name string) (os.FileInfo, error) {
+			if name == walSrc {
+				walCalls++
+				if walCalls == 4 {
+					return nil, &os.PathError{Op: "lstat", Path: name, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(name)
+		}
+		defer func() { preflightLstat = origLstat }()
+
+		err := InspectExistingDBWorkspacesReadOnly(corruptDB, "")
+		if walCalls != 4 {
+			t.Fatalf("expected 4 wal Lstat calls reaching post-inspectErr recheck, got %d (err=%v)", walCalls, err)
+		}
+		if !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected ErrStorageIO wrapping EIO from snapshot recheck, got %v", err)
+		}
+	})
 }

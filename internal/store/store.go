@@ -1,8 +1,10 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -452,7 +454,7 @@ func ValidatePrivateDir(dir string, strictPrivate bool) error {
 }
 
 func validateDBSidecars(abs string) error {
-	for _, sidecar := range []string{abs + "-wal", abs + "-shm"} {
+	for _, sidecar := range []string{abs + "-wal", abs + "-shm", abs + "-journal"} {
 		sinfo, serr := os.Lstat(sidecar)
 		if serr != nil {
 			if errors.Is(serr, os.ErrNotExist) {
@@ -561,33 +563,137 @@ func sqliteSnapshotInspectDSN(path string) string {
 	return u.String()
 }
 
-func copyRegularNoFollow(srcPath, dstPath string) error {
+// Package-internal seams (defaulting to real OS behavior in production) for deterministic
+// concurrency and I/O fault injection in preflight regression tests.
+var (
+	preflightLstat             = os.Lstat
+	preflightAfterMainCopyHook func(attempt int, absDB string)
+)
+
+const preflightSnapshotMaxAttempts = 5
+
+func lstatRegularDB(absDB string) (os.FileInfo, error) {
+	info, err := preflightLstat(absDB)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, absDB, err)
+		}
+		return nil, fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, absDB, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: db file %s must be a regular non-symlink file", ErrInvalidPath, absDB)
+	}
+	return info, nil
+}
+
+func lstatOptionalSidecar(path string) (os.FileInfo, error) {
+	info, err := preflightLstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, path)
+	}
+	return info, nil
+}
+
+func readDBHeaderNoFollow(srcPath string) ([]byte, error) {
 	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return err
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("%w: open db %s: %w", ErrInvalidPath, srcPath, err)
+		}
+		return nil, fmt.Errorf("%w: open db %s: %w", ErrStorageIO, srcPath, err)
 	}
 	defer src.Close()
 	info, err := src.Stat()
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, srcPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
+	}
+	hdr, err := io.ReadAll(io.LimitReader(src, 100))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read db header %s: %w", ErrStorageIO, srcPath, err)
+	}
+	return hdr, nil
+}
+
+func copyRegularNoFollowWithHash(srcPath, dstPath string) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return zero, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
+		}
+		return zero, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return zero, err
+	}
+	if !info.Mode().IsRegular() {
+		return zero, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
 	}
 	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return err
+		return zero, err
 	}
-	_, copyErr := io.Copy(dst, src)
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(dst, h), src)
 	chmodErr := dst.Chmod(0o600)
 	closeErr := dst.Close()
 	if copyErr != nil {
-		return copyErr
+		return zero, copyErr
 	}
 	if chmodErr != nil {
-		return chmodErr
+		return zero, chmodErr
 	}
-	return closeErr
+	if closeErr != nil {
+		return zero, closeErr
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+func copyRegularNoFollow(srcPath, dstPath string) error {
+	_, err := copyRegularNoFollowWithHash(srcPath, dstPath)
+	return err
+}
+
+func hashRegularNoFollow(srcPath string) ([sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return zero, fmt.Errorf("%w: %s must not be a symlink", ErrInvalidPath, srcPath)
+		}
+		return zero, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return zero, err
+	}
+	if !info.Mode().IsRegular() {
+		return zero, fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, src); err != nil {
+		return zero, err
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
 }
 
 func statChanged(a, b os.FileInfo) bool {
@@ -597,7 +703,17 @@ func statChanged(a, b os.FileInfo) bool {
 	if a == nil {
 		return false
 	}
-	return a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime())
+	if a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime()) || a.Mode() != b.Mode() {
+		return true
+	}
+	sa, oka := a.Sys().(*syscall.Stat_t)
+	sb, okb := b.Sys().(*syscall.Stat_t)
+	if oka && okb {
+		if sa.Dev != sb.Dev || sa.Ino != sb.Ino || sa.Ctim != sb.Ctim || sa.Mtim != sb.Mtim {
+			return true
+		}
+	}
+	return false
 }
 
 func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) error {
@@ -670,95 +786,183 @@ func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
 	tmpJournal := tmpDB + "-journal"
 
 	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		dbBefore, err := os.Lstat(absDB)
+	for attempt := 0; attempt < preflightSnapshotMaxAttempts; attempt++ {
+		dbBefore, err := lstatRegularDB(absDB)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, absDB, err)
-			}
-			return fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, absDB, err)
+			return err
 		}
-		walBefore, walErr := os.Lstat(walSrc)
-		if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
-			return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, walSrc, walErr)
+		walBefore, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return err
 		}
-		jBefore, jErr := os.Lstat(journalSrc)
-		if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
-			return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, journalSrc, jErr)
+		jBefore, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return err
 		}
 
 		_ = os.Remove(tmpSHM)
 		_ = os.Remove(tmpWAL)
 		_ = os.Remove(tmpJournal)
 
-		if err := copyRegularNoFollow(absDB, tmpDB); err != nil {
+		dbHash, err := copyRegularNoFollowWithHash(absDB, tmpDB)
+		if err != nil {
 			if errors.Is(err, ErrInvalidPath) {
 				return err
 			}
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return fmt.Errorf("%w: copy db %s: %w", ErrInvalidPath, absDB, err)
+			}
 			return fmt.Errorf("%w: copy db for preflight: %w", ErrStorageIO, err)
 		}
-		if walErr == nil && walBefore.Size() > 0 {
-			if err := copyRegularNoFollow(walSrc, tmpWAL); err != nil {
-				if errors.Is(err, os.ErrNotExist) && attempt+1 < 5 {
-					time.Sleep(15 * time.Millisecond)
-					continue
+
+		if preflightAfterMainCopyHook != nil {
+			preflightAfterMainCopyHook(attempt, absDB)
+		}
+
+		copiedWAL := false
+		var walHash [sha256.Size]byte
+		if walBefore != nil && walBefore.Size() > 0 {
+			walHash, err = copyRegularNoFollowWithHash(walSrc, tmpWAL)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if attempt+1 < preflightSnapshotMaxAttempts {
+						time.Sleep(15 * time.Millisecond)
+						continue
+					}
+					return fmt.Errorf("%w: preflight snapshot unstable (wal %s vanished during copy after %d attempts): %v", ErrStorageIO, walSrc, preflightSnapshotMaxAttempts, err)
 				}
 				if errors.Is(err, ErrInvalidPath) {
 					return err
 				}
 				return fmt.Errorf("%w: copy wal for preflight: %w", ErrStorageIO, err)
 			}
+			copiedWAL = true
 		}
-		if jErr == nil && jBefore.Size() > 0 {
-			if err := copyRegularNoFollow(journalSrc, tmpJournal); err != nil {
-				if errors.Is(err, os.ErrNotExist) && attempt+1 < 5 {
-					time.Sleep(15 * time.Millisecond)
-					continue
+
+		copiedJournal := false
+		var jHash [sha256.Size]byte
+		if jBefore != nil && jBefore.Size() > 0 {
+			jHash, err = copyRegularNoFollowWithHash(journalSrc, tmpJournal)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if attempt+1 < preflightSnapshotMaxAttempts {
+						time.Sleep(15 * time.Millisecond)
+						continue
+					}
+					return fmt.Errorf("%w: preflight snapshot unstable (journal %s vanished during copy after %d attempts): %v", ErrStorageIO, journalSrc, preflightSnapshotMaxAttempts, err)
 				}
 				if errors.Is(err, ErrInvalidPath) {
 					return err
 				}
 				return fmt.Errorf("%w: copy journal for preflight: %w", ErrStorageIO, err)
 			}
+			copiedJournal = true
 		}
 
-		dbAfter, err := os.Lstat(absDB)
+		// Verify the source DB and sidecars did NOT change during the copy (both metadata and content).
+		// CRITICAL: NEVER inspect a snapshot whose source mutated during copy — even on the final attempt!
+		// Failing closed with ErrStorageIO on retry exhaustion prevents a torn pre-checkpoint main DB +
+		// post-checkpoint truncated/restarted WAL from omitting an already-committed workspace-resident row.
+		dbAfter, err := lstatRegularDB(absDB)
 		if err != nil {
-			return fmt.Errorf("%w: restat db %s: %w", ErrStorageIO, absDB, err)
+			return err
 		}
-		walAfter, walAfterErr := os.Lstat(walSrc)
-		if walAfterErr != nil && !errors.Is(walAfterErr, os.ErrNotExist) {
-			return fmt.Errorf("%w: restat db sidecar %s: %w", ErrStorageIO, walSrc, walAfterErr)
+		walAfter, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return err
 		}
-		jAfter, jAfterErr := os.Lstat(journalSrc)
-		if jAfterErr != nil && !errors.Is(jAfterErr, os.ErrNotExist) {
-			return fmt.Errorf("%w: restat db sidecar %s: %w", ErrStorageIO, journalSrc, jAfterErr)
-		}
-		if (statChanged(dbBefore, dbAfter) || statChanged(walBefore, walAfter) || statChanged(jBefore, jAfter)) && attempt+1 < 5 {
-			time.Sleep(15 * time.Millisecond)
-			continue
+		jAfter, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return err
 		}
 
-		// Inspect the private disposable copy (allowing SQLite to replay copied -wal/-journal inside tmpDir
-		// without ever touching the source directory!).
+		snapshotChanged := statChanged(dbBefore, dbAfter) || statChanged(walBefore, walAfter) || statChanged(jBefore, jAfter)
+		if !snapshotChanged {
+			// Also verify content digests so same-size in-place updates (e.g., wal_checkpoint(RESTART)
+			// within a single coarse filesystem mtime tick) cannot slip past statChanged.
+			dbHashAfter, hErr := hashRegularNoFollow(absDB)
+			if hErr != nil {
+				if errors.Is(hErr, ErrInvalidPath) {
+					return hErr
+				}
+				if errors.Is(hErr, os.ErrNotExist) || errors.Is(hErr, syscall.ENOTDIR) {
+					return fmt.Errorf("%w: verify db digest %s: %w", ErrInvalidPath, absDB, hErr)
+				}
+				return fmt.Errorf("%w: verify db digest for preflight: %w", ErrStorageIO, hErr)
+			}
+			if dbHashAfter != dbHash {
+				snapshotChanged = true
+			}
+		}
+		if !snapshotChanged && copiedWAL {
+			walHashAfter, hErr := hashRegularNoFollow(walSrc)
+			if hErr != nil {
+				if errors.Is(hErr, os.ErrNotExist) {
+					snapshotChanged = true
+				} else if errors.Is(hErr, ErrInvalidPath) {
+					return hErr
+				} else {
+					return fmt.Errorf("%w: verify wal digest for preflight: %w", ErrStorageIO, hErr)
+				}
+			} else if walHashAfter != walHash {
+				snapshotChanged = true
+			}
+		}
+		if !snapshotChanged && copiedJournal {
+			jHashAfter, hErr := hashRegularNoFollow(journalSrc)
+			if hErr != nil {
+				if errors.Is(hErr, os.ErrNotExist) {
+					snapshotChanged = true
+				} else if errors.Is(hErr, ErrInvalidPath) {
+					return hErr
+				} else {
+					return fmt.Errorf("%w: verify journal digest for preflight: %w", ErrStorageIO, hErr)
+				}
+			} else if jHashAfter != jHash {
+				snapshotChanged = true
+			}
+		}
+
+		if snapshotChanged {
+			if attempt+1 < preflightSnapshotMaxAttempts {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
+			return fmt.Errorf("%w: preflight snapshot unstable (db or sidecar changed concurrently on all %d attempts)", ErrStorageIO, preflightSnapshotMaxAttempts)
+		}
+
+		// Inspect the verified-consistent private disposable copy (allowing SQLite to replay copied
+		// -wal/-journal inside tmpDir without ever touching the source directory!).
 		inspectErr := inspectSQLiteWorkspacesDSN(sqliteSnapshotInspectDSN(tmpDB), absDB, goalID, false)
 		if inspectErr == nil || errors.Is(inspectErr, ErrInvalidPath) || errors.Is(inspectErr, ErrNotFound) {
 			return inspectErr
 		}
 		lastErr = inspectErr
-		if attempt+1 < 5 {
-			// Re-check whether the source changed concurrently (e.g., checkpoint raced our copy).
-			if dbNow, e1 := os.Lstat(absDB); e1 == nil {
-				walNow, _ := os.Lstat(walSrc)
-				if statChanged(dbAfter, dbNow) || statChanged(walAfter, walNow) {
-					time.Sleep(15 * time.Millisecond)
-					continue
-				}
+		if attempt+1 < preflightSnapshotMaxAttempts {
+			// Re-check whether the source changed concurrently (propagating any non-ENOENT stat errors).
+			dbNow, e1 := lstatRegularDB(absDB)
+			if e1 != nil {
+				return e1
+			}
+			walNow, e2 := lstatOptionalSidecar(walSrc)
+			if e2 != nil {
+				return e2
+			}
+			jNow, e3 := lstatOptionalSidecar(journalSrc)
+			if e3 != nil {
+				return e3
+			}
+			if statChanged(dbAfter, dbNow) || statChanged(walAfter, walNow) || statChanged(jAfter, jNow) {
+				time.Sleep(15 * time.Millisecond)
+				continue
 			}
 		}
 		return lastErr
 	}
-	return lastErr
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("%w: preflight snapshot exhausted %d attempts", ErrStorageIO, preflightSnapshotMaxAttempts)
 }
 
 // InspectExistingDBWorkspacesReadOnly inspects an already-validated disk ledger with ZERO
@@ -770,35 +974,59 @@ func InspectExistingDBWorkspacesReadOnly(absDB, goalID string) error {
 	walSrc := absDB + "-wal"
 	journalSrc := absDB + "-journal"
 
-	walInfo, walErr := os.Lstat(walSrc)
-	if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
-		return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, walSrc, walErr)
+	dbBefore, err := lstatRegularDB(absDB)
+	if err != nil {
+		return err
 	}
-	if walErr == nil && (walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular()) {
-		return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, walSrc)
+	walInfo, err := lstatOptionalSidecar(walSrc)
+	if err != nil {
+		return err
 	}
-	jInfo, jErr := os.Lstat(journalSrc)
-	if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
-		return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, journalSrc, jErr)
-	}
-	if jErr == nil && (jInfo.Mode()&os.ModeSymlink != 0 || !jInfo.Mode().IsRegular()) {
-		return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, journalSrc)
+	jInfo, err := lstatOptionalSidecar(journalSrc)
+	if err != nil {
+		return err
 	}
 
-	hasWAL := walErr == nil && walInfo.Size() > 0
-	hasJournal := jErr == nil && jInfo.Size() > 0
+	hasWAL := walInfo != nil && walInfo.Size() > 0
+	hasJournal := jInfo != nil && jInfo.Size() > 0
 	if !hasWAL && !hasJournal {
+		hdrBefore, err := readDBHeaderNoFollow(absDB)
+		if err != nil {
+			return err
+		}
 		// No uncheckpointed WAL or hot journal exists: immutable=1 reads the main DB file directly
 		// with zero locks and zero -wal/-shm creation in the target directory.
-		err := inspectSQLiteWorkspacesDSN(sqliteReadOnlyDSN(absDB), absDB, goalID, true)
-		// Re-check whether a concurrent writer populated -wal or -journal during our immutable read.
-		if postWAL, pErr := os.Lstat(walSrc); pErr == nil && postWAL.Size() > 0 {
+		readErr := inspectSQLiteWorkspacesDSN(sqliteReadOnlyDSN(absDB), absDB, goalID, true)
+
+		// Re-check DB and sidecars AFTER the unlocked immutable read. Every non-ENOENT stat error
+		// (including EIO/EACCES) MUST propagate as ErrStorageIO instead of returning success.
+		dbAfter, err := lstatRegularDB(absDB)
+		if err != nil {
+			return err
+		}
+		postWAL, err := lstatOptionalSidecar(walSrc)
+		if err != nil {
+			return err
+		}
+		postJ, err := lstatOptionalSidecar(journalSrc)
+		if err != nil {
+			return err
+		}
+		hdrAfter, err := readDBHeaderNoFollow(absDB)
+		if err != nil {
+			return err
+		}
+
+		changed := statChanged(dbBefore, dbAfter) ||
+			statChanged(walInfo, postWAL) ||
+			statChanged(jInfo, postJ) ||
+			!bytes.Equal(hdrBefore, hdrAfter) ||
+			(postWAL != nil && postWAL.Size() > 0) ||
+			(postJ != nil && postJ.Size() > 0)
+		if changed {
 			return inspectExistingDBViaTempSnapshot(absDB, goalID)
 		}
-		if postJ, pErr := os.Lstat(journalSrc); pErr == nil && postJ.Size() > 0 {
-			return inspectExistingDBViaTempSnapshot(absDB, goalID)
-		}
-		return err
+		return readErr
 	}
 
 	// Non-empty -wal or -journal exists: inspect via a private 0700 temp snapshot copy so SQLite
@@ -887,10 +1115,20 @@ func Open(dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("create db file: %w", openErr)
 		}
 
-		_, walStatErr := os.Lstat(path + "-wal")
-		walPreExisted = walStatErr == nil
-		_, shmStatErr := os.Lstat(path + "-shm")
-		shmPreExisted = shmStatErr == nil
+		if _, walStatErr := os.Lstat(path + "-wal"); walStatErr == nil {
+			walPreExisted = true
+		} else if errors.Is(walStatErr, os.ErrNotExist) {
+			walPreExisted = false
+		} else {
+			return nil, fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, path+"-wal", walStatErr)
+		}
+		if _, shmStatErr := os.Lstat(path + "-shm"); shmStatErr == nil {
+			shmPreExisted = true
+		} else if errors.Is(shmStatErr, os.ErrNotExist) {
+			shmPreExisted = false
+		} else {
+			return nil, fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, path+"-shm", shmStatErr)
+		}
 	}
 
 	return openSQLite(path, isMem, true, walPreExisted, shmPreExisted)

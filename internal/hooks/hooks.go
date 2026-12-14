@@ -209,7 +209,7 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 
 	validDB, err := store.ValidateDBPath(auth.dbPath, true)
 	if err != nil {
-		if errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, store.ErrStorageIO) && (errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist)) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("validate ledger %s: %w", auth.dbPath, err)
@@ -221,7 +221,7 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 
 	st, err := store.OpenExisting(validDB)
 	if err != nil {
-		if errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, store.ErrStorageIO) && (errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist)) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("open ledger %s: %w", validDB, err)
