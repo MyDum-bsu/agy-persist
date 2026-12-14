@@ -77,6 +77,72 @@ func ProcessIdentityAlive(pid int, expectedStartTicks string) bool {
 	return err == nil && info.startTicks == expectedStartTicks
 }
 
+const (
+	darwinStatZombie int8  = 5          // SZOMB from <sys/proc.h>
+	darwinFlagWExit  int32 = 0x00002000 // P_WEXIT from <sys/proc.h>
+)
+
+// darwinProcessGroupAlive returns true if any NON-ZOMBIE process exists in process group pgid.
+// On Darwin XNU, kill(-pgid, SIGTERM/SIGKILL) returns EPERM when the sole remaining member(s)
+// of pgid are already exiting (P_WEXIT) or un-reaped zombies (SZOMB) waiting on Wait().
+func darwinProcessGroupAlive(pgid int) bool {
+	if pgid <= 1 {
+		return false
+	}
+	if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		return false
+	}
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
+	if err != nil {
+		if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
+			return false
+		}
+		return !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
+	}
+	for i := range procs {
+		if procs[i].Proc.P_stat != darwinStatZombie {
+			return true
+		}
+	}
+	return false
+}
+
+// darwinConfirmGoneAfterEPERM confirms whether an EPERM from kill(-pgid, sig) was caused by
+// XNU signaling a zombie/exiting process group rather than a genuine live foreign process.
+func darwinConfirmGoneAfterEPERM(pgid int) bool {
+	if !darwinProcessGroupAlive(pgid) {
+		return true
+	}
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		procs, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
+		if err != nil {
+			if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+				return true
+			}
+			return false
+		}
+		if len(procs) == 0 {
+			return true
+		}
+		allDeadOrExiting := true
+		for i := range procs {
+			if procs[i].Proc.P_stat != darwinStatZombie && (procs[i].Proc.P_flag&darwinFlagWExit) == 0 {
+				allDeadOrExiting = false
+				break
+			}
+		}
+		if !allDeadOrExiting {
+			return false
+		}
+		if !darwinProcessGroupAlive(pgid) {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return !darwinProcessGroupAlive(pgid)
+}
+
 // ProcessGroupAlive returns true if any process exists in -pgid (kill(-pgid, 0) != ESRCH).
 func ProcessGroupAlive(pgid int) bool {
 	if pgid <= 1 {
@@ -180,8 +246,11 @@ func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.
 		grace = 800 * time.Millisecond
 	}
 
+	if !darwinProcessGroupAlive(pgid) {
+		return true, nil
+	}
 	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && darwinConfirmGoneAfterEPERM(pgid)) {
 			return true, nil
 		}
 		return false, fmt.Errorf("SIGTERM process group %d: %w", pgid, err)
@@ -189,28 +258,30 @@ func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.
 
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		if !darwinProcessGroupAlive(pgid) {
 			return true, nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.EPERM) && darwinConfirmGoneAfterEPERM(pgid) {
+			return true, nil
+		}
 		return true, fmt.Errorf("SIGKILL process group %d: %w", pgid, err)
 	}
 
 	killDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killDeadline) {
-		err := syscall.Kill(-pgid, 0)
-		if errors.Is(err, syscall.ESRCH) {
+		if !darwinProcessGroupAlive(pgid) {
 			return true, nil
 		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
-		return true, fmt.Errorf("process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, err)
+	if darwinProcessGroupAlive(pgid) {
+		return true, fmt.Errorf("process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, syscall.Kill(-pgid, 0))
 	}
 	return true, nil
 }
@@ -228,19 +299,25 @@ func ForceTerminateProcessGroup(pid, pgid int, expectedStartTicks string) (bool,
 	if !owned {
 		return false, fmt.Errorf("%w: process group %d ownership could not be confirmed", ErrUnresolvedProcessOwnership, pgid)
 	}
+	if !darwinProcessGroupAlive(pgid) {
+		return true, nil
+	}
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.EPERM) && darwinConfirmGoneAfterEPERM(pgid) {
+			return true, nil
+		}
 		return false, fmt.Errorf("SIGKILL process group %d: %w", pgid, err)
 	}
 	killDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killDeadline) {
-		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		if !darwinProcessGroupAlive(pgid) {
 			return true, nil
 		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
-		return true, fmt.Errorf("process group %d did not terminate after SIGKILL (kill -0: %v)", pgid, err)
+	if darwinProcessGroupAlive(pgid) {
+		return true, fmt.Errorf("process group %d did not terminate after SIGKILL (kill -0: %v)", pgid, syscall.Kill(-pgid, 0))
 	}
 	return true, nil
 }
@@ -251,38 +328,41 @@ func TerminateOwnedProcessGroup(pgid int, grace time.Duration) error {
 	if pgid <= 1 || pgid == os.Getpid() || pgid == syscall.Getpgrp() {
 		return nil
 	}
-	if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+	if !darwinProcessGroupAlive(pgid) {
 		return nil
 	}
 	if grace <= 0 {
 		grace = 800 * time.Millisecond
 	}
 	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && darwinConfirmGoneAfterEPERM(pgid)) {
 			return nil
 		}
 		return fmt.Errorf("SIGTERM owned process group %d: %w", pgid, err)
 	}
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		if !darwinProcessGroupAlive(pgid) {
 			return nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.EPERM) && darwinConfirmGoneAfterEPERM(pgid) {
+			return nil
+		}
 		return fmt.Errorf("SIGKILL owned process group %d: %w", pgid, err)
 	}
 	killDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(killDeadline) {
-		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		if !darwinProcessGroupAlive(pgid) {
 			return nil
 		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
-		return fmt.Errorf("owned process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, err)
+	if darwinProcessGroupAlive(pgid) {
+		return fmt.Errorf("owned process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, syscall.Kill(-pgid, 0))
 	}
 	return nil
 }

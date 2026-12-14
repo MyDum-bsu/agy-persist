@@ -435,11 +435,14 @@ func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
 			return TruncateSanitized(base, maxDisplayPathRunes)
 		}
 	}
-	// On Windows, filepath.IsAbs("/tmp/...") is false; also support POSIX-rooted paths lexically.
-	if isPosixAbsPath(p) {
-		posixP := path.Clean(p)
-		if isPosixAbsPath(o.cwd) {
-			posixCwd := path.Clean(o.cwd)
+	// On Windows, filepath.IsAbs("/tmp/...") is false and filepath.Clean turns "/" into "\";
+	// also support POSIX-rooted paths lexically via forward-slash normalization.
+	slashP := filepath.ToSlash(p)
+	if isPosixAbsPath(slashP) {
+		posixP := path.Clean(slashP)
+		slashCwd := filepath.ToSlash(o.cwd)
+		if isPosixAbsPath(slashCwd) {
+			posixCwd := path.Clean(slashCwd)
 			if posixP == posixCwd {
 				return "."
 			}
