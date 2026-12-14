@@ -66,6 +66,7 @@ type StreamSummary struct {
 	NumTurns        int
 	DurationSeconds float64
 	Usage           store.TokenUsage
+	EffectiveTokens int64
 	SawResult       bool
 	MaxStepIndex    int
 	OversizedLines  int
@@ -124,12 +125,9 @@ func mergeUsage(prev, next store.TokenUsage) store.TokenUsage {
 	}
 }
 
-// EffectiveTokenCount returns reported TotalTokens when present, otherwise uncached Input+Output+Thinking.
+// EffectiveTokenCount returns max(reported TotalTokens, uncached Input+Output+Thinking).
 func EffectiveTokenCount(u store.TokenUsage) int64 {
-	if u.TotalTokens > 0 {
-		return u.TotalTokens
-	}
-	return u.InputTokens + u.OutputTokens + u.ThinkingTokens
+	return store.EffectiveTokenCount(u)
 }
 
 // ParseStream reads NDJSON lines from r using a bounded bufio.Reader (draining >4 MiB lines without
@@ -141,8 +139,9 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 	stepUsages := make(map[int]store.TokenUsage)
 	stepDurations := make(map[int]float64)
 
-	sumSteps := func() (store.TokenUsage, float64) {
+	sumSteps := func() (store.TokenUsage, int64, float64) {
 		var u store.TokenUsage
+		var eff int64
 		var d float64
 		for _, su := range stepUsages {
 			u.InputTokens += su.InputTokens
@@ -150,11 +149,15 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 			u.ThinkingTokens += su.ThinkingTokens
 			u.CacheReadTokens += su.CacheReadTokens
 			u.TotalTokens += su.TotalTokens
+			eff += EffectiveTokenCount(su)
 		}
 		for _, sd := range stepDurations {
 			d += sd
 		}
-		return u, d
+		if agg := EffectiveTokenCount(u); agg > eff {
+			eff = agg
+		}
+		return u, eff, d
 	}
 
 	processLine := func(raw []byte) {
@@ -192,8 +195,9 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 					stepDurations[su.StepIndex] = su.DurationSeconds
 				}
 				if updated {
-					streamedUsage, streamedDur := sumSteps()
+					streamedUsage, streamedEff, streamedDur := sumSteps()
 					summary.Usage = mergeUsage(summary.Usage, streamedUsage)
+					summary.EffectiveTokens = maxInt64(summary.EffectiveTokens, maxInt64(streamedEff, EffectiveTokenCount(summary.Usage)))
 					if streamedDur > summary.DurationSeconds {
 						summary.DurationSeconds = streamedDur
 					}
@@ -216,7 +220,7 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 				if res.NumTurns > summary.NumTurns {
 					summary.NumTurns = res.NumTurns
 				}
-				streamedUsage, streamedDur := sumSteps()
+				streamedUsage, streamedEff, streamedDur := sumSteps()
 				if res.DurationSeconds > summary.DurationSeconds {
 					summary.DurationSeconds = res.DurationSeconds
 				} else if summary.DurationSeconds == 0 && streamedDur > 0 {
@@ -230,6 +234,8 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 				} else {
 					summary.Usage = baseUsage
 				}
+				resEff := EffectiveTokenCount(res.Usage)
+				summary.EffectiveTokens = maxInt64(summary.EffectiveTokens, maxInt64(streamedEff, maxInt64(resEff, EffectiveTokenCount(summary.Usage))))
 				updated = true
 			}
 		}
@@ -261,8 +267,8 @@ func hasUsage(u store.TokenUsage) bool {
 
 var (
 	osQuotaErrorRE  = regexp.MustCompile(`(?i)(?:\b(?:disk|file\s*system|filesystem|fs|inode|storage|volume|block|user|group)\s+quota\b|\bedquot\b)`)
-	http429RE       = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit|quota|error)\b|^\s*429\s*$)`)
-	providerQuotaRE = regexp.MustCompile(`(?i)(?:\bresource[\s_-]?exhausted\b|\brate[\s_-]?limit(?:ed|s|ing)?\b|\bquota[\s_-]?exceeded\b|\btoo\s+many\s+requests\b|\busage[\s_-]?limit(?:ed)?\b|\b(?:api|model|token|request|billing|daily|minute)\s+quota\b)`)
+	http429RE       = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit(?:ed)?|quota|error)\b|^\s*429\s*$)`)
+	providerQuotaRE = regexp.MustCompile(`(?i)(?:\bresource[\s_-]?exhausted\b|\btoo\s+many\s+requests\b|\brate[\s_-]?limited\b|\brate[\s_-]?limits?\s+(?:exceeded|reached|hit|exhausted|triggered|throttl(?:ed|ing))\b|\b(?:exceeded|reached|hit)\s+(?:the\s+)?(?:api\s+|model\s+|request\s+)?rate[\s_-]?limits?\b|\b(?:(?:api|model|token|request|billing|daily|minute)\s+)?quota\s+(?:exceeded|exhausted|reached|hit|depleted)\b|\bquota[\s_-]?(?:exceeded|exhausted)\b|\busage[\s_-]?limited\b|\busage[\s_-]?limits?\s+(?:exceeded|reached|hit|exhausted)\b|\b(?:exceeded|reached|hit)\s+(?:the\s+)?usage[\s_-]?limits?\b)`)
 )
 
 // IsQuotaError returns true when stream result error or stderr indicates genuine provider

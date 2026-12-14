@@ -55,7 +55,7 @@ description: >-
 
 ## Operational Notes
 
-- **Zero overhead outside goals:** Hooks inspect ONLY supervisor-supplied environment variables (`AGY_PERSIST_GOAL_ID`, `AGY_PERSIST_TOKEN`, `AGY_PERSIST_GEN`, `AGY_PERSIST_WAVE`) **before reading stdin**, and NEVER read pointer files from the target workspace. When unset, all three hooks exit `0` with `{}` in under 5 ms without reading stdin or opening SQLite.
+- **Zero overhead outside goals:** Hooks inspect ONLY supervisor-supplied environment variables (`AGY_PERSIST_GOAL_ID`, `AGY_PERSIST_TOKEN`, `AGY_PERSIST_GEN`, `AGY_PERSIST_WAVE`) **before reading stdin**, and NEVER read pointer files from the target workspace. When unset, all three hooks perform a sub-millisecond in-process check without reading stdin or opening SQLite, emitting `{}` and exiting `0` (measured `~3-4 ms` median end-to-end subprocess startup + IPC even on 1 MiB stdin; actual wall time depends on OS scheduling).
 - **Explicit permission opt-in:** `--yolo` defaults to `false`. Pass `--yolo` explicitly when unattended execution requires `--dangerously-skip-permissions`.
 - **Fail-closed atomic completion:** Passing `Stop` hook checks are provisional only. The outer supervisor always executes fresh post-verify rooted deliverable checks and commits wave + goal `complete` atomically in SQLite.
 - **Supported Gemini models:** Use `gemini-4-neon` (frontier default) or `gemini-4-carbon` (fast). Retired models are rejected.

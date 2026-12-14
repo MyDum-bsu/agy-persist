@@ -1,13 +1,19 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestOpenPragmasAndPermissions(t *testing.T) {
@@ -541,5 +547,484 @@ func TestP1SQLiteContentionImmediateAndStopDedup(t *testing.T) {
 	wFinal, _ := s1.GetWave(g.ID, w.WaveNum)
 	if wFinal.HookContinuations != 2 {
 		t.Fatalf("expected final hook_continuations == 2 (never exceeding cap), got %d", wFinal.HookContinuations)
+	}
+}
+
+func TestR2TrustBoundaryAbsoluteStateAndPrivatePermissions(t *testing.T) {
+	cwd := t.TempDir()
+
+	// 1. With HOME, XDG_STATE_HOME, and AGY_PERSIST_DB unset, fail closed and NEVER create .agy-persist-state in cwd.
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("AGY_PERSIST_DB", "")
+	if _, err := ResolveStateDir(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath from ResolveStateDir when env unset, got %v", err)
+	}
+	if _, err := DefaultDBPath(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath from DefaultDBPath when env unset, got %v", err)
+	}
+	if _, err := Open(""); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath from Open(\"\") when env unset, got %v", err)
+	}
+	if _, err := AcquireWorkspaceLock(cwd); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath from AcquireWorkspaceLock when env unset, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, ".agy-persist-state")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .agy-persist-state directory in cwd")
+	}
+
+	// 2. Relative XDG_STATE_HOME, HOME, and AGY_PERSIST_DB MUST be rejected.
+	t.Setenv("XDG_STATE_HOME", "relative/state")
+	if _, err := ResolveStateDir(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected relative XDG_STATE_HOME rejected, got %v", err)
+	}
+	if _, err := AcquireWorkspaceLock(cwd); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected AcquireWorkspaceLock to reject relative XDG_STATE_HOME, got %v", err)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("HOME", "relative/home")
+	if _, err := ResolveStateDir(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected relative HOME rejected, got %v", err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AGY_PERSIST_DB", "relative/ledger.db")
+	if _, err := DefaultDBPath(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected relative AGY_PERSIST_DB rejected, got %v", err)
+	}
+	if _, err := ValidateDBPath("relative/ledger.db", false); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ValidateDBPath to reject relative path, got %v", err)
+	}
+
+	// 3. Locks directory inside workspace cwd MUST be rejected.
+	t.Setenv("AGY_PERSIST_DB", "")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(cwd, "nested-state"))
+	if _, err := AcquireWorkspaceLock(cwd); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected AcquireWorkspaceLock inside cwd to be rejected, got %v", err)
+	}
+
+	// 4. Default state directory with group/world access (0755) MUST be rejected.
+	xdgRoot := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", xdgRoot)
+	defaultState := filepath.Join(xdgRoot, "agy-persist")
+	if err := os.MkdirAll(defaultState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(defaultState, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(""); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected Open(\"\") to reject 0755 default state dir, got %v", err)
+	}
+
+	// 5. DB file with group- or world-readable permissions (0644/0640/0604) in a 0755 custom dir
+	// MUST be rejected by ValidateDBPath / OpenExisting, while 0600 in 0755 custom parent is accepted.
+	customParent := filepath.Join(t.TempDir(), "custom-0755")
+	if err := os.MkdirAll(customParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(customParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customDB := filepath.Join(customParent, "ledger.db")
+	st, err := Open(customDB)
+	if err != nil {
+		t.Fatalf("Open custom db: %v", err)
+	}
+	st.Close()
+	if _, err := ValidateDBPath(customDB, true); err != nil {
+		t.Fatalf("expected 0600 DB in 0755 custom parent to pass ValidateDBPath, got %v", err)
+	}
+	for _, badMode := range []os.FileMode{0o644, 0o640, 0o604, 0o660} {
+		if err := os.Chmod(customDB, badMode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenExisting(customDB); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected OpenExisting to reject %04o DB file, got %v", badMode, err)
+		}
+	}
+	if err := os.Chmod(customDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Group/world-readable -wal sidecar must also be rejected.
+	walPath := customDB + "-wal"
+	if err := os.WriteFile(walPath, []byte("wal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(walPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenExisting(customDB); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected OpenExisting to reject 0644 -wal sidecar, got %v", err)
+	}
+}
+
+func TestR2LegacyV1MigrationResumeValidationAndYoloConsent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "legacy_v1.db")
+	if err := CreateMissingDirs0700(filepath.Dir(dbPath)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a genuine schema v1 database directly with legacy gateless and legacy yolo=1 rows.
+	rawDB, err := sql.Open("sqlite", sqliteDSN(dbPath, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(migrations[0].sql); err != nil {
+		t.Fatal(err)
+	}
+	now := nowUTC()
+	if _, err := rawDB.Exec(`INSERT INTO schema_migrations(version, name, applied_at) VALUES(1, 'init_goals_waves_events', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	// Legacy gateless goal
+	if _, err := rawDB.Exec(`
+		INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, status, created_at, updated_at)
+		VALUES('v1-nogate', 'legacy no gate', ?, '', '[]', 0, 'paused', ?, ?)
+	`, cwd, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy yolo=1 goal with valid verify_cmd
+	if _, err := rawDB.Exec(`
+		INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, status, created_at, updated_at)
+		VALUES('v1-yolo-yes', 'legacy yolo 1', ?, 'true', '[]', 1, 'paused', ?, ?)
+	`, cwd, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`
+		INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, status, created_at, updated_at)
+		VALUES('v1-yolo-disable', 'legacy yolo disable', ?, 'true', '[]', 1, 'paused', ?, ?)
+	`, cwd, now, now); err != nil {
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// Open migrates v1 -> v3 cleanly.
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating v1 DB: %v", err)
+	}
+	defer s.Close()
+
+	// 1. Legacy gateless goal MUST be rejected before PrepareResume mutates anything.
+	if _, _, err := s.PrepareResume("v1-nogate", ResumeOverrides{}); err == nil {
+		t.Fatalf("expected PrepareResume to reject legacy v1 gateless goal")
+	}
+
+	// 2. Legacy yolo=1 goal migrated with yolo_explicit=0 MUST require explicit Yolo consent on resume.
+	gLegacy, err := s.GetGoal("v1-yolo-yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gLegacy.Yolo || gLegacy.YoloExplicit {
+		t.Fatalf("expected migrated legacy yolo=true with yolo_explicit=false, got %+v", gLegacy)
+	}
+	if _, _, err := s.PrepareResume("v1-yolo-yes", ResumeOverrides{}); err == nil {
+		t.Fatalf("expected PrepareResume to reject ambiguous legacy yolo=1 without explicit --yolo")
+	}
+
+	// 3. Explicit --yolo confirms consent and persists yolo_explicit=true.
+	yes := true
+	resumedYes, _, err := s.PrepareResume("v1-yolo-yes", ResumeOverrides{Yolo: &yes})
+	if err != nil {
+		t.Fatalf("PrepareResume with explicit yolo=true failed: %v", err)
+	}
+	if !resumedYes.Yolo || !resumedYes.YoloExplicit {
+		t.Fatalf("expected yolo=true and yolo_explicit=true after confirmation, got %+v", resumedYes)
+	}
+
+	// 4. Explicit --yolo=false disables legacy yolo safely.
+	no := false
+	resumedNo, _, err := s.PrepareResume("v1-yolo-disable", ResumeOverrides{Yolo: &no})
+	if err != nil {
+		t.Fatalf("PrepareResume with explicit yolo=false failed: %v", err)
+	}
+	if resumedNo.Yolo || resumedNo.YoloExplicit {
+		t.Fatalf("expected yolo=false and yolo_explicit=false after disabling, got %+v", resumedNo)
+	}
+}
+
+func TestR2FullActiveTupleFencingSameGenerationWaveNvsNPlus1(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state", "fence.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	g, err := s.CreateGoal(CreateGoalParams{Objective: "fencing", Cwd: t.TempDir(), VerifyCmd: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishWave(g.ID, w1.WaveNum, gen, WaveRotated, "wave_rotation", "NO_TOOL_CALL", "", false, 1.0); err != nil {
+		t.Fatal(err)
+	}
+	w2, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale Wave 1 hook in the SAME generation MUST fail both CancelGoalFromHook and RecordToolMask!
+	if transitioned, err := s.CancelGoalFromHook(g.ID, w1.WaveNum, gen, "stale cancel", 1); !errors.Is(err, ErrStaleGeneration) || transitioned {
+		t.Fatalf("expected ErrStaleGeneration for stale wave 1 CancelGoalFromHook, got transitioned=%v err=%v", transitioned, err)
+	}
+	if err := s.RecordToolMask(g.ID, w1.WaveNum, gen, 2048, "run_command", "/tmp/x.log"); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("expected ErrStaleGeneration for stale wave 1 RecordToolMask, got %v", err)
+	}
+
+	gMid, _ := s.GetGoal(g.ID)
+	if gMid.Status != StatusActive || gMid.MaskedToolOutputs != 0 {
+		t.Fatalf("stale wave 1 hook mutated active wave 2 goal: status=%s masked=%d", gMid.Status, gMid.MaskedToolOutputs)
+	}
+
+	// Active Wave 2 hook succeeds cleanly.
+	if err := s.RecordToolMask(g.ID, w2.WaveNum, gen, 1024, "run_command", "/tmp/y.log"); err != nil {
+		t.Fatalf("active wave 2 RecordToolMask failed: %v", err)
+	}
+	if transitioned, err := s.CancelGoalFromHook(g.ID, w2.WaveNum, gen, "real cancel", 1); err != nil || !transitioned {
+		t.Fatalf("active wave 2 CancelGoalFromHook failed: transitioned=%v err=%v", transitioned, err)
+	}
+}
+
+func TestR2ProcessGroupLeaderExitsOnTermDescendantsEscalatedToKill(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state", "pgid.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	g, err := s.CreateGoal(CreateGoalParams{Objective: "descendant kill", Cwd: t.TempDir(), VerifyCmd: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Spawn a process group where the leader exits immediately on SIGTERM, while its child traps/ignores SIGTERM!
+	descPIDFile := filepath.Join(t.TempDir(), "desc.pid")
+	cmd := exec.Command("sh", "-c", fmt.Sprintf(`
+		(trap '' TERM; echo $$ > %q; sleep 30) &
+		trap 'exit 0' TERM
+		sleep 30 &
+		wait
+	`, descPIDFile))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	leaderPID := cmd.Process.Pid
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	defer func() { _ = syscall.Kill(-leaderPID, syscall.SIGKILL) }()
+
+	// Wait for descendant to arm its SIGTERM trap and write its PID.
+	var descPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(descPIDFile); err == nil {
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &descPID); err == nil && descPID > 1 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if descPID <= 1 {
+		t.Fatalf("descendant did not start")
+	}
+
+	// Record as outer verify process group to exercise BOTH verify_pgid recovery and SIGKILL escalation!
+	if err := s.SetWaveVerifyProcess(g.ID, w.WaveNum, gen, leaderPID, leaderPID, ProcessStartTicks(leaderPID)); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := s.RecoverOrphanedWaves(g.ID)
+	if err != nil {
+		t.Fatalf("RecoverOrphanedWaves failed: %v", err)
+	}
+	if recovered != 1 {
+		t.Fatalf("expected 1 recovered wave, got %d", recovered)
+	}
+	<-doneCh
+
+	// Verify BOTH the process group and the SIGTERM-ignoring descendant are completely dead (ESRCH)!
+	if ProcessGroupAlive(leaderPID) {
+		t.Fatalf("process group %d still alive after RecoverOrphanedWaves!", leaderPID)
+	}
+	if err := syscall.Kill(descPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("SIGTERM-ignoring descendant %d survived escalation (kill 0 err=%v)!", descPID, err)
+	}
+}
+
+func TestR2PrepareResumeCASDoesNotOverwriteConcurrentPauseOrCancel(t *testing.T) {
+	for _, action := range []string{"pause", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "state", "cas.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			g, err := s.CreateGoal(CreateGoalParams{Objective: "cas resume", Cwd: t.TempDir(), VerifyCmd: "true"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := s.StartWave(g.ID, gen)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Spawn an orphan that traps SIGTERM so RecoverOrphanedWaves holds open an ~800ms window
+			// during which a concurrent pause/cancel commits in SQLite!
+			readyFile := filepath.Join(t.TempDir(), "orphan.ready")
+			cmd := exec.Command("sh", "-c", fmt.Sprintf("trap '' TERM; touch %q; sleep 30", readyFile))
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pid := cmd.Process.Pid
+			go func() { _ = cmd.Wait() }()
+			defer func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }()
+
+			for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
+				if _, err := os.Stat(readyFile); err == nil {
+					break
+				}
+			}
+			if err := s.SetWaveProcess(g.ID, w.WaveNum, gen, pid, pid, ProcessStartTicks(pid)); err != nil {
+				t.Fatal(err)
+			}
+
+			resumeErrCh := make(chan error, 1)
+			go func() {
+				_, _, err := s.PrepareResume(g.ID, ResumeOverrides{})
+				resumeErrCh <- err
+			}()
+
+			// Wait briefly for PrepareResume to enter RecoverOrphanedWaves, then commit pause/cancel concurrently.
+			time.Sleep(120 * time.Millisecond)
+			if action == "pause" {
+				if _, err := s.PauseGoal(g.ID); err != nil {
+					t.Fatalf("concurrent PauseGoal: %v", err)
+				}
+			} else {
+				if _, err := s.CancelGoal(g.ID); err != nil {
+					t.Fatalf("concurrent CancelGoal: %v", err)
+				}
+			}
+
+			resumeErr := <-resumeErrCh
+			if resumeErr == nil {
+				t.Fatalf("expected PrepareResume CAS to fail when %s committed concurrently during orphan cleanup", action)
+			}
+			after, err := s.GetGoal(g.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := StatusPaused
+			if action == "cancel" {
+				want = StatusCanceled
+			}
+			if after.Status != want {
+				t.Fatalf("PrepareResume overwrote concurrent %s: got status %q, want %q", action, after.Status, want)
+			}
+		})
+	}
+}
+
+func TestR2DeadlineAwareWriteTxDoesNotStallUnderBusyLock(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state", "busy_ctx.db")
+	s1, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+
+	g, err := s1.CreateGoal(CreateGoalParams{Objective: "ctx busy", Cwd: t.TempDir(), VerifyCmd: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s1.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s1.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Acquire an exclusive SQLite write lock from a second connection.
+	locker, err := sql.Open("sqlite", sqliteDSN(dbPath, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+	lockConn, err := locker.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockConn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Deadline-bounded write MUST fail promptly (~300ms), NEVER stall 6x5s!
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel1()
+	start := time.Now()
+	err = s1.UpdateWaveUsageContext(ctx1, g.ID, w.WaveNum, gen, TokenUsage{InputTokens: 50}, 50, 1, 0.5)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected busy/deadline error while exclusive lock held")
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("deadline-aware write stalled too long: %s", elapsed)
+	}
+
+	// 2. Cancelled context MUST also abort promptly.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel2()
+	}()
+	start2 := time.Now()
+	err2 := s1.SetWaveConversationIDContext(ctx2, g.ID, w.WaveNum, gen, "conv-cancel")
+	elapsed2 := time.Since(start2)
+	if !errors.Is(err2, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err2)
+	}
+	if elapsed2 > 1500*time.Millisecond {
+		t.Fatalf("cancel-aware write stalled too long: %s", elapsed2)
+	}
+
+	// Release lock and verify normal write succeeds cleanly (connection pool & busy_timeout restored).
+	_, _ = lockConn.ExecContext(context.Background(), "COMMIT")
+	_ = lockConn.Close()
+	if err := s1.UpdateWaveUsageContext(context.Background(), g.ID, w.WaveNum, gen, TokenUsage{InputTokens: 70}, 70, 1, 1.0); err != nil {
+		t.Fatalf("post-unlock write failed: %v", err)
+	}
+	got, _ := s1.GetGoal(g.ID)
+	if got.InputTokens != 70 || got.TotalTokens != 0 || got.EffectiveTokens != 70 {
+		t.Fatalf("unexpected token accounting after recovery: input=%d total=%d effective=%d", got.InputTokens, got.TotalTokens, got.EffectiveTokens)
 	}
 }

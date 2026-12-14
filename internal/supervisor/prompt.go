@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"agy-persist/internal/store"
@@ -73,6 +74,12 @@ func BuildStaticPrefix(g *store.Goal) string {
 
 // BuildWavePrompt combines the invariant static prefix with a concise dynamic wave-handoff tail.
 func BuildWavePrompt(g *store.Goal, waveNum int, prevWaves []*store.Wave) string {
+	return BuildWavePromptContext(context.Background(), g, waveNum, prevWaves)
+}
+
+// BuildWavePromptContext builds the wave prompt while honoring ctx cancellation/deadlines
+// during git snapshot collection so setup probes stay strictly within the goal's wall deadline.
+func BuildWavePromptContext(ctx context.Context, g *store.Goal, waveNum int, prevWaves []*store.Wave) string {
 	var b strings.Builder
 	b.WriteString(BuildStaticPrefix(g))
 	b.WriteString("\n--- CURRENT STATE / WAVE HANDOFF ---\n")
@@ -80,7 +87,7 @@ func BuildWavePrompt(g *store.Goal, waveNum int, prevWaves []*store.Wave) string
 
 	if waveNum == 1 {
 		b.WriteString("Session Type: Initial wave (fresh context window).\n")
-		if gs := gitSnapshot(g.Cwd, 5, false); gs != "" {
+		if gs := gitSnapshot(ctx, g.Cwd, 5, false); gs != "" {
 			b.WriteString("\nInitial Workspace Snapshot:\n")
 			b.WriteString(gs)
 		}
@@ -109,7 +116,7 @@ func BuildWavePrompt(g *store.Goal, waveNum int, prevWaves []*store.Wave) string
 		}
 	}
 
-	if gs := gitSnapshot(g.Cwd, 8, true); gs != "" {
+	if gs := gitSnapshot(ctx, g.Cwd, 8, true); gs != "" {
 		b.WriteString("\nCurrent Git State:\n")
 		b.WriteString(gs)
 	}
@@ -128,16 +135,33 @@ func BuildWavePrompt(g *store.Goal, waveNum int, prevWaves []*store.Wave) string
 	return b.String()
 }
 
-func gitSnapshot(cwd string, logLimit int, includeDiffStat bool) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func runGitSnapCmd(ctx context.Context, cwd string, args ...string) ([]byte, error) {
+	full := append([]string{"-C", cwd}, args...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.Output()
+}
+
+func gitSnapshot(parentCtx context.Context, cwd string, logLimit int, includeDiffStat bool) string {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 
-	if err := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--is-inside-work-tree").Run(); err != nil {
+	if _, err := runGitSnapCmd(ctx, cwd, "rev-parse", "--is-inside-work-tree"); err != nil {
 		return ""
 	}
 
 	var b strings.Builder
-	if out, err := exec.CommandContext(ctx, "git", "-C", cwd, "status", "--short").Output(); err == nil {
+	if out, err := runGitSnapCmd(ctx, cwd, "status", "--short"); err == nil {
 		trimmed := strings.TrimSpace(string(out))
 		if trimmed == "" {
 			trimmed = "(clean)"
@@ -147,7 +171,7 @@ func gitSnapshot(cwd string, logLimit int, includeDiffStat bool) string {
 		b.WriteString("\n")
 	}
 
-	if out, err := exec.CommandContext(ctx, "git", "-C", cwd, "log", fmt.Sprintf("-n%d", logLimit), "--oneline").Output(); err == nil {
+	if out, err := runGitSnapCmd(ctx, cwd, "log", fmt.Sprintf("-n%d", logLimit), "--oneline"); err == nil {
 		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
 			b.WriteString(fmt.Sprintf("git log -n %d --oneline:\n", logLimit))
 			b.WriteString(truncateText(trimmed, 1200))
@@ -156,7 +180,7 @@ func gitSnapshot(cwd string, logLimit int, includeDiffStat bool) string {
 	}
 
 	if includeDiffStat {
-		if out, err := exec.CommandContext(ctx, "git", "-C", cwd, "diff", "--stat").Output(); err == nil {
+		if out, err := runGitSnapCmd(ctx, cwd, "diff", "--stat"); err == nil {
 			if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
 				b.WriteString("git diff --stat:\n")
 				b.WriteString(truncateText(trimmed, 1500))

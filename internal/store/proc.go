@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -17,6 +18,9 @@ type ProcessSnapshot struct {
 	ChildPID             int
 	ChildPGID            int
 	ChildStartTicks      string
+	VerifyPID            int
+	VerifyPGID           int
+	VerifyStartTicks     string
 }
 
 type procStatInfo struct {
@@ -61,12 +65,13 @@ func ProcessStartTicks(pid int) string {
 	return info.startTicks
 }
 
-// ProcessGroupAlive returns true if any process owned by the current user exists in -pgid.
+// ProcessGroupAlive returns true if any process exists in -pgid (kill(-pgid, 0) != ESRCH).
 func ProcessGroupAlive(pgid int) bool {
 	if pgid <= 1 {
 		return false
 	}
-	return syscall.Kill(-pgid, 0) == nil
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // ProcessMatchesIdentity verifies a recorded PID/PGID is alive, belongs to the current user,
@@ -126,39 +131,105 @@ func ProcessMatchesIdentity(pid, pgid int, expectedStartTicks string) bool {
 	return false
 }
 
-// TerminateProcessGroup sends SIGTERM to an authenticated orphaned process group, waits grace,
-// and escalates to SIGKILL if it survives. Returns true if a live matching group was signaled.
-func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.Duration) bool {
+// TerminateProcessGroup sends SIGTERM to an authenticated orphaned process group, polls group
+// liveness via syscall.Kill(-pgid, 0) (not just leader pid), escalates to SIGKILL on -pgid if
+// any member survives past grace, and verifies -pgid returns ESRCH before succeeding.
+// Returns (signaled, err); a non-nil err indicates termination could not be confirmed.
+func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.Duration) (bool, error) {
+	if pgid <= 1 {
+		return false, nil
+	}
+	if !ProcessGroupAlive(pgid) {
+		return false, nil
+	}
 	if !ProcessMatchesIdentity(pid, pgid, expectedStartTicks) {
-		return false
+		return false, nil
 	}
 	if grace <= 0 {
 		grace = 800 * time.Millisecond
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return true, nil
+		}
+		return false, fmt.Errorf("SIGTERM process group %d: %w", pgid, err)
+	}
 
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if !ProcessGroupAlive(pgid) {
-			return true
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return true, nil
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	if ProcessMatchesIdentity(pid, pgid, expectedStartTicks) {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		killDeadline := time.Now().Add(500 * time.Millisecond)
-		for time.Now().Before(killDeadline) {
-			if !ProcessGroupAlive(pgid) {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+	// Group was authenticated prior to SIGTERM and remained continuously live (PGID cannot be
+	// recycled while any descendant remains in it). Escalate directly to SIGKILL on -pgid even
+	// if the group leader already exited on SIGTERM while descendants survived.
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return true, fmt.Errorf("SIGKILL process group %d: %w", pgid, err)
 	}
-	return true
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		err := syscall.Kill(-pgid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return true, nil
+		}
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		return true, fmt.Errorf("process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, err)
+	}
+	return true, nil
 }
 
-// SignalGoalProcesses notifies a live supervisor and/or active child process group on pause/cancel.
+// TerminateOwnedProcessGroup terminates a process group directly spawned by this process
+// (SIGTERM -> grace -> SIGKILL -> confirm ESRCH on -pgid).
+func TerminateOwnedProcessGroup(pgid int, grace time.Duration) error {
+	if pgid <= 1 || pgid == os.Getpid() || pgid == syscall.Getpgrp() {
+		return nil
+	}
+	if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+		return nil
+	}
+	if grace <= 0 {
+		grace = 800 * time.Millisecond
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return fmt.Errorf("SIGTERM owned process group %d: %w", pgid, err)
+	}
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("SIGKILL owned process group %d: %w", pgid, err)
+	}
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return nil
+		}
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("owned process group %d did not terminate after SIGTERM+SIGKILL (kill -0: %v)", pgid, err)
+	}
+	return nil
+}
+
+// SignalGoalProcesses notifies a live supervisor, active child, and/or active outer verify process group on pause/cancel.
 func SignalGoalProcesses(snap ProcessSnapshot) bool {
 	signaled := false
 	selfPID := os.Getpid()
@@ -190,6 +261,13 @@ func SignalGoalProcesses(snap ProcessSnapshot) bool {
 	// Signal the child process group directly as well (child always runs with Setpgid: true).
 	if snap.ChildPGID > 1 && ProcessMatchesIdentity(snap.ChildPID, snap.ChildPGID, snap.ChildStartTicks) {
 		if err := syscall.Kill(-snap.ChildPGID, syscall.SIGTERM); err == nil {
+			signaled = true
+		}
+	}
+
+	// Signal any active outer verify process group as well.
+	if snap.VerifyPGID > 1 && ProcessMatchesIdentity(snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks) {
+		if err := syscall.Kill(-snap.VerifyPGID, syscall.SIGTERM); err == nil {
 			signaled = true
 		}
 	}

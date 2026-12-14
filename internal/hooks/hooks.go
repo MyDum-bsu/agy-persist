@@ -149,7 +149,13 @@ func checkEnvAuth() (envAuth, bool) {
 	}
 	dbPath := strings.TrimSpace(os.Getenv(EnvDBPath))
 	if dbPath == "" {
-		dbPath = store.DefaultDBPath()
+		var dbErr error
+		dbPath, dbErr = store.DefaultDBPath()
+		if dbErr != nil {
+			return envAuth{}, false
+		}
+	} else if !filepath.IsAbs(dbPath) {
+		return envAuth{}, false
 	}
 	return envAuth{
 		goalID:  goalID,
@@ -182,19 +188,6 @@ func resolvePayloadCwd(cwd string, workspacePaths []string) string {
 	return c
 }
 
-func pathWithinDir(targetPath, dirPath string) bool {
-	normTarget, err1 := store.NormalizeWorkspacePath(targetPath)
-	normDir, err2 := store.NormalizeWorkspacePath(dirPath)
-	if err1 != nil || err2 != nil {
-		return true // fail closed if paths cannot be normalized
-	}
-	rel, err := filepath.Rel(normDir, normTarget)
-	if err != nil {
-		return true
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
 // openAuthenticatedContext validates DB location/ownership, opens the existing ledger,
 // and cryptographically verifies run_token + run_gen + wave + active status + cwd match.
 func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []string) (*authenticatedHookCtx, bool) {
@@ -212,7 +205,7 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 		return nil, false
 	}
 	// Defense in depth: reject any ledger located inside the target workspace checkout.
-	if pathWithinDir(validDB, normInCwd) {
+	if store.PathWithinDir(validDB, normInCwd) {
 		return nil, false
 	}
 
@@ -306,13 +299,20 @@ func HandleSessionStart(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer hc.close()
 
 	if in.ConversationID != "" && hc.wave.ConversationID == "" {
-		_ = hc.store.SetWaveConversationID(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ConversationID)
+		if err := hc.store.SetWaveConversationID(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ConversationID); err != nil {
+			if errors.Is(err, store.ErrStaleGeneration) {
+				return writeEmpty(w)
+			}
+			return err
+		}
 	}
-	_ = hc.store.LogEvent(hc.goal.ID, hc.wave.WaveNum, "session_start", "SessionStart hook injected persistent goal context", map[string]any{
+	if err := hc.store.LogEvent(hc.goal.ID, hc.wave.WaveNum, "session_start", "SessionStart hook injected persistent goal context", map[string]any{
 		"conversation_id": in.ConversationID,
 		"model_name":      in.ModelName,
 		"run_gen":         hc.auth.runGen,
-	})
+	}); err != nil {
+		return err
+	}
 
 	msg := buildSessionStartMessage(hc.goal, hc.wave.WaveNum)
 	out := SessionStartOutput{
@@ -383,12 +383,16 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
-	logDir := filepath.Join(hc.store.StateDir(), "tool-logs")
+	stateDir := hc.store.StateDir()
+	if stateDir == "" {
+		return fmt.Errorf("%w: unable to resolve private state directory for tool-logs", store.ErrInvalidPath)
+	}
+	logDir := filepath.Join(stateDir, "tool-logs")
 	if err := store.CreateMissingDirs0700(logDir); err != nil {
-		return writeEmpty(w)
+		return fmt.Errorf("create tool-logs dir: %w", err)
 	}
 	if err := store.ValidatePrivateDir(logDir, true); err != nil {
-		return writeEmpty(w)
+		return fmt.Errorf("validate tool-logs dir: %w", err)
 	}
 
 	toolID := sanitizeFilenameComponent(in.ToolCall.ID)
@@ -401,7 +405,7 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	logPath, err := writeUniqueMaskedLog(logDir, sanitizeFilenameComponent(hc.goal.ID), in.StepIdx, toolID, resultText)
 	if err != nil {
-		return writeEmpty(w)
+		return fmt.Errorf("write masked tool log: %w", err)
 	}
 
 	masked := maskToolOutput(resultText, hc.goal.MaskBytes, logPath)
@@ -570,20 +574,24 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 	defer hc.close()
 
-	// Rule (b): never interrupt while background tasks are still running.
-	if !in.FullyIdle {
-		return writeEmpty(w)
-	}
-
-	// Rule (c): USER_CANCELED atomically transitions active goal to canceled so supervisor stops cleanly.
-	if in.TerminationReason == "USER_CANCELED" {
+	// Rule (c) checked BEFORE fullyIdle guard: USER_CANCELED immediately transitions active -> canceled
+	// even when fullyIdle=false so cancellation can never be ignored or turned into success.
+	if strings.EqualFold(strings.TrimSpace(in.TerminationReason), "USER_CANCELED") {
 		if _, err := hc.store.CancelGoalFromHook(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.Error, in.ExecutionNum); err != nil {
+			if errors.Is(err, store.ErrStaleGeneration) {
+				return writeEmpty(w)
+			}
 			return err
 		}
 		return writeEmpty(w)
 	}
 
-	// Only gate normal completion (NO_TOOL_CALL); record non-normal terminations fenced by run_gen and allow stop.
+	// Rule (b): never interrupt while background tasks are still running.
+	if !in.FullyIdle {
+		return writeEmpty(w)
+	}
+
+	// Only gate normal completion (NO_TOOL_CALL); record non-normal terminations fenced by full active tuple and allow stop.
 	if in.TerminationReason != "NO_TOOL_CALL" {
 		if err := hc.store.RecordStopNonNormalTermination(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.TerminationReason, in.Error, in.ExecutionNum); err != nil {
 			if errors.Is(err, store.ErrStaleGeneration) {
@@ -594,8 +602,69 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
+	verifyTimeout := time.Duration(hc.goal.VerifyTimeoutSec) * time.Second
+	if verifyTimeout <= 0 {
+		verifyTimeout = 120 * time.Second
+	}
+
+	// Reserve (goal_id, wave_num, run_gen, execution_num) BEFORE running verify_cmd (including execution_num == 0)
+	// so duplicate Stop deliveries NEVER re-execute verify_cmd side effects and consistently replay the stored decision.
+	resv, err := hc.store.ReserveStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+	if err != nil {
+		if errors.Is(err, store.ErrStaleGeneration) {
+			return writeEmpty(w)
+		}
+		return err
+	}
+	if !resv.Reserved {
+		decision := resv.Decision
+		reason := resv.Reason
+		if resv.Pending {
+			waitCap := verifyTimeout + time.Second
+			if waitCap > 15*time.Second {
+				waitCap = 15 * time.Second
+			}
+			deadline := time.Now().Add(waitCap)
+			resolved := false
+			for time.Now().Before(deadline) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				d, r, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+				if gErr != nil {
+					return gErr
+				}
+				if found && d != "pending" {
+					decision = d
+					reason = r
+					resolved = true
+					break
+				}
+				timer := time.NewTimer(40 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			if !resolved {
+				return fmt.Errorf("%w: goal=%s wave=%d exec=%d", store.ErrStopInFlight, hc.goal.ID, hc.wave.WaveNum, in.ExecutionNum)
+			}
+		}
+		if decision == "continue" {
+			return writeJSON(w, StopOutput{
+				Decision: "continue",
+				Reason:   reason,
+			})
+		}
+		return writeEmpty(w)
+	}
+
 	workDir := hc.cwd
-	fp, fpErr := verify.WorkspaceFingerprintWithDeliverables(workDir, hc.goal.Deliverables)
+	fpCtx, fpCancel := context.WithTimeout(ctx, verifyTimeout)
+	fp, fpErr := verify.WorkspaceFingerprintWithDeliverablesContext(fpCtx, workDir, hc.goal.Deliverables)
+	fpCancel()
 	if fpErr != nil {
 		// Invalidate/skip cache on any fingerprinting error.
 		fp = ""
@@ -628,10 +697,6 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	if !useCached {
-		verifyTimeout := time.Duration(hc.goal.VerifyTimeoutSec) * time.Second
-		if verifyTimeout <= 0 {
-			verifyTimeout = 120 * time.Second
-		}
 		res = verify.Run(ctx, verify.Options{
 			Cwd:          workDir,
 			VerifyCmd:    hc.goal.VerifyCmd,

@@ -3,6 +3,7 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -816,5 +817,433 @@ sleep 30
 	}
 	if finalGoal.Status != store.StatusPaused {
 		t.Fatalf("expected paused after cancel, got %s", finalGoal.Status)
+	}
+}
+
+func TestR2StreamUserCanceledNeverBecomesCompleteEvenWithPassingVerify(t *testing.T) {
+	for _, reason := range []string{"USER_CANCELED", "user_canceled"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			cwd := t.TempDir()
+			dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+			verifyMarker := filepath.Join(t.TempDir(), "verify.ran")
+
+			fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-uc","status":"ERROR","error":"user canceled","num_turns":1,"finished_reason":%q}}'
+`, reason))
+
+			st, err := store.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			g, err := st.CreateGoal(store.CreateGoalParams{
+				Objective: "user cancel must never complete",
+				Cwd:       cwd,
+				VerifyCmd: fmt.Sprintf("touch %q", verifyMarker),
+				AgyBin:    fakeAgy,
+				MaxWaves:  3,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+			if err != nil {
+				t.Fatalf("RunGoal: %v", err)
+			}
+			if finalGoal.Status != store.StatusCanceled {
+				t.Fatalf("expected canceled (never complete!) on finished_reason=%q, got %q", reason, finalGoal.Status)
+			}
+			if _, err := os.Stat(verifyMarker); !os.IsNotExist(err) {
+				t.Fatalf("outer verify_cmd MUST NOT run after stream USER_CANCELED!")
+			}
+			waves, _ := st.ListWaves(g.ID)
+			if len(waves) != 1 || waves[0].Status != store.WaveInterrupted || waves[0].VerifyPassed {
+				t.Fatalf("expected single interrupted wave with verify_passed=false, got %+v", waves)
+			}
+		})
+	}
+}
+
+func TestR2ResumeTerminatesOrphanedOuterVerifyProcessGroup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	fakeAgy := writeFakeAgy(t, `
+echo "ok" > done.txt
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-after-verify-kill","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}'
+`)
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:    "cleanup orphaned verify group on resume",
+		Cwd:          cwd,
+		VerifyCmd:    "grep -qx ok done.txt",
+		Deliverables: []string{"done.txt"},
+		AgyBin:       fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen1, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, err := st.StartWave(g.ID, gen1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an orphaned outer verify_cmd group left alive after supervisor SIGKILL
+	// (including a SIGTERM-ignoring descendant whose leader exits on SIGTERM!).
+	descPIDFile := filepath.Join(t.TempDir(), "verify_desc.pid")
+	vCmd := exec.Command("sh", "-c", fmt.Sprintf(`
+		(trap '' TERM; echo $$ > %q; sleep 30) &
+		trap 'exit 0' TERM
+		sleep 30 &
+		wait
+	`, descPIDFile))
+	vCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := vCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	vPID := vCmd.Process.Pid
+	vDone := make(chan error, 1)
+	go func() { vDone <- vCmd.Wait() }()
+	defer func() { _ = syscall.Kill(-vPID, syscall.SIGKILL) }()
+
+	var descPID int
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
+		if b, err := os.ReadFile(descPIDFile); err == nil {
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &descPID); err == nil && descPID > 1 {
+				break
+			}
+		}
+	}
+	if descPID <= 1 {
+		t.Fatalf("verify descendant did not start")
+	}
+
+	if err := st.SetWaveVerifyProcess(g.ID, w1.WaveNum, gen1, vPID, vPID, store.ProcessStartTicks(vPID)); err != nil {
+		t.Fatal(err)
+	}
+
+	finalGoal, recovered, err := New(st, nil).ResumeGoal(context.Background(), g.ID, store.ResumeOverrides{})
+	if err != nil {
+		t.Fatalf("ResumeGoal: %v", err)
+	}
+	if recovered != 1 || finalGoal.Status != store.StatusComplete {
+		t.Fatalf("expected 1 recovered wave and complete, got recovered=%d status=%s", recovered, finalGoal.Status)
+	}
+	<-vDone
+	if store.ProcessGroupAlive(vPID) {
+		t.Fatalf("orphaned outer verify process group %d survived resume!", vPID)
+	}
+	if err := syscall.Kill(descPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("orphaned outer verify descendant %d survived resume (err=%v)!", descPID, err)
+	}
+}
+
+func TestR2SingleWallDeadlinePreventsLateCompleteWithDelayedGitProbe(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+	if out, err := exec.Command(realGit, "-C", cwd, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+
+	// Slow git probe (0.55s) + passing verify_cmd (0.6s) with wall_budget_sec=1 MUST NOT commit complete!
+	fakeBin := t.TempDir()
+	slowGit := filepath.Join(fakeBin, "git")
+	if err := os.WriteFile(slowGit, []byte("#!/bin/sh\nsleep 0.55\nexec "+realGit+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-wall","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}'
+`)
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:      "strict single wall deadline",
+		Cwd:            cwd,
+		VerifyCmd:      "sleep 0.6",
+		AgyBin:         fakeAgy,
+		WallBudgetSec:  1,
+		WaveTimeoutSec: 30,
+		MaxWaves:       3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if finalGoal.Status != store.StatusBudgetLimited {
+		t.Fatalf("expected budget_limited when wall_budget_sec=1 exceeded across git probe + verify, got %q (wall=%.3fs)",
+			finalGoal.Status, finalGoal.WallSeconds)
+	}
+}
+
+func TestR2CumulativeEffectiveTokenBudgetAcrossWavesAndMixedPartialSteps(t *testing.T) {
+	t.Run("two_waves_input_only_no_total", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+		// Exact L2_VERDICT_R2 repro: token budget 100, two waves reporting 70 input tokens each and NO total_tokens!
+		fakeAgy := writeFakeAgy(t, `
+wave="${AGY_PERSIST_WAVE:-1}"
+if [ "$wave" = "1" ]; then
+  printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w1","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70}}}'
+  exit 0
+fi
+echo "PASS" > done.txt
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w2","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70}}}'
+`)
+
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:   "enforce effective token budget across waves",
+			Cwd:         cwd,
+			VerifyCmd:   "grep -qx PASS done.txt",
+			AgyBin:      fakeAgy,
+			TokenBudget: 100,
+			MaxWaves:    4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+		if err != nil {
+			t.Fatalf("RunGoal: %v", err)
+		}
+		if finalGoal.Status != store.StatusBudgetLimited {
+			t.Fatalf("expected budget_limited on 70+70=140 >= 100 effective tokens, got %q", finalGoal.Status)
+		}
+		if finalGoal.InputTokens != 140 || finalGoal.TotalTokens != 0 || finalGoal.EffectiveTokens != 140 {
+			t.Fatalf("expected input=140 total=0 (preserved!) effective=140, got input=%d total=%d effective=%d",
+				finalGoal.InputTokens, finalGoal.TotalTokens, finalGoal.EffectiveTokens)
+		}
+	})
+
+	t.Run("mixed_partial_steps_single_wave", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+
+		// Step 1 reports input=70 (no total); Step 2 reports total=50 (no input); result has empty usage.
+		// Effective tokens = 70 + 50 = 120 >= 100 -> budget_limited, while reported total_tokens=50 preserved!
+		fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"c-mix","step_index":1,"usage":{"input_tokens":70}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"c-mix","step_index":2,"usage":{"total_tokens":50}}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-mix","status":"SUCCESS","num_turns":2,"finished_reason":"NO_TOOL_CALL"}}'
+`)
+
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:   "mixed partial steps token budget",
+			Cwd:         cwd,
+			VerifyCmd:   "true",
+			AgyBin:      fakeAgy,
+			TokenBudget: 100,
+			MaxWaves:    3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+		if err != nil {
+			t.Fatalf("RunGoal: %v", err)
+		}
+		if finalGoal.Status != store.StatusBudgetLimited {
+			t.Fatalf("expected budget_limited for mixed partial steps (70+50=120 >= 100), got %q", finalGoal.Status)
+		}
+		if finalGoal.TotalTokens != 50 || finalGoal.EffectiveTokens != 120 {
+			t.Fatalf("expected reported total=50 and effective=120, got total=%d effective=%d",
+				finalGoal.TotalTokens, finalGoal.EffectiveTokens)
+		}
+	})
+}
+
+func TestR2IsQuotaErrorDoesNotMatchConfigParseError(t *testing.T) {
+	// Direct unit precision checks.
+	for _, msg := range []string{
+		"failed to parse rate limit configuration",
+		"invalid rate_limit config option",
+		"loading quota settings from file",
+		"usage limit flag must be positive",
+	} {
+		if IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=false for %q", msg)
+		}
+	}
+	for _, msg := range []string{
+		"rate limit exceeded",
+		"rate limit reached",
+		"rate limit hit",
+		"request rate-limited by upstream",
+		"quota exceeded",
+		"quota exhausted",
+		"usage limit exceeded",
+		"usage limit reached",
+		"HTTP 429 Too Many Requests",
+		"RESOURCE_EXHAUSTED",
+	} {
+		if !IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=true for %q", msg)
+		}
+	}
+
+	// End-to-end supervisor check reproducing L2_VERDICT_R2:
+	// scripted ERROR "failed to parse rate limit configuration" + passing verify MUST NOT enter usage_limited!
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+	fakeAgy := writeFakeAgy(t, `
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-cfg","status":"ERROR","error":"failed to parse rate limit configuration","num_turns":1}}'
+exit 1
+`)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective:      "do not treat config parse error as quota wait",
+		Cwd:            cwd,
+		VerifyCmd:      "true",
+		AgyBin:         fakeAgy,
+		QuotaBackoffMS: 50,
+		MaxQuotaWaits:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalGoal, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil {
+		t.Fatalf("RunGoal: %v", err)
+	}
+	if finalGoal.Status == store.StatusUsageLimited || finalGoal.QuotaWaits != 0 {
+		t.Fatalf("config parse error falsely triggered usage_limited! status=%s quota_waits=%d", finalGoal.Status, finalGoal.QuotaWaits)
+	}
+}
+
+func TestR2LiveCancelNotDelayedBySQLiteBusyLock(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cwd := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "state", "locked_stream.db")
+
+	readyFile := filepath.Join(t.TempDir(), "stream.ready")
+	fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
+touch %q
+printf '%%s\n' '{"event":"step_update","step_update":{"conversation_id":"c-lock","step_index":1,"usage":{"input_tokens":50,"total_tokens":50}}}'
+sleep 30
+`, readyFile))
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "live cancel bounded under sqlite lock",
+		Cwd:       cwd,
+		VerifyCmd: "false",
+		AgyBin:    fakeAgy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, tok, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock SQLite exclusively on a separate connection right after child starts!
+	locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Wait for child to start and register PID, then acquire exclusive lock and cancel ctx.
+	doneCh := make(chan waveExecResult, 1)
+	go func() {
+		sup := New(st, nil)
+		res := sup.runWaveProcess(ctx, g, w, gen, tok, "prompt", "", 10*time.Second, false, 0, false, time.Time{})
+		doneCh <- res
+	}()
+
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+	}
+	lockConn, err := locker.Conn(context.Background())
+	if err == nil {
+		_, _ = lockConn.ExecContext(context.Background(), "BEGIN EXCLUSIVE")
+	}
+
+	cancelStart := time.Now()
+	cancel()
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		if lockConn != nil {
+			_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+			_ = lockConn.Close()
+		}
+		t.Fatalf("runWaveProcess stalled behind SQLite busy retries on live cancellation!")
+	}
+	elapsed := time.Since(cancelStart)
+	if lockConn != nil {
+		_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+		_ = lockConn.Close()
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("live cancel took too long under SQLite lock: %s", elapsed)
 	}
 }

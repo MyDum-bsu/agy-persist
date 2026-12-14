@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"agy-persist/internal/hooks"
 	"agy-persist/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 // TestHelperHookProcess lets integration tests invoke the real CLI hook commands
@@ -545,4 +547,300 @@ func TestCLICancelSignalsRunningChildPromptly(t *testing.T) {
 	if gFinal.Status != store.StatusCanceled {
 		t.Fatalf("expected goal status canceled after cli cancel, got %s", gFinal.Status)
 	}
+}
+
+func TestR2CLITrustBoundaryWallPrecisionLegacyResumeCancelDedupAndHookExitCode(t *testing.T) {
+	// 1. Unset HOME, XDG_STATE_HOME, AGY_PERSIST_DB -> CLI run MUST fail closed without creating .agy-persist-state in cwd!
+	t.Run("fail_closed_without_env_and_reject_relative_env", func(t *testing.T) {
+		cwd := t.TempDir()
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("AGY_PERSIST_DB", "")
+		var out, errBuf bytes.Buffer
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "should fail", "--verify", "true", "--cwd", cwd, "--agy-bin", "/bin/true",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit when HOME/XDG_STATE_HOME/AGY_PERSIST_DB unset")
+		}
+		if _, err := os.Stat(filepath.Join(cwd, ".agy-persist-state")); !os.IsNotExist(err) {
+			t.Fatalf("CLI created relative .agy-persist-state inside cwd!")
+		}
+
+		// Relative XDG_STATE_HOME rejected.
+		t.Setenv("XDG_STATE_HOME", "rel-xdg")
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "rel xdg", "--verify", "true", "--cwd", cwd, "--agy-bin", "/bin/true",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit for relative XDG_STATE_HOME")
+		}
+
+		// Relative AGY_PERSIST_DB rejected.
+		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("AGY_PERSIST_DB", "rel/ledger.db")
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "rel db", "--verify", "true", "--cwd", cwd, "--agy-bin", "/bin/true",
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit for relative AGY_PERSIST_DB")
+		}
+	})
+
+	// 2. Reject sub-second / fractional --wall-budget (e.g., 100ms) on both run and resume!
+	t.Run("reject_subsecond_wall_budget", func(t *testing.T) {
+		clearTestEnv(t)
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
+		var out, errBuf bytes.Buffer
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "subsec wall", "--verify", "true", "--wall-budget", "100ms", "--cwd", cwd, "--db", dbPath,
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected --wall-budget 100ms on run to be rejected")
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{
+			"resume", "g-doesnotmatter", "--wall-budget", "100ms", "--db", dbPath,
+		}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected --wall-budget 100ms on resume to be rejected")
+		}
+	})
+
+	// 3. Legacy v1 DB resume validation (empty gate rejected without wave; yolo=1 requires explicit --yolo on resume).
+	t.Run("legacy_v1_resume_gate_and_explicit_yolo", func(t *testing.T) {
+		clearTestEnv(t)
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "v1.db")
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		argsLog := filepath.Join(t.TempDir(), "legacy-args.log")
+		fakeAgy := filepath.Join(t.TempDir(), "fake-agy-legacy")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-leg","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`, argsLog)
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		raw, err := sql.Open("sqlite", "file:"+dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = raw.Exec(`
+			CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+			CREATE TABLE goals (
+				id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', objective TEXT NOT NULL, cwd TEXT NOT NULL,
+				verify_cmd TEXT NOT NULL DEFAULT '', deliverables_json TEXT NOT NULL DEFAULT '[]',
+				model TEXT NOT NULL DEFAULT 'gemini-4-neon', effort TEXT NOT NULL DEFAULT 'xhigh',
+				use_native_goal INTEGER NOT NULL DEFAULT 0, yolo INTEGER NOT NULL DEFAULT 0,
+				agy_bin TEXT NOT NULL DEFAULT 'agy', max_waves INTEGER NOT NULL DEFAULT 10,
+				max_continuations_per_wave INTEGER NOT NULL DEFAULT 5, max_no_progress INTEGER NOT NULL DEFAULT 3,
+				verify_timeout_sec INTEGER NOT NULL DEFAULT 120, wave_timeout_sec INTEGER NOT NULL DEFAULT 1200,
+				wall_budget_sec INTEGER NOT NULL DEFAULT 14400, token_budget INTEGER NOT NULL DEFAULT 0,
+				mask_bytes INTEGER NOT NULL DEFAULT 6144, quota_backoff_ms INTEGER NOT NULL DEFAULT 300000,
+				max_quota_waits INTEGER NOT NULL DEFAULT 6, status TEXT NOT NULL DEFAULT 'active',
+				current_wave INTEGER NOT NULL DEFAULT 0, no_progress_streak INTEGER NOT NULL DEFAULT 0,
+				last_error_hash TEXT NOT NULL DEFAULT '', last_error_tail TEXT NOT NULL DEFAULT '',
+				last_workspace_fp TEXT NOT NULL DEFAULT '', last_verify_status TEXT NOT NULL DEFAULT '',
+				last_verify_exit_code INTEGER NOT NULL DEFAULT 0, last_verify_summary TEXT NOT NULL DEFAULT '',
+				false_done_intercepts INTEGER NOT NULL DEFAULT 0, masked_tool_outputs INTEGER NOT NULL DEFAULT 0,
+				masked_bytes_saved INTEGER NOT NULL DEFAULT 0, quota_waits INTEGER NOT NULL DEFAULT 0,
+				input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+				thinking_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+				total_tokens INTEGER NOT NULL DEFAULT 0, wall_seconds REAL NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT NOT NULL DEFAULT ''
+			);
+			CREATE TABLE waves (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+				wave_num INTEGER NOT NULL, conversation_id TEXT NOT NULL DEFAULT '', pid INTEGER NOT NULL DEFAULT 0,
+				status TEXT NOT NULL DEFAULT 'active', handoff_reason TEXT NOT NULL DEFAULT '',
+				termination_reason TEXT NOT NULL DEFAULT '', hook_continuations INTEGER NOT NULL DEFAULT 0,
+				num_turns INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+				output_tokens INTEGER NOT NULL DEFAULT 0, thinking_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_read_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+				duration_seconds REAL NOT NULL DEFAULT 0, verify_passed INTEGER NOT NULL DEFAULT 0,
+				error TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, ended_at TEXT NOT NULL DEFAULT '',
+				UNIQUE(goal_id, wave_num)
+			);
+			CREATE TABLE events (
+				id INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+				wave_num INTEGER NOT NULL DEFAULT 0, event_type TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
+				data_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+			);
+			INSERT INTO schema_migrations VALUES (1, 'init_goals_waves_events', '2026-01-01T00:00:00Z');
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, agy_bin, status, created_at, updated_at) VALUES ('v1-empty', 'no gate', ?, '', '[]', 0, ?, 'paused', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, cwd, fakeAgy); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, agy_bin, status, created_at, updated_at) VALUES ('v1-yolo', 'legacy yolo', ?, 'true', '[]', 1, ?, 'paused', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, cwd, fakeAgy); err != nil {
+			t.Fatal(err)
+		}
+		raw.Close()
+
+		var out, errBuf bytes.Buffer
+		// Empty gate MUST fail immediately without launching any wave!
+		if code := runCLI(context.Background(), []string{"resume", "v1-empty", "--db", dbPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected legacy v1 empty-gate resume to fail")
+		}
+		if _, err := os.Stat(argsLog); !os.IsNotExist(err) {
+			t.Fatalf("legacy v1 empty-gate resume launched a wave before failing!")
+		}
+
+		// Legacy yolo=1 WITHOUT --yolo MUST fail without launching any wave!
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{"resume", "v1-yolo", "--db", dbPath}, strings.NewReader(""), &out, &errBuf); code == 0 {
+			t.Fatalf("expected legacy v1 yolo=1 resume without --yolo to fail")
+		}
+		if _, err := os.Stat(argsLog); !os.IsNotExist(err) {
+			t.Fatalf("legacy v1 yolo=1 resume launched a wave without explicit consent!")
+		}
+
+		// Legacy yolo=1 WITH explicit --yolo succeeds and passes --dangerously-skip-permissions!
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{"resume", "v1-yolo", "--yolo", "--db", dbPath, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("expected legacy v1 yolo=1 resume with --yolo to succeed: code=%d stderr=%s", code, errBuf.String())
+		}
+		logged, _ := os.ReadFile(argsLog)
+		if !strings.Contains(string(logged), "--dangerously-skip-permissions") {
+			t.Fatalf("expected confirmed legacy --yolo resume to pass --dangerously-skip-permissions")
+		}
+	})
+
+	// 4. Two identical passing Stops (execNum=1) + outer verify -> verify_cmd runs EXACTLY TWICE (1 Stop + 1 outer, never 3)!
+	//    AND USER_CANCELED with fullyIdle=false + passing verify -> canceled (never complete)!
+	t.Run("two_layer_stop_dedup_and_cancel_fullyidle_false", func(t *testing.T) {
+		clearTestEnv(t)
+		cwd := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "dedup.db")
+		counterFile := filepath.Join(t.TempDir(), "verify.count")
+		testBin := os.Args[0]
+
+		fakeAgy := filepath.Join(t.TempDir(), "fake-agy-dup-pass")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+run_hook() {
+  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+}
+s1=$(printf '{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
+s2=$(printf '{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
+[ "$s1" = "{}" ]
+[ "$s2" = "{}" ]
+printf '{"event":"result","result":{"conversation_id":"c-dup","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}\n'
+`, testBin)
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		if code := runCLI(context.Background(), []string{
+			"run", "--goal", "dedup passing stops", "--cwd", cwd,
+			"--verify", fmt.Sprintf("echo call >> %q", counterFile),
+			"--db", dbPath, "--agy-bin", fakeAgy, "--json",
+		}, strings.NewReader(""), &out, &errBuf); code != 0 {
+			t.Fatalf("dedup run failed: code=%d stderr=%s", code, errBuf.String())
+		}
+		raw, _ := os.ReadFile(counterFile)
+		if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 2 {
+			t.Fatalf("expected exactly 2 verify_cmd executions (1 Stop + 1 outer), got %d", len(lines))
+		}
+
+		// USER_CANCELED with fullyIdle=false + passing verify_cmd MUST end canceled (never complete)!
+		cwdCancel := t.TempDir()
+		fakeCancel := filepath.Join(t.TempDir(), "fake-agy-cancel-notidle")
+		cScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+run_hook() {
+  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+}
+s=$(printf '{"executionNum":1,"terminationReason":"USER_CANCELED","fullyIdle":false,"cwd":"%%s"}' "$PWD" | run_hook stop)
+[ "$s" = "{}" ]
+printf '{"event":"result","result":{"conversation_id":"c-ucni","status":"ERROR","error":"canceled","num_turns":1,"finished_reason":"USER_CANCELED"}}\n'
+`, testBin)
+		if err := os.WriteFile(fakeCancel, []byte(cScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		code := runCLI(context.Background(), []string{
+			"run", "--goal", "cancel with fullyIdle false", "--cwd", cwdCancel,
+			"--verify", "true", "--db", dbPath, "--agy-bin", fakeCancel, "--json",
+		}, strings.NewReader(""), &out, &errBuf)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit code for canceled goal")
+		}
+		var gCancel store.Goal
+		if err := json.Unmarshal(out.Bytes(), &gCancel); err != nil {
+			t.Fatalf("unmarshal: %v\n%s", err, out.String())
+		}
+		if gCancel.Status != store.StatusCanceled {
+			t.Fatalf("expected canceled (never complete!), got %q", gCancel.Status)
+		}
+	})
+
+	// 5. CLI hook dispatch returns non-zero exit code on authenticated internal error, while inactive no-op exits 0!
+	t.Run("hook_cli_exit_code_on_authenticated_error_vs_inactive_noop", func(t *testing.T) {
+		clearTestEnv(t)
+		var out, errBuf bytes.Buffer
+		// Inactive no-op -> exit 0 + {}
+		if code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(`{}`), &out, &errBuf); code != 0 || strings.TrimSpace(out.String()) != "{}" {
+			t.Fatalf("expected inactive no-op exit 0 with {}, got code=%d out=%q", code, out.String())
+		}
+		// Unknown hook -> exit 1
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{"hook", "does-not-exist"}, strings.NewReader(`{}`), &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit for unknown hook")
+		}
+
+		// Authenticated internal error: place a regular file at <stateDir>/tool-logs so PostToolUse cannot create dir!
+		cwd := t.TempDir()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		dbPath := filepath.Join(stateDir, "ledger.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := st.CreateGoal(store.CreateGoalParams{Objective: "mask err", Cwd: cwd, VerifyCmd: "true", MaskBytes: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, tok, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := st.StartWave(g.ID, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+
+		// Obstruct tool-logs directory with a regular file to trigger an authenticated dispatch error.
+		if err := os.WriteFile(filepath.Join(stateDir, "tool-logs"), []byte("blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv(hooks.EnvGoalID, g.ID)
+		t.Setenv(hooks.EnvWave, fmt.Sprintf("%d", w.WaveNum))
+		t.Setenv(hooks.EnvGen, fmt.Sprintf("%d", gen))
+		t.Setenv(hooks.EnvToken, tok)
+		t.Setenv(hooks.EnvDBPath, dbPath)
+
+		payload := fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"%s","cwd":%q}`, strings.Repeat("Z", 128), cwd)
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(payload), &out, &errBuf); code == 0 {
+			t.Fatalf("expected non-zero exit code on authenticated PostToolUse internal error, got 0 (stderr=%s)", errBuf.String())
+		}
+	})
 }

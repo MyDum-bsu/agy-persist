@@ -271,3 +271,101 @@ func TestNormalizeErrorTailAndExitCodeErrorHash(t *testing.T) {
 		t.Fatalf("unexpected unnormalized token in %q", na)
 	}
 }
+
+func TestR2RecursiveDeliverableDirectoryFingerprintCatchesIgnoredNestedEdits(t *testing.T) {
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(gitDir, ".gitignore"), []byte("out/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore")
+	runGit("commit", "-m", "init")
+
+	if err := os.MkdirAll(filepath.Join(gitDir, "out", "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "file"), []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "nested", "deep.txt"), []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fp1, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"out/"})
+	if err != nil {
+		t.Fatalf("fp1: %v", err)
+	}
+
+	// Same-length modification inside ignored deliverable directory out/ ("bad" -> "yes") MUST change fingerprint!
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "file"), []byte("yes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"out/"})
+	if err != nil {
+		t.Fatalf("fp2: %v", err)
+	}
+	if fp1 == fp2 {
+		t.Fatalf("expected modifying ignored out/file from 'bad' to 'yes' to change deliverable directory fingerprint")
+	}
+
+	// Nested subdirectory file edit MUST also change fingerprint!
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "nested", "deep.txt"), []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fp3, err := WorkspaceFingerprintWithDeliverables(gitDir, []string{"out/"})
+	if err != nil {
+		t.Fatalf("fp3: %v", err)
+	}
+	if fp2 == fp3 {
+		t.Fatalf("expected modifying nested ignored out/nested/deep.txt to change deliverable directory fingerprint")
+	}
+}
+
+func TestR2SingleDeadlineCoversGitFingerprintingAndVerifyCmd(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+
+	gitDir := t.TempDir()
+	cmd := exec.Command(realGit, "-C", gitDir, "init")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+
+	// Put a slow git wrapper ahead on PATH that sleeps 0.45s before delegating to real git.
+	fakeBin := t.TempDir()
+	slowGit := filepath.Join(fakeBin, "git")
+	script := "#!/bin/sh\nsleep 0.45\nexec " + realGit + " \"$@\"\n"
+	if err := os.WriteFile(slowGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	start := time.Now()
+	res := Run(context.Background(), Options{
+		Cwd:       gitDir,
+		VerifyCmd: "sleep 0.5",
+		Timeout:   600 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if res.Passed || !res.TimedOut || res.ExitCode != 124 {
+		t.Fatalf("expected unified deadline timeout (timed_out=true exit=124), got %+v", res)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("unified verify deadline took too long: %s", elapsed)
+	}
+}

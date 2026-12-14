@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -709,5 +711,274 @@ func TestP1StaleGenerationAndWaveHookFenced(t *testing.T) {
 	w2After, _ := st2.GetWave(g.ID, w2.WaveNum)
 	if gAfter.FalseDoneIntercepts != 0 || w2After.HookContinuations != 0 {
 		t.Fatalf("stale hook mutated new generation state! intercepts=%d w2.conts=%d", gAfter.FalseDoneIntercepts, w2After.HookContinuations)
+	}
+}
+
+func TestR2StopHookRejectsReadable0644DBAndRelativeDBPath(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "ran.flag")
+
+	customDir := filepath.Join(t.TempDir(), "custom-0755")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(customDir, "ledger.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := st.CreateGoal(store.CreateGoalParams{
+		Objective: "reject 0644 db",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf("touch %q", marker),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, tok, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Make DB file group/world-readable (0644) -> hook MUST reject it!
+	if err := os.Chmod(dbPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setHookEnv(t, g.ID, w.WaveNum, gen, tok, dbPath)
+	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	var out bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY BREACH: hook executed verify_cmd using 0644 world-readable DB!")
+	}
+
+	// Restore 0600, test relative AGY_PERSIST_DB -> hook MUST reject it!
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setHookEnv(t, g.ID, w.WaveNum, gen, tok, "relative/ledger.db")
+	out.Reset()
+	if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("SECURITY BREACH: hook accepted relative AGY_PERSIST_DB!")
+	}
+}
+
+func TestR2StopHookUserCanceledWithFullyIdleFalseCancelsImmediately(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective: "cancel even when fullyIdle=false",
+		Cwd:       cwd,
+		VerifyCmd: "true",
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	// Exact L2_VERDICT_R2 repro: USER_CANCELED with fullyIdle=false MUST immediately transition active -> canceled!
+	payload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"USER_CANCELED","fullyIdle":false,"cwd":%q}`, cwd)
+	var out bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+		t.Fatalf("HandleStop USER_CANCELED fullyIdle=false: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {}, got %q", out.String())
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gAfter, err := st.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != store.StatusCanceled {
+		t.Fatalf("expected canceled status for USER_CANCELED with fullyIdle=false, got %q", gAfter.Status)
+	}
+}
+
+func TestR2StopHookReservesBeforeVerifyCmdIncludingExecNumZero(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+	counterFile := filepath.Join(t.TempDir(), "count.log")
+
+	// 1. Two identical passing Stops with executionNum=1 AND executionNum=0 (plus concurrent calls):
+	// verify_cmd MUST execute only ONCE per unique executionNum!
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective: "dedup before verify_cmd",
+		Cwd:       cwd,
+		VerifyCmd: fmt.Sprintf("sleep 0.15; echo run >> %q", counterFile),
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	// Concurrent identical passing Stops with executionNum=1
+	payload1 := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var out bytes.Buffer
+			if err := HandleStop(context.Background(), strings.NewReader(payload1), &out); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent passing Stop error: %v", err)
+	}
+
+	// Sequential replay of executionNum=1 MUST also NOT re-run verify_cmd.
+	var out bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(payload1), &out); err != nil {
+		t.Fatalf("replay Stop exec=1: %v", err)
+	}
+	raw, _ := os.ReadFile(counterFile)
+	if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected verify_cmd to run ONCE for 3 identical executionNum=1 Stops, got %d runs", len(lines))
+	}
+
+	// 2. Duplicate Stops with executionNum=0 MUST ALSO deduplicate before running verify_cmd!
+	payload0 := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	for i := 0; i < 2; i++ {
+		out.Reset()
+		if err := HandleStop(context.Background(), strings.NewReader(payload0), &out); err != nil {
+			t.Fatalf("passing Stop exec=0 call %d: %v", i, err)
+		}
+	}
+	raw2, _ := os.ReadFile(counterFile)
+	if lines := strings.Split(strings.TrimSpace(string(raw2)), "\n"); len(lines) != 2 {
+		t.Fatalf("expected verify_cmd to run ONCE for duplicate executionNum=0 Stops (total 2), got %d runs", len(lines))
+	}
+
+	// 3. Failing duplicate Stops with executionNum=0 replay exact continue decision/reason without re-running verify_cmd!
+	cwdFail := t.TempDir()
+	failCount := filepath.Join(t.TempDir(), "fail_count.log")
+	dbFail, gFail, wFail, genFail, tokFail := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective:               "dedup failing exec 0",
+		Cwd:                     cwdFail,
+		VerifyCmd:               fmt.Sprintf("echo fail >> %q; exit 1", failCount),
+		MaxContinuationsPerWave: 5,
+		MaxNoProgress:           3,
+	})
+	setHookEnv(t, gFail.ID, wFail.WaveNum, genFail, tokFail, dbFail)
+
+	failPayload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwdFail)
+	var outA, outB bytes.Buffer
+	if err := HandleStop(context.Background(), strings.NewReader(failPayload), &outA); err != nil {
+		t.Fatalf("fail Stop 1: %v", err)
+	}
+	if err := HandleStop(context.Background(), strings.NewReader(failPayload), &outB); err != nil {
+		t.Fatalf("fail Stop 2: %v", err)
+	}
+	if outA.String() != outB.String() || !strings.Contains(outA.String(), `"continue"`) {
+		t.Fatalf("expected identical replayed continue response for exec=0:\nA=%s\nB=%s", outA.String(), outB.String())
+	}
+	failRaw, _ := os.ReadFile(failCount)
+	if lines := strings.Split(strings.TrimSpace(string(failRaw)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected failing verify_cmd to run ONCE for duplicate exec=0, got %d runs", len(lines))
+	}
+}
+
+func TestR2StopHookRecursiveIgnoredDeliverableDirInvalidatesCachedFailure(t *testing.T) {
+	clearHookEnv(t)
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(gitDir, ".gitignore"), []byte("out/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".gitignore")
+	runGit("commit", "-m", "init")
+
+	if err := os.MkdirAll(filepath.Join(gitDir, "out"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "file"), []byte("bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective:               "fix ignored out/file",
+		Cwd:                     gitDir,
+		VerifyCmd:               "grep -qx yes out/file",
+		Deliverables:            []string{"out/"},
+		MaxNoProgress:           3,
+		MaxContinuationsPerWave: 5,
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	callStop := func(execNum int) StopOutput {
+		t.Helper()
+		payload := fmt.Sprintf(`{"executionNum":%d,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, execNum, gitDir)
+		var out bytes.Buffer
+		if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+			t.Fatalf("Stop %d: %v", execNum, err)
+		}
+		var res StopOutput
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// Stop 1 fails (streak 1/3), Stop 2 unchanged uses cache (streak 2/3).
+	if r := callStop(1); r.Decision != "continue" {
+		t.Fatalf("stop 1 expected continue, got %+v", r)
+	}
+	if r := callStop(2); r.Decision != "continue" {
+		t.Fatalf("stop 2 expected continue, got %+v", r)
+	}
+
+	// Fix ignored out/file from "bad" to "yes" -> Stop 3 MUST invalidate cache and record provisional_pass (NOT blocked)!
+	if err := os.WriteFile(filepath.Join(gitDir, "out", "file"), []byte("yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := callStop(3); r.Decision != "" {
+		t.Fatalf("stop 3 expected {} after fixing ignored out/file, got %+v", r)
+	}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gAfter, err := st.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gAfter.Status != store.StatusActive || gAfter.LastVerifyStatus != "provisional_pass" || gAfter.NoProgressStreak != 0 {
+		t.Fatalf("expected active + provisional_pass + streak 0 after fixing ignored out/file, got status=%s verify=%s streak=%d",
+			gAfter.Status, gAfter.LastVerifyStatus, gAfter.NoProgressStreak)
 	}
 }

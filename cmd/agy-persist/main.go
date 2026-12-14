@@ -161,6 +161,19 @@ func writeJSONOut(w io.Writer, v any) int {
 	return 0
 }
 
+func validateWholeSecondsFlag(name string, d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("--%s cannot be negative (%s)", name, d)
+	}
+	if d > 0 && d < time.Second {
+		return fmt.Errorf("--%s must be 0 (unlimited) or at least 1s (got %s; sub-second precision is not supported)", name, d)
+	}
+	if d > 0 && d%time.Second != 0 {
+		return fmt.Errorf("--%s must be a whole number of seconds (got %s)", name, d)
+	}
+	return nil
+}
+
 func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -243,6 +256,26 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	if err := validateWholeSecondsFlag("wall-budget", wallBudget); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := validateWholeSecondsFlag("verify-timeout", verifyTimeout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := validateWholeSecondsFlag("wave-timeout", waveTimeout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if tokenBudget < 0 {
+		fmt.Fprintf(stderr, "error: --token-budget cannot be negative (%d)\n", tokenBudget)
+		return 1
+	}
+	if quotaBackoff < 0 {
+		fmt.Fprintf(stderr, "error: --quota-backoff cannot be negative (%s)\n", quotaBackoff)
+		return 1
+	}
 
 	if strings.TrimSpace(cwd) == "" {
 		wd, err := os.Getwd()
@@ -259,6 +292,16 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if info, err := os.Stat(absCwd); err != nil || !info.IsDir() {
 		fmt.Fprintf(stderr, "error: --cwd %q is not an accessible directory\n", absCwd)
+		return 1
+	}
+
+	resolvedDB, err := store.ResolveDBPath(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error resolving ledger path: %v\n", err)
+		return 1
+	}
+	if resolvedDB != ":memory:" && !strings.HasPrefix(resolvedDB, "file::memory:") && store.PathWithinDir(resolvedDB, absCwd) {
+		fmt.Fprintf(stderr, "error: ledger path %q must be outside workspace %q\n", resolvedDB, absCwd)
 		return 1
 	}
 
@@ -329,6 +372,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		waveTimeout   time.Duration
 		wallBudget    time.Duration
 		tokenBudget   int64
+		yolo          bool
 		asJSON        bool
 	)
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
@@ -339,9 +383,10 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.DurationVar(&waveTimeout, "wave-timeout", 0, "Optional override for wave timeout")
 	fs.DurationVar(&wallBudget, "wall-budget", 0, "Optional override for wall budget")
 	fs.Int64Var(&tokenBudget, "token-budget", 0, "Optional override for token budget")
+	fs.BoolVar(&yolo, "yolo", false, "Explicitly confirm or disable --dangerously-skip-permissions (required for legacy yolo=true goals)")
 	fs.BoolVar(&asJSON, "json", false, "Emit final goal status as JSON")
 
-	reordered := reorderFlags(args, map[string]bool{"json": true})
+	reordered := reorderFlags(args, map[string]bool{"json": true, "yolo": true})
 	if err := fs.Parse(reordered); err != nil {
 		return 1
 	}
@@ -350,6 +395,34 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 1
 	}
 	goalID := fs.Arg(0)
+
+	if err := validateWholeSecondsFlag("wall-budget", wallBudget); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := validateWholeSecondsFlag("verify-timeout", verifyTimeout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := validateWholeSecondsFlag("wave-timeout", waveTimeout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if tokenBudget < 0 {
+		fmt.Fprintf(stderr, "error: --token-budget cannot be negative (%d)\n", tokenBudget)
+		return 1
+	}
+	if quotaBackoff < 0 {
+		fmt.Fprintf(stderr, "error: --quota-backoff cannot be negative (%s)\n", quotaBackoff)
+		return 1
+	}
+
+	yoloExplicitlySet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "yolo" {
+			yoloExplicitlySet = true
+		}
+	})
 
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -366,6 +439,10 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		WaveTimeoutSec:   int(waveTimeout / time.Second),
 		WallBudgetSec:    int(wallBudget / time.Second),
 		TokenBudget:      tokenBudget,
+	}
+	if yoloExplicitlySet {
+		y := yolo
+		overrides.Yolo = &y
 	}
 
 	var logger io.Writer = stderr
@@ -465,8 +542,8 @@ func printGoalStatus(w io.Writer, g *store.Goal, waves []*store.Wave) {
 	fmt.Fprintf(w, "Model / Effort:        %s / %s\n", g.Model, g.Effort)
 	fmt.Fprintf(w, "Waves:                 %d / %d (total records: %d)\n", g.CurrentWave, g.MaxWaves, len(waves))
 	fmt.Fprintf(w, "Wall Time:             %.1fs\n", g.WallSeconds)
-	fmt.Fprintf(w, "Tokens:                input=%d cache_read=%d (cache_hit_pct=%.1f%%) output=%d thinking=%d total=%d\n",
-		g.InputTokens, g.CacheReadTokens, g.CacheHitPct, g.OutputTokens, g.ThinkingTokens, g.TotalTokens)
+	fmt.Fprintf(w, "Tokens:                input=%d cache_read=%d (cache_hit_pct=%.1f%%) output=%d thinking=%d total=%d effective=%d\n",
+		g.InputTokens, g.CacheReadTokens, g.CacheHitPct, g.OutputTokens, g.ThinkingTokens, g.TotalTokens, g.EffectiveTokens)
 	fmt.Fprintf(w, "False-Done Intercepts: %d\n", g.FalseDoneIntercepts)
 	fmt.Fprintf(w, "Observation Masking:   %d outputs masked (%d bytes saved)\n", g.MaskedToolOutputs, g.MaskedBytesSaved)
 	fmt.Fprintf(w, "Quota Waits:           %d / %d\n", g.QuotaWaits, g.MaxQuotaWaits)
@@ -676,6 +753,7 @@ func writeMarkdownReport(w io.Writer, g *store.Goal, waves []*store.Wave, events
 	fmt.Fprintf(w, "| Output Tokens | %d |\n", g.OutputTokens)
 	fmt.Fprintf(w, "| Thinking Tokens | %d |\n", g.ThinkingTokens)
 	fmt.Fprintf(w, "| Total Tokens | %d |\n", g.TotalTokens)
+	fmt.Fprintf(w, "| Effective Tokens | %d |\n", g.EffectiveTokens)
 	fmt.Fprintf(w, "| False-Done Intercepts | %d |\n", g.FalseDoneIntercepts)
 	fmt.Fprintf(w, "| Masked Tool Outputs | %d (%d bytes saved) |\n", g.MaskedToolOutputs, g.MaskedBytesSaved)
 	fmt.Fprintf(w, "| Quota Waits | %d / %d |\n", g.QuotaWaits, g.MaxQuotaWaits)
@@ -722,11 +800,12 @@ func cmdHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if len(args) < 1 {
 		fmt.Fprintln(stderr, "usage: agy-persist hook <session-start|post-tool-use|stop>")
 		_, _ = io.WriteString(stdout, "{}\n")
-		return 0
+		return 1
 	}
 	if err := hooks.Dispatch(ctx, args[0], stdin, stdout); err != nil {
 		fmt.Fprintf(stderr, "hook %s error: %v\n", args[0], err)
 		_, _ = io.WriteString(stdout, "{}\n")
+		return 1
 	}
 	return 0
 }

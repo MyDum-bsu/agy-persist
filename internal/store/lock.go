@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -20,27 +21,80 @@ type WorkspaceLock struct {
 	cwd  string
 }
 
-// NormalizeWorkspacePath resolves symlinks and cleans cwd into a canonical path for locking and matching.
+// NormalizeWorkspacePath resolves symlinks (including via deepest existing ancestor) and cleans
+// path into a canonical path for locking, containment checks, and matching.
 func NormalizeWorkspacePath(cwd string) (string, error) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", fmt.Errorf("abs cwd: %w", err)
 	}
+	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
+		return filepath.Clean(resolved), nil
 	}
-	return filepath.Clean(abs), nil
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+	}
 }
 
-// AcquireWorkspaceLock acquires a non-blocking exclusive flock stored under the private 0700
-// state locks directory (~/.local/state/agy-persist/locks/<sha256(normCwd)>.lock), never inside cwd.
+// PathWithinDir returns true when targetPath is equal to or inside dirPath after canonicalization.
+// Fails closed (returns true) if either path cannot be normalized.
+func PathWithinDir(targetPath, dirPath string) bool {
+	normTarget, err1 := NormalizeWorkspacePath(targetPath)
+	normDir, err2 := NormalizeWorkspacePath(dirPath)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	rel, err := filepath.Rel(normDir, normTarget)
+	if err != nil {
+		return true
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// AcquireWorkspaceLock acquires a non-blocking exclusive flock stored under the absolute private
+// 0700 state locks directory (~/.local/state/agy-persist/locks/<sha256(normCwd)>.lock), never
+// inside cwd and never falling back to a relative path.
 func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 	normCwd, err := NormalizeWorkspacePath(cwd)
 	if err != nil {
 		return nil, err
 	}
 
-	lockDir := filepath.Join(DefaultStateDir(), "locks")
+	lockDir, stateDir, err := resolveLockDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve locks dir: %w", err)
+	}
+	if !filepath.IsAbs(lockDir) {
+		return nil, fmt.Errorf("%w: locks directory must be absolute (%q)", ErrInvalidPath, lockDir)
+	}
+	if PathWithinDir(lockDir, normCwd) {
+		return nil, fmt.Errorf("%w: workspace locks directory %s must be outside workspace %s", ErrInvalidPath, lockDir, normCwd)
+	}
+
+	if stateDir != "" {
+		if err := CreateMissingDirs0700(stateDir); err != nil {
+			return nil, fmt.Errorf("create state dir: %w", err)
+		}
+		if err := ValidatePrivateDir(stateDir, true); err != nil {
+			return nil, fmt.Errorf("validate state dir: %w", err)
+		}
+	}
 	if err := CreateMissingDirs0700(lockDir); err != nil {
 		return nil, fmt.Errorf("create locks dir: %w", err)
 	}
