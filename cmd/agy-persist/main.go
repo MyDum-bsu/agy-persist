@@ -225,7 +225,7 @@ func validateRunDBPath(dbPath, absCwd string) (string, error) {
 			return "", rErr
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", fmt.Errorf("%w: stat db %s: %v", store.ErrInvalidPath, resolvedDB, statErr)
+		return "", fmt.Errorf("%w: stat db %s: %w", store.ErrStorageIO, resolvedDB, statErr)
 	}
 	return resolvedDB, nil
 }

@@ -3,6 +3,7 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1004,18 +1005,24 @@ func TestR3Group3StopHookRegistersVerifyPGIDAndSessionStartFenced(t *testing.T) 
 		stopDone <- HandleStop(context.Background(), strings.NewReader(payload), &out)
 	}()
 
-	// Wait for Stop verify_cmd to start and confirm its PGID + start_ticks were durably stored on the active wave.
+	// Wait for Stop verify_cmd to start and confirm its PGID + start_ticks were durably stored on
+	// its own stop_executions row (leaving waves.verify_pgid untouched for outer verification!).
 	var recordedPGID int
 	var recordedTicks string
+	var waveVerifyPGID int
 	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
 		if _, err := os.Stat(readyFile); err == nil {
 			st, err := store.OpenExisting(dbPath)
 			if err == nil {
-				wv, gErr := st.GetWave(g.ID, w.WaveNum)
+				rec, found, gErr := st.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
+				wv, wErr := st.GetWave(g.ID, w.WaveNum)
 				st.Close()
-				if gErr == nil && wv.VerifyPGID > 1 {
-					recordedPGID = wv.VerifyPGID
-					recordedTicks = wv.VerifyStartTicks
+				if gErr == nil && found && rec.VerifyPGID > 1 {
+					recordedPGID = rec.VerifyPGID
+					recordedTicks = rec.VerifyStartTicks
+					if wErr == nil {
+						waveVerifyPGID = wv.VerifyPGID
+					}
 					break
 				}
 			}
@@ -1028,7 +1035,10 @@ func TestR3Group3StopHookRegistersVerifyPGIDAndSessionStartFenced(t *testing.T) 
 		t.Fatalf("HandleStop: %v", err)
 	}
 	if recordedPGID <= 1 || recordedTicks == "" {
-		t.Fatalf("expected Stop-hook verify PGID and start_ticks registered on active wave, got pgid=%d ticks=%q", recordedPGID, recordedTicks)
+		t.Fatalf("expected Stop-hook verify PGID and start_ticks registered on stop_executions, got pgid=%d ticks=%q", recordedPGID, recordedTicks)
+	}
+	if waveVerifyPGID != 0 {
+		t.Fatalf("expected Stop-hook verify registration not to clobber waves.verify_pgid, got %d", waveVerifyPGID)
 	}
 
 	// Verify metadata is cleared once verify process group is confirmed gone.
@@ -1037,12 +1047,12 @@ func TestR3Group3StopHookRegistersVerifyPGIDAndSessionStartFenced(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer stAfter.Close()
-	wAfter, err := stAfter.GetWave(g.ID, w.WaveNum)
-	if err != nil {
-		t.Fatal(err)
+	recAfter, foundAfter, err := stAfter.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
+	if err != nil || !foundAfter {
+		t.Fatalf("GetStopExecution after exit: found=%v err=%v", foundAfter, err)
 	}
-	if wAfter.VerifyPGID != 0 || wAfter.VerifyPID != 0 {
-		t.Fatalf("expected Stop verify metadata cleared after exit, got %+v", wAfter)
+	if recAfter.VerifyPGID != 0 || recAfter.VerifyPID != 0 {
+		t.Fatalf("expected Stop verify metadata cleared after exit, got %+v", recAfter)
 	}
 }
 
@@ -1145,7 +1155,7 @@ func TestR3Group5FullDeadlineStopReplayAbandonedReclaimAndStorageErrors(t *testi
 			st.Close()
 			t.Fatalf("seed pending reservation: resv=%+v err=%v", resv, err)
 		}
-		if err := st.SetWaveVerifyProcess(g.ID, w.WaveNum, runGen, orphanVPID, orphanVPID, orphanVTicks); err != nil {
+		if err := st.SetStopExecutionVerifyProcessContext(context.Background(), g.ID, w.WaveNum, runGen, 0, deadOwnerPID, deadOwnerTicks, orphanVPID, orphanVPID, orphanVTicks); err != nil {
 			st.Close()
 			t.Fatal(err)
 		}
@@ -1297,4 +1307,379 @@ func TestR3Group7StopHookInternalDirSymlinkInvalidatesCachedFailure(t *testing.T
 		t.Fatalf("expected active + provisional_pass + streak 0 after editing data/file behind out/current, got status=%s verify=%s streak=%d",
 			gAfter.Status, gAfter.LastVerifyStatus, gAfter.NoProgressStreak)
 	}
+}
+
+func TestR4Group3And5ConcurrentStopHooksPreservePerExecutionVerifySlots(t *testing.T) {
+	clearHookEnv(t)
+	cwd := t.TempDir()
+	ready1 := filepath.Join(t.TempDir(), "r1")
+	ready2 := filepath.Join(t.TempDir(), "r2")
+	go1 := filepath.Join(t.TempDir(), "g1")
+	go2 := filepath.Join(t.TempDir(), "g2")
+
+	// First invocation touches r1 and waits for g1; second touches r2 and waits for g2.
+	verifyCmd := fmt.Sprintf(`
+		if mkdir %q 2>/dev/null; then
+			while [ ! -f %q ]; do sleep 0.02; done
+			exit 0
+		else
+			mkdir -p %q
+			while [ ! -f %q ]; do sleep 0.02; done
+			exit 0
+		fi
+	`, ready1, go1, ready2, go2)
+
+	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+		Objective:        "concurrent distinct execution_num stop hooks do not clear each other",
+		Cwd:              cwd,
+		VerifyCmd:        verifyCmd,
+		VerifyTimeoutSec: 15,
+	})
+	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+	payload1 := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+	payload2 := fmt.Sprintf(`{"executionNum":2,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+
+	err1Ch := make(chan error, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		err1Ch <- HandleStop(context.Background(), strings.NewReader(payload1), &out)
+	}()
+	// Wait until exec 1 has started and registered its verifier.
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(ready1); err == nil {
+			break
+		}
+	}
+	go func() {
+		var out bytes.Buffer
+		err2Ch <- HandleStop(context.Background(), strings.NewReader(payload2), &out)
+	}()
+
+	// Wait until BOTH exec 1 and exec 2 have active distinct verify PGIDs recorded.
+	var pgid1, pgid2 int
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
+		st, err := store.OpenExisting(dbPath)
+		if err != nil {
+			continue
+		}
+		r1, f1, _ := st.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
+		r2, f2, _ := st.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
+		st.Close()
+		if f1 && f2 && r1.VerifyPGID > 1 && r2.VerifyPGID > 1 {
+			pgid1 = r1.VerifyPGID
+			pgid2 = r2.VerifyPGID
+			break
+		}
+	}
+	if pgid1 <= 1 || pgid2 <= 1 || pgid1 == pgid2 {
+		_ = os.WriteFile(go1, []byte("ok"), 0o600)
+		_ = os.WriteFile(go2, []byte("ok"), 0o600)
+		<-err1Ch
+		<-err2Ch
+		t.Fatalf("expected distinct live verify PGIDs for exec 1 and exec 2, got pgid1=%d pgid2=%d", pgid1, pgid2)
+	}
+
+	// Let exec 1 finish and clear its verifier while exec 2 is STILL running!
+	if err := os.WriteFile(go1, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-err1Ch; err != nil {
+		_ = os.WriteFile(go2, []byte("ok"), 0o600)
+		<-err2Ch
+		t.Fatalf("exec 1 failed: %v", err)
+	}
+
+	// Confirm exec 1 cleared ONLY its own verify slot while exec 2's live verify slot is STILL intact!
+	stMid, err := store.OpenExisting(dbPath)
+	if err != nil {
+		_ = os.WriteFile(go2, []byte("ok"), 0o600)
+		<-err2Ch
+		t.Fatal(err)
+	}
+	r1Mid, _, _ := stMid.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
+	r2Mid, _, _ := stMid.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
+	stMid.Close()
+
+	if r1Mid.VerifyPGID != 0 {
+		t.Fatalf("expected exec 1 verify slot cleared, got %+v", r1Mid)
+	}
+	if r2Mid.VerifyPGID != pgid2 {
+		_ = os.WriteFile(go2, []byte("ok"), 0o600)
+		<-err2Ch
+		t.Fatalf("REGRESSION: exec 1 cleared exec 2's live verify slot! want pgid=%d got %+v", pgid2, r2Mid)
+	}
+
+	// Now let exec 2 finish cleanly.
+	if err := os.WriteFile(go2, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("exec 2 failed: %v", err)
+	}
+	stEnd, err := store.OpenExisting(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stEnd.Close()
+	r2End, _, _ := stEnd.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
+	if r2End.VerifyPGID != 0 {
+		t.Fatalf("expected exec 2 verify slot cleared after exit, got %+v", r2End)
+	}
+}
+
+func TestR4Group5StopDeadlineEnforcedThroughCommitAndSidecarStatErrors(t *testing.T) {
+	// 1. Owner MUST enforce its recorded opDeadline through commit (never stalling 6x5s behind
+	//    background busy retries or committing after the deadline while duplicates give up).
+	t.Run("owner_enforces_recorded_deadline_through_commit_no_late_commit", func(t *testing.T) {
+		clearHookEnv(t)
+		origGrace := stopOpGrace
+		stopOpGrace = 1200 * time.Millisecond
+		defer func() { stopOpGrace = origGrace }()
+
+		cwd := t.TempDir()
+		verifyDone := filepath.Join(t.TempDir(), "verify.done")
+		dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+			Objective:               "stop deadline enforced through commit",
+			Cwd:                     cwd,
+			VerifyCmd:               fmt.Sprintf("touch %q; sleep 0.15; exit 1", verifyDone),
+			VerifyTimeoutSec:        1, // opDeadline = now + 1s + 1.2s = ~2.2s
+			MaxContinuationsPerWave: 5,
+			MaxNoProgress:           3,
+		})
+		setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+
+		payload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+		var out bytes.Buffer
+		start := time.Now()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- HandleStop(context.Background(), strings.NewReader(payload), &out)
+		}()
+
+		// Acquire BEGIN EXCLUSIVE as soon as verify_cmd finishes and hold it PAST opDeadline (~2.8s)!
+		locked := false
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(verifyDone); err == nil {
+				lockConn, cErr := locker.Conn(context.Background())
+				if cErr == nil {
+					if _, lErr := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); lErr == nil {
+						locked = true
+						go func() {
+							time.Sleep(2800 * time.Millisecond)
+							_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+							_ = lockConn.Close()
+						}()
+					} else {
+						_ = lockConn.Close()
+					}
+				}
+				break
+			}
+		}
+		if !locked {
+			t.Fatalf("failed to acquire SQLite exclusive lock during Stop commit window")
+		}
+
+		ownerErr := <-errCh
+		elapsed := time.Since(start)
+		if ownerErr == nil {
+			t.Fatalf("expected owner HandleStop to fail when exclusive lock held past opDeadline, got nil (out=%s)", out.String())
+		}
+		if !errors.Is(ownerErr, context.DeadlineExceeded) && !errors.Is(ownerErr, store.ErrStopDeadlineExceeded) {
+			t.Fatalf("expected deadline error from owner HandleStop, got %v", ownerErr)
+		}
+		// Previously background retries could stall up to 6x5s = 30s! Must return promptly around opDeadline (~2.2s).
+		if elapsed > 3800*time.Millisecond {
+			t.Fatalf("owner HandleStop stalled past opDeadline (elapsed=%s, expected ~2.2s)", elapsed)
+		}
+
+		// Wait for lock release and confirm NO late commit mutated stop_executions past opDeadline!
+		time.Sleep(800 * time.Millisecond)
+		stCheck, err := store.OpenExisting(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stCheck.Close()
+		rec, found, err := stCheck.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found && rec.Decision != "pending" {
+			t.Fatalf("REGRESSION: owner committed decision %q AFTER recorded opDeadline!", rec.Decision)
+		}
+	})
+
+	// 2. Transient contention ending BEFORE opDeadline commits cleanly and duplicate replays exact decision!
+	t.Run("contention_within_deadline_commits_and_duplicate_replays", func(t *testing.T) {
+		clearHookEnv(t)
+		origGrace := stopOpGrace
+		stopOpGrace = 2 * time.Second
+		defer func() { stopOpGrace = origGrace }()
+
+		cwd := t.TempDir()
+		verifyDone := filepath.Join(t.TempDir(), "verify_ok.done")
+		counterFile := filepath.Join(t.TempDir(), "count.log")
+		dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+			Objective:               "transient contention within opDeadline replays cleanly",
+			Cwd:                     cwd,
+			VerifyCmd:               fmt.Sprintf("echo run >> %q; touch %q; sleep 0.15; exit 1", counterFile, verifyDone),
+			VerifyTimeoutSec:        1, // opDeadline = now + 3s
+			MaxContinuationsPerWave: 5,
+			MaxNoProgress:           3,
+		})
+		setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+
+		payload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+		var out1, out2 bytes.Buffer
+		err1Ch := make(chan error, 1)
+		err2Ch := make(chan error, 1)
+
+		go func() {
+			err1Ch <- HandleStop(context.Background(), strings.NewReader(payload), &out1)
+		}()
+
+		// Hold BEGIN EXCLUSIVE for 700ms right after verify_cmd finishes (well inside the 2s grace),
+		// while a duplicate Stop hook arrives concurrently and waits for replay.
+		for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(verifyDone); err == nil {
+				lockConn, cErr := locker.Conn(context.Background())
+				if cErr == nil {
+					if _, lErr := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); lErr == nil {
+						go func() {
+							time.Sleep(700 * time.Millisecond)
+							_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+							_ = lockConn.Close()
+						}()
+					} else {
+						_ = lockConn.Close()
+					}
+				}
+				break
+			}
+		}
+		go func() {
+			err2Ch <- HandleStop(context.Background(), strings.NewReader(payload), &out2)
+		}()
+
+		if err1 := <-err1Ch; err1 != nil {
+			t.Fatalf("owner HandleStop failed despite contention ending inside opDeadline: %v", err1)
+		}
+		if err2 := <-err2Ch; err2 != nil {
+			t.Fatalf("duplicate HandleStop failed instead of replaying committed decision: %v", err2)
+		}
+		if out1.String() != out2.String() || !strings.Contains(out1.String(), `"continue"`) {
+			t.Fatalf("expected identical replayed continue decision:\nowner=%s\ndup=%s", out1.String(), out2.String())
+		}
+		raw, _ := os.ReadFile(counterFile)
+		if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 1 {
+			t.Fatalf("expected verify_cmd to run ONCE, got %d", len(lines))
+		}
+	})
+
+	// 3. Reservation delay does NOT restart the verification clock past the recorded opDeadline!
+	t.Run("reservation_delay_does_not_restart_verification_clock", func(t *testing.T) {
+		clearHookEnv(t)
+		origGrace := stopOpGrace
+		stopOpGrace = 1200 * time.Millisecond
+		defer func() { stopOpGrace = origGrace }()
+
+		cwd := t.TempDir()
+		dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
+			Objective:               "no verification clock restart after reservation",
+			Cwd:                     cwd,
+			VerifyCmd:               "sleep 10",
+			VerifyTimeoutSec:        1, // recorded opDeadline = start + 2.2s, verifyDeadline = start + 1s
+			MaxContinuationsPerWave: 5,
+			MaxNoProgress:           3,
+		})
+		setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
+
+		// Hold BEGIN EXCLUSIVE for 600ms across ReserveStopExecution so reservation consumes 0.6s of the 1s verify budget!
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+		lockConn, err := locker.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(600 * time.Millisecond)
+			_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+			_ = lockConn.Close()
+		}()
+
+		payload := fmt.Sprintf(`{"executionNum":0,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
+		var out bytes.Buffer
+		start := time.Now()
+		if err := HandleStop(context.Background(), strings.NewReader(payload), &out); err != nil {
+			t.Fatalf("HandleStop failed: %v", err)
+		}
+		elapsed := time.Since(start)
+		// If verification clock had restarted after the 600ms reservation delay, verify_cmd would have run
+		// until ~1.6s+ instead of timing out at ~1.0s!
+		if elapsed > 1450*time.Millisecond {
+			t.Fatalf("verification clock appears to have restarted after reservation delay (elapsed=%s, expected ~1.0s)", elapsed)
+		}
+		if !strings.Contains(out.String(), `"continue"`) {
+			t.Fatalf("expected continue output on timed-out verify_cmd, got %s", out.String())
+		}
+	})
+
+	// 4. Sidecar stat I/O errors (e.g., ENAMETOOLONG on dbPath+"-wal") MUST propagate as errors across
+	//    ALL THREE hooks (session-start, post-tool-use, stop) rather than silently becoming auth rejections!
+	t.Run("sidecar_stat_io_errors_propagate_across_all_hooks", func(t *testing.T) {
+		clearHookEnv(t)
+		cwd := t.TempDir()
+		longDir := filepath.Join(t.TempDir(), "longdir")
+		if err := os.MkdirAll(longDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(longDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// 253-byte filename is valid (<= NAME_MAX=255), while filename+"-wal" (257 bytes) triggers ENAMETOOLONG.
+		longDB := filepath.Join(longDir, strings.Repeat("a", 253))
+		if err := os.WriteFile(longDB, []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setHookEnv(t, "g-any", 1, 1, "tok-any", longDB)
+
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{"session-start", fmt.Sprintf(`{"conversationId":"c1","cwd":%q}`, cwd)},
+			{"post-tool-use", fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"%s","cwd":%q}`, strings.Repeat("A", 128), cwd)},
+			{"stop", fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)},
+		}
+		for _, tc := range cases {
+			var out bytes.Buffer
+			err := Dispatch(context.Background(), tc.name, strings.NewReader(tc.payload), &out)
+			if err == nil {
+				t.Fatalf("hook %s silently swallowed sidecar ENAMETOOLONG stat error as auth rejection (out=%s)!", tc.name, out.String())
+			}
+			if !errors.Is(err, store.ErrStorageIO) || !errors.Is(err, syscall.ENAMETOOLONG) {
+				t.Fatalf("hook %s expected ErrStorageIO wrapping ENAMETOOLONG, got %v", tc.name, err)
+			}
+		}
+	})
 }

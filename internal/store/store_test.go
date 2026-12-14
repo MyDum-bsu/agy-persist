@@ -1092,7 +1092,8 @@ func TestR3Group1StrictDBPathValidationAndReadOnlyWorkspaceCheck(t *testing.T) {
 	}
 	_ = os.Remove(walPath)
 
-	// 3. ValidateDBPath MUST return non-os.ErrNotExist stat errors on -wal/-shm sidecars.
+	// 3. ValidateDBPath MUST return non-os.ErrNotExist stat errors on -wal/-shm sidecars as ErrStorageIO
+	// (separate from ErrInvalidPath auth/policy rejection) while preserving the underlying syscall error.
 	// A 253-byte filename is valid (<= NAME_MAX=255), while filename+"-wal" (257 bytes) triggers ENAMETOOLONG.
 	longDir := filepath.Join(t.TempDir(), "longdir")
 	if err := os.MkdirAll(longDir, 0o700); err != nil {
@@ -1102,8 +1103,8 @@ func TestR3Group1StrictDBPathValidationAndReadOnlyWorkspaceCheck(t *testing.T) {
 	if err := os.WriteFile(longDB, []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ValidateDBPath(longDB, true); !errors.Is(err, ErrInvalidPath) {
-		t.Fatalf("expected ValidateDBPath to propagate ENAMETOOLONG sidecar stat error, got %v", err)
+	if _, err := ValidateDBPath(longDB, true); !errors.Is(err, ErrStorageIO) || !errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("expected ValidateDBPath to propagate ENAMETOOLONG sidecar stat error as ErrStorageIO (not ErrInvalidPath), got %v", err)
 	}
 
 	// 4. OpenExisting rejects DB inside invocation cwd (before opening) AND DB inside recorded goal.Cwd
@@ -1410,5 +1411,435 @@ func TestR3Group6CommitWaveAndGoalCompleteChecksWallDeadlineInsideTx(t *testing.
 	}
 	if wAfter.VerifyPassed || wAfter.Status != WaveActive {
 		t.Fatalf("late commit mutated wave: %+v", wAfter)
+	}
+}
+
+func snapshotDirState(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	snap := make(map[string]string, len(entries))
+	for _, e := range entries {
+		info, err := os.Lstat(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatalf("lstat %s: %v", e.Name(), err)
+		}
+		snap[e.Name()] = fmt.Sprintf("%o:%d:%d", info.Mode(), info.Size(), info.ModTime().UnixNano())
+	}
+	return snap
+}
+
+func assertDirUnchanged(t *testing.T, dir string, before map[string]string) {
+	t.Helper()
+	after := snapshotDirState(t, dir)
+	if len(before) != len(after) {
+		t.Fatalf("directory %s contents changed!\nbefore=%v\nafter=%v", dir, before, after)
+	}
+	for k, v := range before {
+		if after[k] != v {
+			t.Fatalf("directory %s entry %q changed: before=%s after=%s", dir, k, v, after[k])
+		}
+	}
+}
+
+func TestR4Group1OpenExistingSideEffectFreeWALPreflight(t *testing.T) {
+	// 1. Exact L2_VERDICT_R4 repro: private WAL database inside its own recorded workspace, cleanly closed
+	//    (no -wal/-shm on disk). OpenExisting MUST reject with ErrInvalidPath AND leave the target directory
+	//    100% unchanged (NO -wal and NO -shm created!).
+	t.Run("rejects_private_wal_db_inside_workspace_without_creating_wal_or_shm", func(t *testing.T) {
+		goalWork := t.TempDir()
+		stateDir := filepath.Join(goalWork, "state")
+		dbPath := filepath.Join(stateDir, "ledger.db")
+
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if _, err := st.CreateGoal(CreateGoalParams{
+			Objective: "wal preflight repro",
+			Cwd:       goalWork,
+			VerifyCmd: "true",
+		}); err != nil {
+			st.Close()
+			t.Fatalf("CreateGoal: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Confirm DB header is WAL mode (bytes 18-19 == 2,2) and neither -wal nor -shm exists.
+		hdr, err := os.ReadFile(dbPath)
+		if err != nil || len(hdr) < 20 {
+			t.Fatalf("read db header: len=%d err=%v", len(hdr), err)
+		}
+		if hdr[18] != 2 || hdr[19] != 2 {
+			t.Fatalf("expected WAL journal header (2,2), got (%d,%d)", hdr[18], hdr[19])
+		}
+		if _, err := os.Lstat(dbPath + "-wal"); !os.IsNotExist(err) {
+			t.Fatalf("expected no -wal after clean close, got err=%v", err)
+		}
+		if _, err := os.Lstat(dbPath + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("expected no -shm after clean close, got err=%v", err)
+		}
+
+		before := snapshotDirState(t, stateDir)
+		if _, err := OpenExisting(dbPath); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected OpenExisting to reject workspace-resident WAL DB with ErrInvalidPath, got %v", err)
+		}
+		assertDirUnchanged(t, stateDir, before)
+	})
+
+	// 2. WAL-aware preflight: a WAL DB whose workspace-resident goal exists ONLY in an uncheckpointed -wal
+	//    file (with NO -shm file on disk) MUST STILL be rejected by OpenExisting AND must NOT create -shm
+	//    or modify any file in the target directory!
+	t.Run("wal_aware_preflight_sees_uncheckpointed_wal_without_creating_shm", func(t *testing.T) {
+		goalWork := t.TempDir()
+		otherWork := t.TempDir()
+
+		// Build a live WAL DB where goal 1 (outside goalWork) is checkpointed into the main file,
+		// while goal 2 (cwd == goalWork) lives strictly in the uncheckpointed -wal file!
+		srcDir := filepath.Join(t.TempDir(), "src")
+		srcDB := filepath.Join(srcDir, "ledger.db")
+		st, err := Open(srcDB)
+		if err != nil {
+			t.Fatalf("Open src: %v", err)
+		}
+		if _, err := st.CreateGoal(CreateGoalParams{
+			Objective: "outside goal",
+			Cwd:       otherWork,
+			VerifyCmd: "true",
+		}); err != nil {
+			st.Close()
+			t.Fatalf("CreateGoal outside: %v", err)
+		}
+		if _, err := st.DB().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+			st.Close()
+			t.Fatalf("checkpoint: %v", err)
+		}
+		if _, err := st.DB().Exec(`PRAGMA wal_autocheckpoint=0;`); err != nil {
+			st.Close()
+			t.Fatalf("disable autocheckpoint: %v", err)
+		}
+		if _, err := st.CreateGoal(CreateGoalParams{
+			Objective: "uncheckpointed workspace-resident goal",
+			Cwd:       goalWork,
+			VerifyCmd: "true",
+		}); err != nil {
+			st.Close()
+			t.Fatalf("CreateGoal inside: %v", err)
+		}
+
+		// Copy ONLY main DB + non-empty -wal (NO -shm!) into goalWork/state while src is still open.
+		targetDir := filepath.Join(goalWork, "state")
+		if err := CreateMissingDirs0700(targetDir); err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+		targetDB := filepath.Join(targetDir, "uncheckpointed.db")
+		if err := copyRegularNoFollow(srcDB, targetDB); err != nil {
+			st.Close()
+			t.Fatalf("copy main db: %v", err)
+		}
+		if err := copyRegularNoFollow(srcDB+"-wal", targetDB+"-wal"); err != nil {
+			st.Close()
+			t.Fatalf("copy -wal: %v", err)
+		}
+		st.Close()
+
+		walInfo, err := os.Lstat(targetDB + "-wal")
+		if err != nil || walInfo.Size() == 0 {
+			t.Fatalf("expected non-empty copied -wal, got info=%v err=%v", walInfo, err)
+		}
+		if _, err := os.Lstat(targetDB + "-shm"); !os.IsNotExist(err) {
+			t.Fatalf("expected no -shm before OpenExisting, got err=%v", err)
+		}
+
+		before := snapshotDirState(t, targetDir)
+		if _, err := OpenExisting(targetDB); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("expected WAL-aware OpenExisting to reject uncheckpointed workspace-resident goal, got %v", err)
+		}
+		assertDirUnchanged(t, targetDir, before)
+	})
+
+	// 3. Valid WAL DB outside workspace with active writer in the same process still opens cleanly
+	//    without dropping transaction locks.
+	t.Run("valid_external_wal_db_opens_alongside_active_writer", func(t *testing.T) {
+		workDir := t.TempDir()
+		dbPath := filepath.Join(t.TempDir(), "state", "ext.db")
+		st1, err := Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st1.Close()
+		g, err := st1.CreateGoal(CreateGoalParams{
+			Objective: "external valid wal",
+			Cwd:       workDir,
+			VerifyCmd: "true",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		st2, err := OpenExisting(dbPath)
+		if err != nil {
+			t.Fatalf("OpenExisting on valid external active WAL DB failed: %v", err)
+		}
+		defer st2.Close()
+		got, err := st2.GetGoal(g.ID)
+		if err != nil || got.ID != g.ID {
+			t.Fatalf("expected goal %s from OpenExisting, got %+v err=%v", g.ID, got, err)
+		}
+	})
+}
+
+func TestR4Group3LeaderlessProcessGroupNeverSignaled(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state", "leaderless.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	g, err := s.CreateGoal(CreateGoalParams{Objective: "leaderless pgid", Cwd: t.TempDir(), VerifyCmd: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact L2_VERDICT_R4 repro: spawn a process group where the leader starts a child in the
+	// same PGID and then exits immediately, leaving a live leaderless process group!
+	descPIDFile := filepath.Join(t.TempDir(), "desc.pid")
+	cmd := exec.Command("sh", "-c", fmt.Sprintf(`sh -c 'echo $$ > "$1"; exec sleep 30' _ %q </dev/null >/dev/null 2>&1 & exit 0`, descPIDFile))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	leaderPID := cmd.Process.Pid
+	realLeaderTicks := ProcessStartTicks(leaderPID)
+	// Wait for the leader to exit and be reaped while the descendant remains alive in -leaderPID!
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("leader wait: %v", err)
+	}
+	defer func() { _ = syscall.Kill(-leaderPID, syscall.SIGKILL) }()
+
+	var descPID int
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
+		if b, err := os.ReadFile(descPIDFile); err == nil {
+			if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &descPID); err == nil && descPID > 1 {
+				break
+			}
+		}
+	}
+	if descPID <= 1 || descPID == leaderPID {
+		t.Fatalf("expected distinct descendant pid != leader %d, got %d", leaderPID, descPID)
+	}
+	if _, statErr := readProcStatErr(leaderPID); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected leader %d to be gone from /proc, got statErr=%v", leaderPID, statErr)
+	}
+	if !ProcessGroupAlive(leaderPID) {
+		t.Fatalf("expected leaderless process group %d to be alive", leaderPID)
+	}
+
+	// 1. InspectProcessGroup with intentionally wrong leader start tick "1" MUST fail closed!
+	alive, owned, err := InspectProcessGroup(leaderPID, leaderPID, "1")
+	if !alive || owned || !errors.Is(err, ErrUnresolvedProcessOwnership) {
+		t.Fatalf("expected (true, false, ErrUnresolvedProcessOwnership) for leaderless PGID with wrong tick '1', got alive=%v owned=%v err=%v", alive, owned, err)
+	}
+
+	// 2. Even with the original leader's start ticks, once leader is gone and member cannot be
+	//    independently verified against a recycled leaderless PGID, InspectProcessGroup MUST fail closed!
+	if realLeaderTicks != "" {
+		alive2, owned2, err2 := InspectProcessGroup(leaderPID, leaderPID, realLeaderTicks)
+		if !alive2 || owned2 || !errors.Is(err2, ErrUnresolvedProcessOwnership) {
+			t.Fatalf("expected (true, false, ErrUnresolvedProcessOwnership) for leaderless PGID, got alive=%v owned=%v err=%v", alive2, owned2, err2)
+		}
+	}
+
+	// 3. TerminateProcessGroup MUST NOT signal the leaderless group!
+	sig, termErr := TerminateProcessGroup(leaderPID, leaderPID, "1", 100*time.Millisecond)
+	if sig || !errors.Is(termErr, ErrUnresolvedProcessOwnership) {
+		t.Fatalf("expected (false, ErrUnresolvedProcessOwnership) from TerminateProcessGroup, got sig=%v err=%v", sig, termErr)
+	}
+	if err := syscall.Kill(descPID, 0); err != nil {
+		t.Fatalf("leaderless descendant %d was signaled unexpectedly! kill 0 err=%v", descPID, err)
+	}
+
+	// 4. RecoverOrphanedWaves refuses to recover while leaderless PGID is unresolved, keeping descendant alive!
+	if err := s.SetWaveProcess(g.ID, w.WaveNum, gen, leaderPID, leaderPID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if rec, rErr := s.RecoverOrphanedWaves(g.ID); rec != 0 || !errors.Is(rErr, ErrUnresolvedProcessOwnership) {
+		t.Fatalf("expected RecoverOrphanedWaves to fail closed with ErrUnresolvedProcessOwnership, got rec=%d err=%v", rec, rErr)
+	}
+	if err := syscall.Kill(descPID, 0); err != nil {
+		t.Fatalf("RecoverOrphanedWaves signaled unverified leaderless descendant %d! err=%v", descPID, err)
+	}
+
+	// 5. Once cleaned up (ESRCH), InspectProcessGroup returns (false, false, nil).
+	_ = syscall.Kill(-leaderPID, syscall.SIGKILL)
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
+		if !ProcessGroupAlive(leaderPID) {
+			break
+		}
+	}
+	alive3, owned3, err3 := InspectProcessGroup(leaderPID, leaderPID, "1")
+	if alive3 || owned3 || err3 != nil {
+		t.Fatalf("expected (false, false, nil) after confirmed ESRCH, got alive=%v owned=%v err=%v", alive3, owned3, err3)
+	}
+}
+
+func TestR4Group3And5PerExecutionVerifySlotIsolationAndReclaim(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state", "verify_slots.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	g, err := s.CreateGoal(CreateGoalParams{Objective: "verify slot isolation", Cwd: t.TempDir(), VerifyCmd: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spawnSleepGroup := func() (int, string, func()) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", "exec sleep 30")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := cmd.Process.Pid
+		ticks := ProcessStartTicks(pid)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		cleanup := func() {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			<-done
+		}
+		return pid, ticks, cleanup
+	}
+
+	// Dummy owner A (will die) and dummy owner B (stays alive).
+	ownerACmd := exec.Command("sh", "-c", "exec sleep 30")
+	if err := ownerACmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ownerAPID := ownerACmd.Process.Pid
+	ownerATicks := ProcessStartTicks(ownerAPID)
+	ownerBCmd := exec.Command("sh", "-c", "exec sleep 30")
+	if err := ownerBCmd.Start(); err != nil {
+		_ = ownerACmd.Process.Kill()
+		_ = ownerACmd.Wait()
+		t.Fatal(err)
+	}
+	ownerBPID := ownerBCmd.Process.Pid
+	ownerBTicks := ProcessStartTicks(ownerBPID)
+	defer func() {
+		_ = ownerBCmd.Process.Kill()
+		_ = ownerBCmd.Wait()
+	}()
+
+	// Spawn 3 distinct live verifier process groups: VA (exec 1), VB (exec 2), VO (outer wave verifier).
+	vaPID, vaTicks, cleanupVA := spawnSleepGroup()
+	defer cleanupVA()
+	vbPID, vbTicks, cleanupVB := spawnSleepGroup()
+	defer cleanupVB()
+	voPID, voTicks, cleanupVO := spawnSleepGroup()
+	defer cleanupVO()
+
+	// Execution A reserves exec=1 and registers VA.
+	dl := time.Now().Add(30 * time.Second)
+	if resv, err := s.ReserveStopExecution(context.Background(), g.ID, w.WaveNum, gen, 1, ownerAPID, ownerATicks, dl); err != nil || !resv.Reserved {
+		t.Fatalf("reserve A: resv=%+v err=%v", resv, err)
+	}
+	if err := s.SetStopExecutionVerifyProcessContext(context.Background(), g.ID, w.WaveNum, gen, 1, ownerAPID, ownerATicks, vaPID, vaPID, vaTicks); err != nil {
+		t.Fatalf("register VA: %v", err)
+	}
+
+	// Execution B reserves exec=2 and registers VB. Outer supervisor registers VO on waves.
+	if resv, err := s.ReserveStopExecution(context.Background(), g.ID, w.WaveNum, gen, 2, ownerBPID, ownerBTicks, dl); err != nil || !resv.Reserved {
+		t.Fatalf("reserve B: resv=%+v err=%v", resv, err)
+	}
+	if err := s.SetStopExecutionVerifyProcessContext(context.Background(), g.ID, w.WaveNum, gen, 2, ownerBPID, ownerBTicks, vbPID, vbPID, vbTicks); err != nil {
+		t.Fatalf("register VB: %v", err)
+	}
+	if err := s.SetWaveVerifyProcess(g.ID, w.WaveNum, gen, voPID, voPID, voTicks); err != nil {
+		t.Fatalf("register VO: %v", err)
+	}
+
+	// Overwriting VO with a different verifier MUST be rejected with ErrVerifySlotOccupied!
+	if err := s.SetWaveVerifyProcess(g.ID, w.WaveNum, gen, vbPID, vbPID, vbTicks); !errors.Is(err, ErrVerifySlotOccupied) {
+		t.Fatalf("expected ErrVerifySlotOccupied when overwriting active wave verify slot, got %v", err)
+	}
+	// Clearing VO with wrong identity MUST fail and leave VO intact!
+	if err := s.ClearWaveVerifyProcess(g.ID, w.WaveNum, gen, vbPID, vbPID, vbTicks); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("expected ErrStaleGeneration when clearing wave verify slot with wrong identity, got %v", err)
+	}
+	// Clearing B's Stop verify slot with A's owner or VA's identity MUST fail and leave VB intact!
+	if err := s.ClearStopExecutionVerifyProcessContext(context.Background(), g.ID, w.WaveNum, gen, 2, ownerAPID, ownerATicks, vbPID, vbPID, vbTicks); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("expected ErrStaleGeneration when clearing exec 2 with wrong owner, got %v", err)
+	}
+	if err := s.ClearStopExecutionVerifyProcessContext(context.Background(), g.ID, w.WaveNum, gen, 2, ownerBPID, ownerBTicks, vaPID, vaPID, vaTicks); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("expected ErrStaleGeneration when clearing exec 2 with wrong verify identity, got %v", err)
+	}
+
+	// Owner A dies; a new caller reclaims exec=1.
+	// Reclaiming A MUST terminate ONLY VA and MUST NOT kill or clear live VB (exec=2) or VO (outer wave)!
+	_ = ownerACmd.Process.Kill()
+	_ = ownerACmd.Wait()
+
+	reclaimResv, err := s.ReserveStopExecution(context.Background(), g.ID, w.WaveNum, gen, 1, os.Getpid(), ProcessStartTicks(os.Getpid()), dl)
+	if err != nil || !reclaimResv.Reserved {
+		t.Fatalf("reclaim A failed: resv=%+v err=%v", reclaimResv, err)
+	}
+	if ProcessGroupAlive(vaPID) {
+		t.Fatalf("expected dead owner A's orphaned verifier VA (%d) to be terminated on reclaim", vaPID)
+	}
+	if !ProcessGroupAlive(vbPID) {
+		t.Fatalf("REGRESSION: reclaiming dead execution A killed live execution B's verifier VB (%d)!", vbPID)
+	}
+	if !ProcessGroupAlive(voPID) {
+		t.Fatalf("REGRESSION: reclaiming dead execution A killed live outer wave verifier VO (%d)!", voPID)
+	}
+
+	// Verify B's and VO's metadata remain completely intact in SQLite!
+	recB, foundB, err := s.GetStopExecution(context.Background(), g.ID, w.WaveNum, gen, 2)
+	if err != nil || !foundB || recB.VerifyPID != vbPID || recB.VerifyPGID != vbPID || recB.VerifyStartTicks != vbTicks {
+		t.Fatalf("execution B verify slot was clobbered! found=%v rec=%+v err=%v", foundB, recB, err)
+	}
+	wCur, err := s.GetWave(g.ID, w.WaveNum)
+	if err != nil || wCur.VerifyPID != voPID || wCur.VerifyPGID != voPID || wCur.VerifyStartTicks != voTicks {
+		t.Fatalf("outer wave verify slot was clobbered! wave=%+v err=%v", wCur, err)
+	}
+
+	// RecoverOrphanedWaves MUST cleanly terminate BOTH remaining live verifiers (VB in stop_executions AND VO in waves)!
+	recovered, err := s.RecoverOrphanedWaves(g.ID)
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverOrphanedWaves: recovered=%d err=%v", recovered, err)
+	}
+	if ProcessGroupAlive(vbPID) {
+		t.Fatalf("expected RecoverOrphanedWaves to terminate stop_executions verifier VB (%d)", vbPID)
+	}
+	if ProcessGroupAlive(voPID) {
+		t.Fatalf("expected RecoverOrphanedWaves to terminate outer wave verifier VO (%d)", voPID)
+	}
+	recBAfter, _, _ := s.GetStopExecution(context.Background(), g.ID, w.WaveNum, gen, 2)
+	if recBAfter.VerifyPGID != 0 || recBAfter.VerifyPID != 0 {
+		t.Fatalf("expected RecoverOrphanedWaves to clear stop_executions verify metadata, got %+v", recBAfter)
 	}
 }

@@ -1612,3 +1612,291 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c-det","status":"S
 		t.Fatalf("detached outer verifier child pid %d survived RunGoal completion! err=%v", bgPID, err)
 	}
 }
+
+func TestR4Group6ShortVerifyTimeoutDuringRegistrationNotBudgetLimited(t *testing.T) {
+	setupGitCwd := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init")
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "README.md")
+		runGit("commit", "-m", "init")
+		return dir
+	}
+
+	// 1. Exact L2_VERDICT_R4 repro: short verify_timeout (1s) expires during outer verify process
+	//    registration while ample wall budget (30s) still remains. Goal MUST NOT become budget_limited;
+	//    wave 1 records a normal verify timeout and wave 2 completes cleanly!
+	t.Run("short_verify_timeout_during_registration_does_not_mark_budget_limited", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := setupGitCwd(t)
+		dbPath := filepath.Join(t.TempDir(), "state", "short_verify_reg.db")
+		w1VerifyRan := filepath.Join(t.TempDir(), "w1_verify_ran.log")
+
+		fakeAgy := writeFakeAgy(t, `
+wave="${AGY_PERSIST_WAVE:-1}"
+if [ "$wave" = "1" ]; then
+  sleep 0.12
+fi
+printf '{"event":"result","result":{"conversation_id":"c-w%s","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}\n' "$wave"
+`)
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:        "short verify timeout during registration with wall budget remaining",
+			Cwd:              cwd,
+			VerifyCmd:        fmt.Sprintf("echo ok >> %q; exit 0", w1VerifyRan),
+			AgyBin:           fakeAgy,
+			VerifyTimeoutSec: 1,
+			WallBudgetSec:    30,
+			WaveTimeoutSec:   15,
+			MaxWaves:         2,
+			MaxNoProgress:    3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+
+		type runRes struct {
+			goal *store.Goal
+			err  error
+		}
+		doneCh := make(chan runRes, 1)
+		go func() {
+			fg, rErr := New(st, nil).RunGoal(context.Background(), g.ID)
+			doneCh <- runRes{goal: fg, err: rErr}
+		}()
+
+		// Record wall_seconds once wave 1 has started (while fakeAgy sleeps 120ms), then wait until
+		// post-wave syncWallLive increments wall_seconds AFTER runWaveProcess's final persistence pass!
+		// Immediately hold BEGIN IMMEDIATE for 1.35s (> VerifyTimeoutSec=1s, << WallBudgetSec=30s)
+		// across wave 1's outer verify registration!
+		wallDuringWave1 := -1.0
+		locked := false
+		for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(1 * time.Millisecond) {
+			cur, gErr := st.GetGoal(g.ID)
+			if gErr != nil || cur.CurrentWave != 1 {
+				continue
+			}
+			if wallDuringWave1 < 0 {
+				wallDuringWave1 = cur.WallSeconds
+				continue
+			}
+			if cur.WallSeconds > wallDuringWave1 {
+				lockConn, cErr := locker.Conn(context.Background())
+				if cErr == nil {
+					if _, lErr := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); lErr == nil {
+						locked = true
+						time.Sleep(1350 * time.Millisecond)
+						_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+						_ = lockConn.Close()
+					} else {
+						_ = lockConn.Close()
+					}
+				}
+				break
+			}
+		}
+		if !locked {
+			t.Fatalf("failed to acquire SQLite write lock before wave 1 outer verify registration")
+		}
+
+		rr := <-doneCh
+		if rr.err != nil {
+			t.Fatalf("RunGoal returned unexpected error: %v", rr.err)
+		}
+		if rr.goal == nil || rr.goal.Status == store.StatusBudgetLimited {
+			t.Fatalf("REGRESSION: short verify timeout during registration marked goal budget_limited with ~28s wall remaining! goal=%+v", rr.goal)
+		}
+		if rr.goal.Status != store.StatusComplete {
+			t.Fatalf("expected goal to recover on wave 2 and complete, got status=%q waves=%d", rr.goal.Status, rr.goal.CurrentWave)
+		}
+
+		events, err := st.ListEvents(g.ID, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawRegTimeout := false
+		for _, ev := range events {
+			if ev.EventType == "outer_verify_fail" && strings.Contains(ev.Message, "during process registration") {
+				sawRegTimeout = true
+			}
+		}
+		if !sawRegTimeout {
+			t.Fatalf("test did not exercise wave 1 outer verify registration timeout path; events=%+v", events)
+		}
+	})
+
+	// 2. Positive control: when the ACTUAL wall budget expires during outer verify registration,
+	//    the goal MUST still transition cleanly to budget_limited!
+	t.Run("actual_wall_expiry_during_verify_registration_marks_budget_limited", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		cwd := setupGitCwd(t)
+		dbPath := filepath.Join(t.TempDir(), "state", "wall_verify_reg.db")
+
+		fakeAgy := writeFakeAgy(t, `
+sleep 0.12
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-wall","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`)
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		g, err := st.CreateGoal(store.CreateGoalParams{
+			Objective:        "actual wall budget expiry during outer verify registration",
+			Cwd:              cwd,
+			VerifyCmd:        "exit 0",
+			AgyBin:           fakeAgy,
+			VerifyTimeoutSec: 30,
+			WallBudgetSec:    1,
+			WaveTimeoutSec:   15,
+			MaxWaves:         2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		locker, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer locker.Close()
+
+		type runRes struct {
+			goal *store.Goal
+			err  error
+		}
+		doneCh := make(chan runRes, 1)
+		runStart := time.Now()
+		go func() {
+			fg, rErr := New(st, nil).RunGoal(context.Background(), g.ID)
+			doneCh <- runRes{goal: fg, err: rErr}
+		}()
+
+		wallDuringWave1 := -1.0
+		locked := false
+		for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(1 * time.Millisecond) {
+			cur, gErr := st.GetGoal(g.ID)
+			if gErr != nil || cur.CurrentWave != 1 {
+				continue
+			}
+			if wallDuringWave1 < 0 {
+				wallDuringWave1 = cur.WallSeconds
+				continue
+			}
+			if cur.WallSeconds > wallDuringWave1 {
+				lockConn, cErr := locker.Conn(context.Background())
+				if cErr == nil {
+					if _, lErr := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); lErr == nil {
+						locked = true
+						rem := time.Until(runStart.Add(1300 * time.Millisecond))
+						if rem > 0 {
+							time.Sleep(rem)
+						}
+						_, _ = lockConn.ExecContext(context.Background(), "ROLLBACK")
+						_ = lockConn.Close()
+					} else {
+						_ = lockConn.Close()
+					}
+				}
+				break
+			}
+		}
+		if !locked {
+			t.Fatalf("failed to acquire SQLite write lock across wallDeadline")
+		}
+
+		rr := <-doneCh
+		if rr.err != nil {
+			t.Fatalf("RunGoal returned error: %v", rr.err)
+		}
+		if rr.goal == nil || rr.goal.Status != store.StatusBudgetLimited {
+			t.Fatalf("expected budget_limited on actual wall expiry during verify registration, got %+v", rr.goal)
+		}
+		events, err := st.ListEvents(g.ID, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawWallReg := false
+		for _, ev := range events {
+			if ev.EventType == "wall_budget_exceeded" && strings.Contains(ev.Message, "outer verify registration") {
+				sawWallReg = true
+			}
+		}
+		if !sawWallReg {
+			t.Fatalf("expected wall_budget_exceeded during outer verify registration event; events=%+v", events)
+		}
+	})
+}
+
+func TestR4Group7IsQuotaErrorRejectsConfigParseFalsePositives(t *testing.T) {
+	// Exact L2_VERDICT_R4 repros and related config/validation/negation non-provider messages MUST return false!
+	for _, msg := range []string{
+		"config parse error: quota field exceeded maximum length",
+		"config parse failed: rate limit must not be exceeded",
+		"quota field exceeded maximum length",
+		"rate limit must not be exceeded",
+		"validation error: rate limit should not be exceeded",
+		"rate limit for field was not exceeded",
+		"You have not exceeded your rate limit",
+		"YAML parse error: rate_limit property exceeded max value",
+		"schema validation failed: quota exceeded allowed bytes",
+		"config error: usage limit cannot be exceeded during startup",
+		"failed to parse rate limit configuration",
+		"disk quota exceeded",
+		"EDQUOT",
+	} {
+		if IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=false for non-provider config/validation error %q", msg)
+		}
+	}
+
+	// Genuine possessive & provider exhaustion messages MUST still return true!
+	for _, msg := range []string{
+		"You have exceeded your rate limit",
+		"You exceeded your current quota, please check your plan and billing details",
+		"exceeded your quota",
+		"rate limit for model gemini-4-neon exceeded",
+		"rate limit has been exceeded",
+		"quota for this project was exhausted",
+		"You have reached your daily usage limit",
+		"Your account hit its API rate limit",
+		"Rate limit reached for gpt-4 in organization org-123 on tokens per min",
+		"Quota exceeded for quota metric 'Generate Content API requests per minute'",
+		"Requests are being throttled due to rate limit",
+		"Please do not retry immediately; your quota has been exceeded",
+		"HTTP 429 Too Many Requests",
+		"RESOURCE_EXHAUSTED",
+	} {
+		if !IsQuotaError(StreamSummary{Status: "ERROR", Error: msg}, "") {
+			t.Fatalf("expected IsQuotaError=true for genuine provider exhaustion error %q", msg)
+		}
+	}
+}

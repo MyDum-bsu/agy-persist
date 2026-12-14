@@ -943,6 +943,9 @@ func runShellWithContext(runCtx, parentCtx context.Context, cwd, command string,
 			<-watchDone
 			<-done
 			cErr := terminateVerifyProcessGroup(pgid, 0)
+			if errors.Is(err, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				return 124, true, fmt.Sprintf("verify process registration timed out: %v", err), err, cErr
+			}
 			return 1, false, fmt.Sprintf("failed to register verify process: %v", err), err, cErr
 		}
 		if err := releaseGate(); err != nil {

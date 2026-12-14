@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,8 +17,15 @@ import (
 	"time"
 
 	"agy-persist/internal/verify"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
+
+func init() {
+	// Use Linux Open File Description (OFD) locks when available so read-only file opens
+	// (such as WAL-aware snapshot preflights in the same process) never strip SQLite's
+	// transaction locks on database files.
+	_, _ = sqlite.OFDLocking(true)
+}
 
 // Goal statuses.
 const (
@@ -44,15 +52,18 @@ const (
 
 // Sentinel errors returned by Store operations.
 var (
-	ErrNotFound           = errors.New("not found")
-	ErrStaleGeneration    = errors.New("stale run generation or inactive wave")
-	ErrGoalNotActive      = errors.New("goal is not active")
-	ErrInvalidPath        = errors.New("unsafe or invalid state path")
-	ErrStopInFlight       = errors.New("stop execution is already in-flight")
-	ErrWallBudgetExceeded = errors.New("wall budget exceeded")
+	ErrNotFound             = errors.New("not found")
+	ErrStaleGeneration      = errors.New("stale run generation or inactive wave")
+	ErrGoalNotActive        = errors.New("goal is not active")
+	ErrInvalidPath          = errors.New("unsafe or invalid state path")
+	ErrStorageIO            = errors.New("ledger storage I/O error")
+	ErrStopInFlight         = errors.New("stop execution is already in-flight")
+	ErrStopDeadlineExceeded = errors.New("stop execution deadline exceeded")
+	ErrVerifySlotOccupied   = errors.New("verify process slot already occupied")
+	ErrWallBudgetExceeded   = errors.New("wall budget exceeded")
 )
 
-const latestSchemaVersion = 4
+const latestSchemaVersion = 5
 
 // TokenUsage aggregates model token usage across steps or waves.
 type TokenUsage struct {
@@ -237,11 +248,14 @@ type StopReservation struct {
 
 // StopExecutionRecord represents a row in stop_executions for replay polling and owner liveness checks.
 type StopExecutionRecord struct {
-	Decision        string
-	Reason          string
-	OwnerPID        int
-	OwnerStartTicks string
-	DeadlineAt      string
+	Decision         string
+	Reason           string
+	OwnerPID         int
+	OwnerStartTicks  string
+	DeadlineAt       string
+	VerifyPID        int
+	VerifyPGID       int
+	VerifyStartTicks string
 }
 
 // StopFailParams configures an atomic Stop-hook verification failure update and continuation reservation.
@@ -408,7 +422,10 @@ func CreateMissingDirs0700(dir string) error {
 func ValidatePrivateDir(dir string, strictPrivate bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("%w: stat dir %s: %v", ErrInvalidPath, dir, err)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return fmt.Errorf("%w: stat dir %s: %w", ErrInvalidPath, dir, err)
+		}
+		return fmt.Errorf("%w: stat dir %s: %w", ErrStorageIO, dir, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: directory %s must not be a symlink", ErrInvalidPath, dir)
@@ -441,7 +458,7 @@ func validateDBSidecars(abs string) error {
 			if errors.Is(serr, os.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("%w: stat db sidecar %s: %v", ErrInvalidPath, sidecar, serr)
+			return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, sidecar, serr)
 		}
 		if sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() {
 			return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, sidecar)
@@ -482,13 +499,19 @@ func ValidateDBPath(dbPath string, requireExists bool) (string, error) {
 	}
 	info, err := os.Lstat(abs)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && !requireExists {
-			if sideErr := validateDBSidecars(abs); sideErr != nil {
-				return "", sideErr
+		if errors.Is(err, os.ErrNotExist) {
+			if !requireExists {
+				if sideErr := validateDBSidecars(abs); sideErr != nil {
+					return "", sideErr
+				}
+				return abs, nil
 			}
-			return abs, nil
+			return "", fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, abs, err)
 		}
-		return "", fmt.Errorf("%w: stat db %s: %v", ErrInvalidPath, abs, err)
+		if errors.Is(err, syscall.ENOTDIR) {
+			return "", fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, abs, err)
+		}
+		return "", fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, abs, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("%w: db file %s must not be a symlink", ErrInvalidPath, abs)
@@ -524,16 +547,61 @@ func sqliteReadOnlyDSN(path string) string {
 	u := &url.URL{
 		Scheme:   "file",
 		Path:     path,
-		RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)",
+		RawQuery: "mode=ro&immutable=1&_pragma=query_only(1)",
 	}
 	return u.String()
 }
 
-// InspectExistingDBWorkspacesReadOnly opens an already-validated disk ledger strictly read-only
-// (without WAL switching, schema migrations, or any SQLite writes) and rejects the ledger if it
-// resides inside the recorded workspace cwd of goalID (or any recorded goal when goalID == "").
-func InspectExistingDBWorkspacesReadOnly(absDB, goalID string) error {
-	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(absDB))
+func sqliteSnapshotInspectDSN(path string) string {
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: "_pragma=busy_timeout(5000)",
+	}
+	return u.String()
+}
+
+func copyRegularNoFollow(srcPath, dstPath string) error {
+	src, err := os.OpenFile(srcPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrInvalidPath, srcPath)
+	}
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	chmodErr := dst.Chmod(0o600)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if chmodErr != nil {
+		return chmodErr
+	}
+	return closeErr
+}
+
+func statChanged(a, b os.FileInfo) bool {
+	if (a == nil) != (b == nil) {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	return a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime())
+}
+
+func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) error {
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("open sqlite read-only: %w", err)
 	}
@@ -541,8 +609,10 @@ func InspectExistingDBWorkspacesReadOnly(absDB, goalID string) error {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec("PRAGMA query_only=ON;"); err != nil {
-		return fmt.Errorf("set query_only: %w", err)
+	if setQueryOnly {
+		if _, err := db.Exec("PRAGMA query_only=ON;"); err != nil {
+			return fmt.Errorf("set query_only: %w", err)
+		}
 	}
 	var tbl string
 	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='goals'`).Scan(&tbl); err != nil {
@@ -580,6 +650,160 @@ func InspectExistingDBWorkspacesReadOnly(absDB, goalID string) error {
 		}
 	}
 	return rows.Err()
+}
+
+func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
+	tmpDir, err := os.MkdirTemp("", "agy-persist-preflight-*")
+	if err != nil {
+		return fmt.Errorf("%w: create preflight temp dir: %w", ErrStorageIO, err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return fmt.Errorf("%w: chmod preflight temp dir: %w", ErrStorageIO, err)
+	}
+
+	tmpDB := filepath.Join(tmpDir, "ledger.db")
+	walSrc := absDB + "-wal"
+	journalSrc := absDB + "-journal"
+	tmpWAL := tmpDB + "-wal"
+	tmpSHM := tmpDB + "-shm"
+	tmpJournal := tmpDB + "-journal"
+
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		dbBefore, err := os.Lstat(absDB)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: stat db %s: %w", ErrInvalidPath, absDB, err)
+			}
+			return fmt.Errorf("%w: stat db %s: %w", ErrStorageIO, absDB, err)
+		}
+		walBefore, walErr := os.Lstat(walSrc)
+		if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, walSrc, walErr)
+		}
+		jBefore, jErr := os.Lstat(journalSrc)
+		if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, journalSrc, jErr)
+		}
+
+		_ = os.Remove(tmpSHM)
+		_ = os.Remove(tmpWAL)
+		_ = os.Remove(tmpJournal)
+
+		if err := copyRegularNoFollow(absDB, tmpDB); err != nil {
+			if errors.Is(err, ErrInvalidPath) {
+				return err
+			}
+			return fmt.Errorf("%w: copy db for preflight: %w", ErrStorageIO, err)
+		}
+		if walErr == nil && walBefore.Size() > 0 {
+			if err := copyRegularNoFollow(walSrc, tmpWAL); err != nil {
+				if errors.Is(err, os.ErrNotExist) && attempt+1 < 5 {
+					time.Sleep(15 * time.Millisecond)
+					continue
+				}
+				if errors.Is(err, ErrInvalidPath) {
+					return err
+				}
+				return fmt.Errorf("%w: copy wal for preflight: %w", ErrStorageIO, err)
+			}
+		}
+		if jErr == nil && jBefore.Size() > 0 {
+			if err := copyRegularNoFollow(journalSrc, tmpJournal); err != nil {
+				if errors.Is(err, os.ErrNotExist) && attempt+1 < 5 {
+					time.Sleep(15 * time.Millisecond)
+					continue
+				}
+				if errors.Is(err, ErrInvalidPath) {
+					return err
+				}
+				return fmt.Errorf("%w: copy journal for preflight: %w", ErrStorageIO, err)
+			}
+		}
+
+		dbAfter, err := os.Lstat(absDB)
+		if err != nil {
+			return fmt.Errorf("%w: restat db %s: %w", ErrStorageIO, absDB, err)
+		}
+		walAfter, walAfterErr := os.Lstat(walSrc)
+		if walAfterErr != nil && !errors.Is(walAfterErr, os.ErrNotExist) {
+			return fmt.Errorf("%w: restat db sidecar %s: %w", ErrStorageIO, walSrc, walAfterErr)
+		}
+		jAfter, jAfterErr := os.Lstat(journalSrc)
+		if jAfterErr != nil && !errors.Is(jAfterErr, os.ErrNotExist) {
+			return fmt.Errorf("%w: restat db sidecar %s: %w", ErrStorageIO, journalSrc, jAfterErr)
+		}
+		if (statChanged(dbBefore, dbAfter) || statChanged(walBefore, walAfter) || statChanged(jBefore, jAfter)) && attempt+1 < 5 {
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+
+		// Inspect the private disposable copy (allowing SQLite to replay copied -wal/-journal inside tmpDir
+		// without ever touching the source directory!).
+		inspectErr := inspectSQLiteWorkspacesDSN(sqliteSnapshotInspectDSN(tmpDB), absDB, goalID, false)
+		if inspectErr == nil || errors.Is(inspectErr, ErrInvalidPath) || errors.Is(inspectErr, ErrNotFound) {
+			return inspectErr
+		}
+		lastErr = inspectErr
+		if attempt+1 < 5 {
+			// Re-check whether the source changed concurrently (e.g., checkpoint raced our copy).
+			if dbNow, e1 := os.Lstat(absDB); e1 == nil {
+				walNow, _ := os.Lstat(walSrc)
+				if statChanged(dbAfter, dbNow) || statChanged(walAfter, walNow) {
+					time.Sleep(15 * time.Millisecond)
+					continue
+				}
+			}
+		}
+		return lastErr
+	}
+	return lastErr
+}
+
+// InspectExistingDBWorkspacesReadOnly inspects an already-validated disk ledger with ZERO
+// filesystem side effects in the target directory (never creating or mutating -wal, -shm, or
+// -journal files and never migrating schema), while remaining fully WAL-aware when uncheckpointed
+// WAL frames exist. Rejects the ledger if it resides inside the recorded workspace cwd of goalID
+// (or any recorded goal when goalID == "").
+func InspectExistingDBWorkspacesReadOnly(absDB, goalID string) error {
+	walSrc := absDB + "-wal"
+	journalSrc := absDB + "-journal"
+
+	walInfo, walErr := os.Lstat(walSrc)
+	if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, walSrc, walErr)
+	}
+	if walErr == nil && (walInfo.Mode()&os.ModeSymlink != 0 || !walInfo.Mode().IsRegular()) {
+		return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, walSrc)
+	}
+	jInfo, jErr := os.Lstat(journalSrc)
+	if jErr != nil && !errors.Is(jErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat db sidecar %s: %w", ErrStorageIO, journalSrc, jErr)
+	}
+	if jErr == nil && (jInfo.Mode()&os.ModeSymlink != 0 || !jInfo.Mode().IsRegular()) {
+		return fmt.Errorf("%w: db sidecar %s must be a regular non-symlink file", ErrInvalidPath, journalSrc)
+	}
+
+	hasWAL := walErr == nil && walInfo.Size() > 0
+	hasJournal := jErr == nil && jInfo.Size() > 0
+	if !hasWAL && !hasJournal {
+		// No uncheckpointed WAL or hot journal exists: immutable=1 reads the main DB file directly
+		// with zero locks and zero -wal/-shm creation in the target directory.
+		err := inspectSQLiteWorkspacesDSN(sqliteReadOnlyDSN(absDB), absDB, goalID, true)
+		// Re-check whether a concurrent writer populated -wal or -journal during our immutable read.
+		if postWAL, pErr := os.Lstat(walSrc); pErr == nil && postWAL.Size() > 0 {
+			return inspectExistingDBViaTempSnapshot(absDB, goalID)
+		}
+		if postJ, pErr := os.Lstat(journalSrc); pErr == nil && postJ.Size() > 0 {
+			return inspectExistingDBViaTempSnapshot(absDB, goalID)
+		}
+		return err
+	}
+
+	// Non-empty -wal or -journal exists: inspect via a private 0700 temp snapshot copy so SQLite
+	// replays WAL frames accurately without creating or writing -shm/-wal in the source directory.
+	return inspectExistingDBViaTempSnapshot(absDB, goalID)
 }
 
 func sqliteDSN(path string, isMem bool) string {
@@ -827,13 +1051,20 @@ func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context,
 		ctx = context.Background()
 	}
 	bounded := ctx.Done() != nil
+	_, hasDeadline := ctx.Deadline()
 	maxAttempts := 6
 	if bounded {
 		maxAttempts = 30
 	}
+	canRetry := func(attempt int) bool {
+		if hasDeadline {
+			return ctx.Err() == nil
+		}
+		return attempt+1 < maxAttempts
+	}
 
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; hasDeadline || attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -843,7 +1074,7 @@ func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context,
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if isSQLiteBusy(err) && attempt+1 < maxAttempts {
+			if isSQLiteBusy(err) && canRetry(attempt) {
 				lastErr = err
 				if serr := sleepRetryBackoffCtx(ctx, attempt); serr != nil {
 					return serr
@@ -893,7 +1124,7 @@ func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context,
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if isSQLiteBusy(err) && attempt+1 < maxAttempts {
+			if isSQLiteBusy(err) && canRetry(attempt) {
 				lastErr = err
 				if serr := sleepRetryBackoffCtx(ctx, attempt); serr != nil {
 					return serr
@@ -906,10 +1137,10 @@ func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context,
 		txErr := fn(ctx, conn)
 		if txErr != nil {
 			cleanupConn(true)
-			if ctx.Err() != nil && !errors.Is(txErr, ErrStaleGeneration) && !errors.Is(txErr, ErrGoalNotActive) && !errors.Is(txErr, ErrNotFound) && !errors.Is(txErr, ErrWallBudgetExceeded) {
+			if ctx.Err() != nil && !errors.Is(txErr, ErrStaleGeneration) && !errors.Is(txErr, ErrGoalNotActive) && !errors.Is(txErr, ErrNotFound) && !errors.Is(txErr, ErrWallBudgetExceeded) && !errors.Is(txErr, ErrStopDeadlineExceeded) && !errors.Is(txErr, ErrVerifySlotOccupied) {
 				return ctx.Err()
 			}
-			if isSQLiteBusy(txErr) && attempt+1 < maxAttempts {
+			if isSQLiteBusy(txErr) && canRetry(attempt) {
 				lastErr = txErr
 				if serr := sleepRetryBackoffCtx(ctx, attempt); serr != nil {
 					return serr
@@ -924,7 +1155,7 @@ func (s *Store) withWriteTxCtx(ctx context.Context, fn func(ctx context.Context,
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if isSQLiteBusy(commitErr) && attempt+1 < maxAttempts {
+			if isSQLiteBusy(commitErr) && canRetry(attempt) {
 				lastErr = commitErr
 				if serr := sleepRetryBackoffCtx(ctx, attempt); serr != nil {
 					return serr
@@ -1100,6 +1331,15 @@ UPDATE goals SET effective_tokens = COALESCE(
 ALTER TABLE stop_executions ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE stop_executions ADD COLUMN owner_start_ticks TEXT NOT NULL DEFAULT '';
 ALTER TABLE stop_executions ADD COLUMN deadline_at TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
+		version: 5,
+		name:    "stop_execution_verify_identity",
+		sql: `
+ALTER TABLE stop_executions ADD COLUMN verify_pid INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stop_executions ADD COLUMN verify_pgid INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stop_executions ADD COLUMN verify_start_ticks TEXT NOT NULL DEFAULT '';
 `,
 	},
 }
@@ -1646,18 +1886,39 @@ func (s *Store) SetWaveProcess(goalID string, waveNum int, runGen int64, pid, pg
 	return s.SetWaveProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
 }
 
-// SetWaveVerifyProcessContext records outer or Stop-hook verify_cmd PID, PGID, and Linux start ticks
-// on an active wave so SIGKILL during verification is recoverable on resume, honoring ctx deadlines.
+// SetWaveVerifyProcessContext records outer supervisor verify_cmd PID, PGID, and Linux start ticks
+// on an active wave so SIGKILL during outer verification is recoverable on resume, honoring ctx
+// deadlines. Refuses to overwrite a slot occupied by a different verifier identity.
 func (s *Store) SetWaveVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
 	if startTicks == "" && pid > 0 {
 		startTicks = ProcessStartTicks(pid)
 	}
 	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		var curStatus string
+		var curGen int64
+		var curVPID, curVPGID int
+		var curVTicks string
+		if err := conn.QueryRowContext(txCtx, `
+			SELECT status, run_gen, verify_pid, verify_pgid, verify_start_ticks
+			FROM waves WHERE goal_id = ? AND wave_num = ?
+		`, goalID, waveNum).Scan(&curStatus, &curGen, &curVPID, &curVPGID, &curVTicks); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStaleGeneration
+			}
+			return err
+		}
+		if curStatus != WaveActive || curGen != runGen {
+			return ErrStaleGeneration
+		}
+		if curVPGID > 0 && (curVPID != pid || curVPGID != pgid || curVTicks != startTicks) {
+			return fmt.Errorf("%w: wave %d already tracks verify pid=%d pgid=%d", ErrVerifySlotOccupied, waveNum, curVPID, curVPGID)
+		}
 		res, err := conn.ExecContext(txCtx, `
 			UPDATE waves
 			SET verify_pid = ?, verify_pgid = ?, verify_start_ticks = ?
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-		`, pid, pgid, startTicks, goalID, waveNum, runGen, WaveActive)
+			  AND (verify_pgid = 0 OR (verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?))
+		`, pid, pgid, startTicks, goalID, waveNum, runGen, WaveActive, pid, pgid, startTicks)
 		if err != nil {
 			return err
 		}
@@ -1674,15 +1935,16 @@ func (s *Store) SetWaveVerifyProcess(goalID string, waveNum int, runGen int64, p
 	return s.SetWaveVerifyProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
 }
 
-// ClearWaveVerifyProcessContext clears verify_cmd process metadata once process group exit is confirmed,
-// honoring ctx deadlines and verifying RowsAffected > 0.
-func (s *Store) ClearWaveVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64) error {
+// ClearWaveVerifyProcessContext clears outer verify_cmd process metadata ONLY when the exact
+// recorded (pid, pgid, startTicks) identity matches, so one verifier can never clear another's slot.
+func (s *Store) ClearWaveVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
 	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		res, err := conn.ExecContext(txCtx, `
 			UPDATE waves
 			SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ?
-		`, goalID, waveNum, runGen)
+			  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
+		`, goalID, waveNum, runGen, pid, pgid, startTicks)
 		if err != nil {
 			return err
 		}
@@ -1693,9 +1955,104 @@ func (s *Store) ClearWaveVerifyProcessContext(ctx context.Context, goalID string
 	})
 }
 
-// ClearWaveVerifyProcess clears outer verify_cmd process metadata once outer verification exits.
-func (s *Store) ClearWaveVerifyProcess(goalID string, waveNum int, runGen int64) error {
-	return s.ClearWaveVerifyProcessContext(context.Background(), goalID, waveNum, runGen)
+// ClearWaveVerifyProcess clears outer verify_cmd process metadata bound to its exact registered identity.
+func (s *Store) ClearWaveVerifyProcess(goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
+	return s.ClearWaveVerifyProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
+}
+
+// SetStopExecutionVerifyProcessContext binds a Stop-hook verifier process identity strictly to its
+// owning (goal_id, wave_num, run_gen, execution_num, owner_pid, owner_start_ticks) row in
+// stop_executions so concurrent or sequential executions can never overwrite, clear, or kill one
+// another's verifiers or outer supervisor verifiers.
+func (s *Store) SetStopExecutionVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, pid, pgid int, startTicks string) error {
+	if waveNum <= 0 || runGen <= 0 || ownerPID <= 0 || pid <= 0 || pgid <= 0 {
+		return ErrStaleGeneration
+	}
+	if startTicks == "" {
+		startTicks = ProcessStartTicks(pid)
+	}
+	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		var goalStatus string
+		var goalGen int64
+		var curWave int
+		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if goalStatus != StatusActive || goalGen != runGen || curWave != waveNum {
+			return ErrStaleGeneration
+		}
+
+		var waveStatus string
+		var waveGen int64
+		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStaleGeneration
+			}
+			return err
+		}
+		if waveStatus != WaveActive || waveGen != runGen {
+			return ErrStaleGeneration
+		}
+
+		var decision, curOwnerTicks, curVTicks string
+		var curOwnerPID, curVPID, curVPGID int
+		if err := conn.QueryRowContext(txCtx, `
+			SELECT decision, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks
+			FROM stop_executions
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+		`, goalID, waveNum, runGen, executionNum).Scan(&decision, &curOwnerPID, &curOwnerTicks, &curVPID, &curVPGID, &curVTicks); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStaleGeneration
+			}
+			return err
+		}
+		if decision != "pending" || curOwnerPID != ownerPID || curOwnerTicks != ownerStartTicks {
+			return ErrStaleGeneration
+		}
+		if curVPGID > 0 && (curVPID != pid || curVPGID != pgid || curVTicks != startTicks) {
+			return fmt.Errorf("%w: stop execution %d already tracks verify pid=%d pgid=%d", ErrVerifySlotOccupied, executionNum, curVPID, curVPGID)
+		}
+
+		res, err := conn.ExecContext(txCtx, `
+			UPDATE stop_executions
+			SET verify_pid = ?, verify_pgid = ?, verify_start_ticks = ?
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+			  AND decision = 'pending' AND owner_pid = ? AND owner_start_ticks = ?
+			  AND (verify_pgid = 0 OR (verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?))
+		`, pid, pgid, startTicks, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, pid, pgid, startTicks)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrStaleGeneration
+		}
+		return nil
+	})
+}
+
+// ClearStopExecutionVerifyProcessContext clears a Stop-hook verifier process identity ONLY when
+// the exact (execution_num, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks)
+// tuple matches, after process group exit (ESRCH) is confirmed.
+func (s *Store) ClearStopExecutionVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, pid, pgid int, startTicks string) error {
+	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		res, err := conn.ExecContext(txCtx, `
+			UPDATE stop_executions
+			SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+			  AND owner_pid = ? AND owner_start_ticks = ?
+			  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
+		`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, pid, pgid, startTicks)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrStaleGeneration
+		}
+		return nil
+	})
 }
 
 // RecordSessionStart atomically records conversation_id (if empty) and appends the session_start
@@ -1965,10 +2322,14 @@ func (s *Store) CommitWaveAndGoalComplete(goalID string, waveNum int, runGen int
 // in stop_executions (including execution_num == 0) BEFORE running verify_cmd so duplicate Stop hooks
 // never re-execute side effects. Stores owner_pid, owner_start_ticks, and deadline_at so waiting
 // duplicates track the full bounded operation and can safely reclaim abandoned pending rows whose
-// reserving owner process is confirmed dead (cleaning up any orphaned Stop verify PGID first).
+// reserving owner process is confirmed dead (cleaning up ONLY that exact execution's orphaned
+// verify PGID bound to its dead owner identity, never touching another execution or waves.verify_*).
 func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, deadline time.Time) (StopReservation, error) {
 	if waveNum <= 0 || runGen <= 0 {
 		return StopReservation{}, ErrStaleGeneration
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return StopReservation{}, ErrStopDeadlineExceeded
 	}
 	if ownerStartTicks == "" && ownerPID > 0 {
 		ownerStartTicks = ProcessStartTicks(ownerPID)
@@ -1978,16 +2339,34 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 		deadlineStr = deadline.UTC().Format(time.RFC3339Nano)
 	}
 
-	for attempt := 0; attempt < 2; attempt++ {
+	var (
+		cleanedDeadOwnerPID   int
+		cleanedDeadOwnerTicks string
+		cleanedVerifyPID      int
+		cleanedVerifyPGID     int
+		cleanedVerifyTicks    string
+		hasCleanedVerify      bool
+	)
+
+	for attempt := 0; attempt < 4; attempt++ {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return StopReservation{}, ErrStopDeadlineExceeded
+		}
 		now := nowUTC()
 		var (
 			resv              StopReservation
 			needVerifyCleanup bool
+			deadOwnerPID      int
+			deadOwnerTicks    string
 			orphanVerifyPID   int
 			orphanVerifyPGID  int
 			orphanVerifyTicks string
+			reclaimLostRace   bool
 		)
 		err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+			if !deadline.IsZero() && !time.Now().Before(deadline) {
+				return ErrStopDeadlineExceeded
+			}
 			var goalStatus string
 			var goalGen int64
 			var curWave int
@@ -2003,12 +2382,9 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 
 			var waveStatus string
 			var waveGen int64
-			var waveVPID, waveVPGID int
-			var waveVTicks string
 			if err := conn.QueryRowContext(txCtx, `
-				SELECT status, run_gen, verify_pid, verify_pgid, verify_start_ticks
-				FROM waves WHERE goal_id = ? AND wave_num = ?
-			`, goalID, waveNum).Scan(&waveStatus, &waveGen, &waveVPID, &waveVPGID, &waveVTicks); err != nil {
+				SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?
+			`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return ErrStaleGeneration
 				}
@@ -2018,13 +2394,16 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 				return ErrStaleGeneration
 			}
 
-			var existingDecision, existingReason, existingOwnerTicks, existingDeadline string
-			var existingOwnerPID int
+			var existingDecision, existingReason, existingOwnerTicks, existingDeadline, existingVerifyTicks string
+			var existingOwnerPID, existingVerifyPID, existingVerifyPGID int
 			err := conn.QueryRowContext(txCtx, `
-				SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at
+				SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks
 				FROM stop_executions
 				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-			`, goalID, waveNum, runGen, executionNum).Scan(&existingDecision, &existingReason, &existingOwnerPID, &existingOwnerTicks, &existingDeadline)
+			`, goalID, waveNum, runGen, executionNum).Scan(
+				&existingDecision, &existingReason, &existingOwnerPID, &existingOwnerTicks, &existingDeadline,
+				&existingVerifyPID, &existingVerifyPGID, &existingVerifyTicks,
+			)
 			if err == nil {
 				if existingDecision != "pending" {
 					resv = StopReservation{
@@ -2047,26 +2426,43 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 					}
 					return nil
 				}
-				// Owner is confirmed dead (abandoned pending row). If the dead owner left an active
-				// Stop verify PGID on the wave, terminate & confirm ESRCH outside the write lock FIRST.
-				if waveVPGID > 1 {
+				// Owner is confirmed dead (abandoned pending row). If THIS exact row still records an
+				// uncleaned Stop verify PGID that we haven't already confirmed ESRCH on, terminate & confirm
+				// ESRCH outside the write lock FIRST without touching any other execution or waves.verify_*.
+				alreadyCleanedSame := hasCleanedVerify &&
+					existingOwnerPID == cleanedDeadOwnerPID &&
+					existingOwnerTicks == cleanedDeadOwnerTicks &&
+					existingVerifyPID == cleanedVerifyPID &&
+					existingVerifyPGID == cleanedVerifyPGID &&
+					existingVerifyTicks == cleanedVerifyTicks
+				if existingVerifyPGID > 1 && !alreadyCleanedSame {
 					needVerifyCleanup = true
-					orphanVerifyPID = waveVPID
-					orphanVerifyPGID = waveVPGID
-					orphanVerifyTicks = waveVTicks
+					deadOwnerPID = existingOwnerPID
+					deadOwnerTicks = existingOwnerTicks
+					orphanVerifyPID = existingVerifyPID
+					orphanVerifyPGID = existingVerifyPGID
+					orphanVerifyTicks = existingVerifyTicks
 					return nil
 				}
 				reclaimRes, err := conn.ExecContext(txCtx, `
 					UPDATE stop_executions
-					SET owner_pid = ?, owner_start_ticks = ?, deadline_at = ?, created_at = ?
+					SET owner_pid = ?, owner_start_ticks = ?, deadline_at = ?,
+					    verify_pid = 0, verify_pgid = 0, verify_start_ticks = '',
+					    created_at = ?
 					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND owner_pid = ? AND owner_start_ticks = ?
-				`, ownerPID, ownerStartTicks, deadlineStr, now, goalID, waveNum, runGen, executionNum, existingOwnerPID, existingOwnerTicks)
+					  AND decision = 'pending'
+					  AND owner_pid = ? AND owner_start_ticks = ?
+					  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
+				`, ownerPID, ownerStartTicks, deadlineStr, now,
+					goalID, waveNum, runGen, executionNum,
+					existingOwnerPID, existingOwnerTicks,
+					existingVerifyPID, existingVerifyPGID, existingVerifyTicks)
 				if err != nil {
 					return err
 				}
 				if n, _ := reclaimRes.RowsAffected(); n == 0 {
-					return ErrStaleGeneration
+					reclaimLostRace = true
+					return nil
 				}
 				resv = StopReservation{
 					Reserved:        true,
@@ -2081,8 +2477,8 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 			}
 
 			insRes, err := conn.ExecContext(txCtx, `
-				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, deadline_at, created_at)
-				VALUES(?, ?, ?, ?, 'pending', '', ?, ?, ?, ?)
+				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks, created_at)
+				VALUES(?, ?, ?, ?, 'pending', '', ?, ?, ?, 0, 0, '', ?)
 			`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, deadlineStr, now)
 			if err != nil {
 				return err
@@ -2101,46 +2497,56 @@ func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum
 		if err != nil {
 			return StopReservation{}, err
 		}
+		if reclaimLostRace {
+			continue
+		}
 		if !needVerifyCleanup {
 			return resv, nil
 		}
 
-		// Clean up the dead owner's orphaned Stop-hook verify process group before reclaiming.
+		// Clean up ONLY the dead owner's orphaned Stop-hook verify process group for THIS execution before reclaiming.
 		if _, termErr := TerminateProcessGroup(orphanVerifyPID, orphanVerifyPGID, orphanVerifyTicks, 800*time.Millisecond); termErr != nil {
-			return StopReservation{}, fmt.Errorf("cannot reclaim abandoned stop execution while verify group %d is unresolved: %w", orphanVerifyPGID, termErr)
+			return StopReservation{}, fmt.Errorf("cannot reclaim abandoned stop execution %d while verify group %d is unresolved: %w", executionNum, orphanVerifyPGID, termErr)
 		}
-		if clearErr := s.ClearWaveVerifyProcessContext(ctx, goalID, waveNum, runGen); clearErr != nil && !errors.Is(clearErr, ErrStaleGeneration) {
-			return StopReservation{}, fmt.Errorf("clear abandoned stop verify process: %w", clearErr)
-		}
+		cleanedDeadOwnerPID = deadOwnerPID
+		cleanedDeadOwnerTicks = deadOwnerTicks
+		cleanedVerifyPID = orphanVerifyPID
+		cleanedVerifyPGID = orphanVerifyPGID
+		cleanedVerifyTicks = orphanVerifyTicks
+		hasCleanedVerify = true
 	}
 	return StopReservation{}, ErrStopInFlight
 }
 
 // ReleasePendingStopExecution removes an uncommitted 'pending' reservation owned by (ownerPID, ownerStartTicks)
-// when the reserving hook aborts cleanly before verification or commit without leaving live processes behind.
+// when the reserving hook aborts cleanly before verification or commit without leaving live verifiers behind.
 func (s *Store) ReleasePendingStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string) error {
 	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		_, err := conn.ExecContext(txCtx, `
 			DELETE FROM stop_executions
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
 			  AND decision = 'pending' AND owner_pid = ? AND owner_start_ticks = ?
+			  AND verify_pgid = 0
 		`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks)
 		return err
 	})
 }
 
-// GetStopExecution fetches a stop_executions record (decision, reason, owner identity, deadline)
-// for replay polling and abandoned-owner detection.
+// GetStopExecution fetches a stop_executions record (decision, reason, owner identity, deadline, verify identity)
+// for replay polling, abandoned-owner detection, and verification tracking.
 func (s *Store) GetStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int) (StopExecutionRecord, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var rec StopExecutionRecord
 	err := s.db.QueryRowContext(ctx, `
-		SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at
+		SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks
 		FROM stop_executions
 		WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-	`, goalID, waveNum, runGen, executionNum).Scan(&rec.Decision, &rec.Reason, &rec.OwnerPID, &rec.OwnerStartTicks, &rec.DeadlineAt)
+	`, goalID, waveNum, runGen, executionNum).Scan(
+		&rec.Decision, &rec.Reason, &rec.OwnerPID, &rec.OwnerStartTicks, &rec.DeadlineAt,
+		&rec.VerifyPID, &rec.VerifyPGID, &rec.VerifyStartTicks,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StopExecutionRecord{}, false, nil
 	}
@@ -2153,19 +2559,32 @@ func (s *Store) GetStopExecution(ctx context.Context, goalID string, waveNum int
 // RecordHookVerifyPass records a provisional Stop-hook verification pass on the active wave.
 // It NEVER marks the goal complete, NEVER sets completed_at, and NEVER sets waves.verify_passed=1.
 func (s *Store) RecordHookVerifyPass(goalID string, waveNum int, runGen int64, executionNum int, workspaceFP string) (bool, error) {
-	return s.RecordHookVerifyPassOwned(goalID, waveNum, runGen, executionNum, 0, "", workspaceFP)
+	return s.RecordHookVerifyPassOwnedContext(context.Background(), goalID, waveNum, runGen, executionNum, 0, "", workspaceFP, time.Time{})
 }
 
 // RecordHookVerifyPassOwned commits a provisional Stop-hook verification pass while verifying
 // pending reservation ownership when ownerPID > 0.
 func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, workspaceFP string) (bool, error) {
-	now := nowUTC()
+	return s.RecordHookVerifyPassOwnedContext(context.Background(), goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, workspaceFP, time.Time{})
+}
+
+// RecordHookVerifyPassOwnedContext commits a provisional Stop-hook verification pass honoring ctx
+// cancellation/deadlines and enforcing opDeadline BEFORE and INSIDE BEGIN IMMEDIATE so an owner
+// can NEVER stall behind background busy retries or commit past its recorded Stop deadline.
+func (s *Store) RecordHookVerifyPassOwnedContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, workspaceFP string, opDeadline time.Time) (bool, error) {
+	if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+		return false, ErrStopDeadlineExceeded
+	}
 	var deduped bool
-	err := s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
+	err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+			return ErrStopDeadlineExceeded
+		}
+		now := nowUTC()
 		var goalStatus string
 		var goalGen int64
 		var curWave int
-		if err := conn.QueryRowContext(ctx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
+		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -2177,7 +2596,7 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 
 		var waveStatus string
 		var waveGen int64
-		if err := conn.QueryRowContext(ctx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
+		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrStaleGeneration
 			}
@@ -2188,7 +2607,7 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 		}
 
 		var existingDecision string
-		qErr := conn.QueryRowContext(ctx, `
+		qErr := conn.QueryRowContext(txCtx, `
 			SELECT decision FROM stop_executions
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
 		`, goalID, waveNum, runGen, executionNum).Scan(&existingDecision)
@@ -2200,17 +2619,19 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 			var sRes sql.Result
 			var err error
 			if ownerPID > 0 {
-				sRes, err = conn.ExecContext(ctx, `
+				sRes, err = conn.ExecContext(txCtx, `
 					UPDATE stop_executions
 					SET decision = 'provisional_pass', reason = ''
 					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
+					  AND decision = 'pending' AND verify_pgid = 0
+					  AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
 				`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks)
 			} else {
-				sRes, err = conn.ExecContext(ctx, `
+				sRes, err = conn.ExecContext(txCtx, `
 					UPDATE stop_executions
 					SET decision = 'provisional_pass', reason = ''
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ? AND decision = 'pending'
+					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+					  AND decision = 'pending' AND verify_pgid = 0
 				`, goalID, waveNum, runGen, executionNum)
 			}
 			if err != nil {
@@ -2220,7 +2641,7 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 				return ErrStaleGeneration
 			}
 		} else if errors.Is(qErr, sql.ErrNoRows) {
-			sRes, err := conn.ExecContext(ctx, `
+			sRes, err := conn.ExecContext(txCtx, `
 				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, created_at)
 				VALUES(?, ?, ?, ?, 'provisional_pass', '', ?, ?, ?)
 			`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, now)
@@ -2234,7 +2655,7 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 			return qErr
 		}
 
-		wRes, err := conn.ExecContext(ctx, `
+		wRes, err := conn.ExecContext(txCtx, `
 			UPDATE waves
 			SET hook_verify_passed = 1,
 				termination_reason = 'NO_TOOL_CALL'
@@ -2247,7 +2668,7 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 			return ErrStaleGeneration
 		}
 
-		gRes, err := conn.ExecContext(ctx, `
+		gRes, err := conn.ExecContext(txCtx, `
 			UPDATE goals
 			SET last_workspace_fp = ?,
 				last_verify_status = 'provisional_pass',
@@ -2264,11 +2685,16 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 			return ErrStaleGeneration
 		}
 
-		_, err = conn.ExecContext(ctx, `
+		if _, err := conn.ExecContext(txCtx, `
 			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
 			VALUES(?, ?, 'stop_verify_pass', 'Stop hook verification passed (provisional; awaiting outer supervisor verification)', '{}', ?)
-		`, goalID, waveNum, now)
-		return err
+		`, goalID, waveNum, now); err != nil {
+			return err
+		}
+		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+			return ErrStopDeadlineExceeded
+		}
+		return nil
 	})
 	return deduped, err
 }
@@ -2276,9 +2702,22 @@ func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int
 // ProcessStopFailure atomically deduplicates Stop executionNum (including 0), updates failure state &
 // no-progress streak, checks circuit breaker / wave rotation, and reserves a continuation slot in ONE BEGIN IMMEDIATE tx.
 func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
-	now := nowUTC()
+	return s.ProcessStopFailureContext(context.Background(), p, time.Time{})
+}
+
+// ProcessStopFailureContext atomically commits a Stop-hook failure decision honoring ctx cancellation/deadlines
+// and enforcing opDeadline BEFORE and INSIDE BEGIN IMMEDIATE so an owner can NEVER stall behind background
+// busy retries or commit past its recorded Stop deadline.
+func (s *Store) ProcessStopFailureContext(ctx context.Context, p StopFailParams, opDeadline time.Time) (*StopFailOutcome, error) {
+	if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+		return nil, ErrStopDeadlineExceeded
+	}
 	var out StopFailOutcome
-	err := s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
+	err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+			return ErrStopDeadlineExceeded
+		}
+		now := nowUTC()
 		var (
 			status         string
 			goalGen        int64
@@ -2288,7 +2727,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			maxNoProgress  int
 			maxContPerWave int
 		)
-		if err := conn.QueryRowContext(ctx, `
+		if err := conn.QueryRowContext(txCtx, `
 			SELECT status, run_gen, current_wave, last_error_hash, no_progress_streak, max_no_progress, max_continuations_per_wave
 			FROM goals WHERE id = ?
 		`, p.GoalID).Scan(&status, &goalGen, &curWave, &lastHash, &streak, &maxNoProgress, &maxContPerWave); err != nil {
@@ -2305,7 +2744,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 		var waveStatus string
 		var waveGen int64
 		var curConts int
-		if err := conn.QueryRowContext(ctx, `
+		if err := conn.QueryRowContext(txCtx, `
 			SELECT status, run_gen, hook_continuations
 			FROM waves WHERE goal_id = ? AND wave_num = ?
 		`, p.GoalID, p.WaveNum).Scan(&waveStatus, &waveGen, &curConts); err != nil {
@@ -2323,7 +2762,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 		// including execution_num == 0.
 		hadPending := false
 		var prevDecision, prevReason string
-		qErr := conn.QueryRowContext(ctx, `
+		qErr := conn.QueryRowContext(txCtx, `
 			SELECT decision, reason FROM stop_executions
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
 		`, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum).Scan(&prevDecision, &prevReason)
@@ -2348,7 +2787,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			newStreak = streak + 1
 		}
 
-		gRes, err := conn.ExecContext(ctx, `
+		gRes, err := conn.ExecContext(txCtx, `
 			UPDATE goals
 			SET last_workspace_fp = ?,
 				last_error_hash = ?,
@@ -2370,7 +2809,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 
 		// Decision 1: Circuit breaker trips -> blocked.
 		if newStreak >= maxNoProgress {
-			bgRes, err := conn.ExecContext(ctx, `
+			bgRes, err := conn.ExecContext(txCtx, `
 				UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
 			`, StatusBlocked, now, p.GoalID, StatusActive, p.RunGen, p.WaveNum)
 			if err != nil {
@@ -2379,7 +2818,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			if n, _ := bgRes.RowsAffected(); n == 0 {
 				return ErrStaleGeneration
 			}
-			bwRes, err := conn.ExecContext(ctx, `
+			bwRes, err := conn.ExecContext(txCtx, `
 				UPDATE waves SET handoff_reason = 'blocked' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
 			`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
 			if err != nil {
@@ -2393,7 +2832,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 				"streak":     newStreak,
 				"cached":     p.Cached,
 			})
-			if _, err := conn.ExecContext(ctx, `
+			if _, err := conn.ExecContext(txCtx, `
 				INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
 				VALUES(?, ?, 'stop_blocked', ?, ?, ?)
 			`, p.GoalID, p.WaveNum, fmt.Sprintf("Circuit breaker tripped: identical failure %d/%d", newStreak, maxNoProgress), string(dataJSON), now); err != nil {
@@ -2406,7 +2845,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			}
 		} else if curConts >= maxContPerWave {
 			// Decision 2: Continuation cap reached -> hand off for wave rotation.
-			rwRes, err := conn.ExecContext(ctx, `
+			rwRes, err := conn.ExecContext(txCtx, `
 				UPDATE waves SET handoff_reason = 'wave_rotation' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
 			`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
 			if err != nil {
@@ -2419,7 +2858,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 				"continuations": curConts,
 				"streak":        newStreak,
 			})
-			if _, err := conn.ExecContext(ctx, `
+			if _, err := conn.ExecContext(txCtx, `
 				INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
 				VALUES(?, ?, 'stop_wave_rotation', ?, ?, ?)
 			`, p.GoalID, p.WaveNum, fmt.Sprintf("Wave %d reached %d/%d hook continuations; requesting outer wave rotation", p.WaveNum, curConts, maxContPerWave), string(dataJSON), now); err != nil {
@@ -2432,7 +2871,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			}
 		} else {
 			// Decision 3: Atomically reserve continuation slot inside the same BEGIN IMMEDIATE tx.
-			res, err := conn.ExecContext(ctx, `
+			res, err := conn.ExecContext(txCtx, `
 				UPDATE waves
 				SET hook_continuations = hook_continuations + 1
 				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ? AND hook_continuations < ?
@@ -2442,7 +2881,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			}
 			n, _ := res.RowsAffected()
 			if n == 0 {
-				fwRes, err := conn.ExecContext(ctx, `
+				fwRes, err := conn.ExecContext(txCtx, `
 					UPDATE waves SET handoff_reason = 'wave_rotation' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
 				`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
 				if err != nil {
@@ -2468,7 +2907,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 					"continuations": nextCont,
 					"cached":        p.Cached,
 				})
-				if _, err := conn.ExecContext(ctx, `
+				if _, err := conn.ExecContext(txCtx, `
 					INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
 					VALUES(?, ?, 'stop_continue', ?, ?, ?)
 				`, p.GoalID, p.WaveNum, fmt.Sprintf("Intercepted premature stop (continuation %d/%d, streak %d/%d)", nextCont, maxContPerWave, newStreak, maxNoProgress), string(dataJSON), now); err != nil {
@@ -2487,17 +2926,19 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			var sRes sql.Result
 			var err error
 			if p.OwnerPID > 0 {
-				sRes, err = conn.ExecContext(ctx, `
+				sRes, err = conn.ExecContext(txCtx, `
 					UPDATE stop_executions
 					SET decision = ?, reason = ?
 					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
+					  AND decision = 'pending' AND verify_pgid = 0
+					  AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
 				`, out.Decision, out.Reason, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum, p.OwnerPID, p.OwnerStartTicks)
 			} else {
-				sRes, err = conn.ExecContext(ctx, `
+				sRes, err = conn.ExecContext(txCtx, `
 					UPDATE stop_executions
 					SET decision = ?, reason = ?
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ? AND decision = 'pending'
+					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+					  AND decision = 'pending' AND verify_pgid = 0
 				`, out.Decision, out.Reason, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum)
 			}
 			if err != nil {
@@ -2507,7 +2948,7 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 				return ErrStaleGeneration
 			}
 		} else {
-			sRes, err := conn.ExecContext(ctx, `
+			sRes, err := conn.ExecContext(txCtx, `
 				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, created_at)
 				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum, out.Decision, out.Reason, p.OwnerPID, p.OwnerStartTicks, now)
@@ -2517,6 +2958,9 @@ func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
 			if n, _ := sRes.RowsAffected(); n == 0 {
 				return ErrStaleGeneration
 			}
+		}
+		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
+			return ErrStopDeadlineExceeded
 		}
 		return nil
 	})
@@ -2971,12 +3415,14 @@ func loadProcessSnapshotTx(ctx context.Context, conn *sql.Conn, goalID string) (
 		}
 		return snap, err
 	}
+	var activeWaveNum int
+	var activeRunGen int64
 	var cpid, cpgid, vpid, vpgid int
 	var cticks, vticks string
 	err := conn.QueryRowContext(ctx, `
-		SELECT child_pid, child_pgid, child_start_ticks, verify_pid, verify_pgid, verify_start_ticks
+		SELECT wave_num, run_gen, child_pid, child_pgid, child_start_ticks, verify_pid, verify_pgid, verify_start_ticks
 		FROM waves WHERE goal_id = ? AND status = ? ORDER BY wave_num DESC LIMIT 1
-	`, goalID, WaveActive).Scan(&cpid, &cpgid, &cticks, &vpid, &vpgid, &vticks)
+	`, goalID, WaveActive).Scan(&activeWaveNum, &activeRunGen, &cpid, &cpgid, &cticks, &vpid, &vpgid, &vticks)
 	if err == nil {
 		snap.ChildPID = cpid
 		snap.ChildPGID = cpgid
@@ -2984,6 +3430,27 @@ func loadProcessSnapshotTx(ctx context.Context, conn *sql.Conn, goalID string) (
 		snap.VerifyPID = vpid
 		snap.VerifyPGID = vpgid
 		snap.VerifyStartTicks = vticks
+
+		svRows, svErr := conn.QueryContext(ctx, `
+			SELECT verify_pid, verify_pgid, verify_start_ticks
+			FROM stop_executions
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND verify_pgid > 1
+		`, goalID, activeWaveNum, activeRunGen)
+		if svErr != nil {
+			return snap, svErr
+		}
+		for svRows.Next() {
+			var sv ProcessIdentity
+			if err := svRows.Scan(&sv.PID, &sv.PGID, &sv.StartTicks); err != nil {
+				_ = svRows.Close()
+				return snap, err
+			}
+			snap.StopVerifiers = append(snap.StopVerifiers, sv)
+		}
+		_ = svRows.Close()
+		if err := svRows.Err(); err != nil {
+			return snap, err
+		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return snap, err
 	}
@@ -3097,9 +3564,67 @@ func (s *Store) CancelGoal(goalID string) (*Goal, error) {
 	return g, err
 }
 
-// RecoverOrphanedWaves checks & terminates any surviving orphaned child AND outer verify process
-// groups recorded on active waves BEFORE atomically marking those waves interrupted in SQLite.
-// Refuses to mark waves interrupted if termination of any live group cannot be confirmed (ESRCH).
+type stopVerifierEntry struct {
+	waveNum         int
+	runGen          int64
+	executionNum    int
+	ownerPID        int
+	ownerStartTicks string
+	verifyPID       int
+	verifyPGID      int
+	verifyTicks     string
+}
+
+func (s *Store) listStopVerifiersForWave(goalID string, waveNum int, runGen int64) ([]stopVerifierEntry, error) {
+	rows, err := s.db.Query(`
+		SELECT execution_num, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks
+		FROM stop_executions
+		WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND verify_pgid > 1
+		ORDER BY execution_num ASC
+	`, goalID, waveNum, runGen)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []stopVerifierEntry
+	for rows.Next() {
+		var e stopVerifierEntry
+		e.waveNum = waveNum
+		e.runGen = runGen
+		if err := rows.Scan(&e.executionNum, &e.ownerPID, &e.ownerStartTicks, &e.verifyPID, &e.verifyPGID, &e.verifyTicks); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// CleanupDeadStopVerifiers terminates and clears any per-execution Stop-hook verify process groups
+// on (goalID, waveNum, runGen) whose owning Stop hook process is confirmed dead (e.g., after a wave
+// timeout killed agy + its Stop hook while the hook's Setpgid verify_cmd survived).
+func (s *Store) CleanupDeadStopVerifiers(ctx context.Context, goalID string, waveNum int, runGen int64) error {
+	entries, err := s.listStopVerifiersForWave(goalID, waveNum, runGen)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !IsProcessConfirmedDead(e.ownerPID, e.ownerStartTicks) {
+			continue
+		}
+		if _, termErr := TerminateProcessGroup(e.verifyPID, e.verifyPGID, e.verifyTicks, 800*time.Millisecond); termErr != nil {
+			return fmt.Errorf("cannot confirm termination of orphaned stop execution %d verify group %d: %w", e.executionNum, e.verifyPGID, termErr)
+		}
+		if clearErr := s.ClearStopExecutionVerifyProcessContext(ctx, goalID, waveNum, runGen, e.executionNum, e.ownerPID, e.ownerStartTicks, e.verifyPID, e.verifyPGID, e.verifyTicks); clearErr != nil && !errors.Is(clearErr, ErrStaleGeneration) {
+			return fmt.Errorf("clear orphaned stop execution %d verify process: %w", e.executionNum, clearErr)
+		}
+	}
+	return nil
+}
+
+// RecoverOrphanedWaves checks & terminates any surviving orphaned child, outer verify, AND
+// per-execution Stop-hook verify process groups recorded on active waves BEFORE atomically
+// marking those waves interrupted in SQLite. Refuses to mark waves interrupted if termination
+// of any live group cannot be confirmed (ESRCH).
 func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 	// First inspect active waves outside the write lock to cleanly terminate surviving orphan groups.
 	waves, err := s.ListWaves(goalID)
@@ -3107,6 +3632,7 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 		return 0, err
 	}
 	killedPGIDs := make(map[int]bool)
+	var cleanedStopVerifiers []stopVerifierEntry
 	for _, w := range waves {
 		if w.Status != WaveActive {
 			continue
@@ -3136,6 +3662,20 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 			if signaled {
 				killedPGIDs[w.WaveNum] = true
 			}
+		}
+		svEntries, svErr := s.listStopVerifiersForWave(goalID, w.WaveNum, w.RunGen)
+		if svErr != nil {
+			return 0, svErr
+		}
+		for _, sv := range svEntries {
+			signaled, termErr := TerminateProcessGroup(sv.verifyPID, sv.verifyPGID, sv.verifyTicks, 800*time.Millisecond)
+			if termErr != nil {
+				return 0, fmt.Errorf("cannot confirm termination of orphaned wave %d stop exec %d verify group %d: %w", w.WaveNum, sv.executionNum, sv.verifyPGID, termErr)
+			}
+			if signaled {
+				killedPGIDs[w.WaveNum] = true
+			}
+			cleanedStopVerifiers = append(cleanedStopVerifiers, sv)
 		}
 	}
 
@@ -3173,6 +3713,16 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 			WHERE goal_id = ? AND status = ?
 		`, WaveInterrupted, now, goalID, WaveActive); err != nil {
 			return err
+		}
+		for _, sv := range cleanedStopVerifiers {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE stop_executions
+				SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
+				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
+				  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
+			`, goalID, sv.waveNum, sv.runGen, sv.executionNum, sv.verifyPID, sv.verifyPGID, sv.verifyTicks); err != nil {
+				return err
+			}
 		}
 		for _, wn := range orphaned {
 			msg := "Recovered orphaned active wave after crash/SIGKILL"

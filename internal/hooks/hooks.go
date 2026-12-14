@@ -31,8 +31,12 @@ const (
 	maxHookStdinBytes = 64 << 20 // 64 MiB hard cap when an active authenticated hook reads stdin
 	maskHeadLines     = 20
 	maskTailLines     = 35
-	stopOpGrace       = 15 * time.Second // Bounded grace beyond verifyTimeout for fingerprint/cleanup/commit
 )
+
+// stopOpGrace is the bounded grace beyond verifyTimeout for SIGKILL confirmation,
+// verify metadata cleanup, and final SQLite decision commit. Package var so tests
+// can exercise full deadline enforcement without sleeping 15+ seconds.
+var stopOpGrace = 15 * time.Second
 
 // FlexString accepts a JSON string, null, or arbitrary JSON value as string.
 type FlexString string
@@ -205,7 +209,10 @@ func openAuthenticatedContext(auth envAuth, rawCwd string, workspacePaths []stri
 
 	validDB, err := store.ValidateDBPath(auth.dbPath, true)
 	if err != nil {
-		return nil, false, nil
+		if errors.Is(err, store.ErrInvalidPath) || errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("validate ledger %s: %w", auth.dbPath, err)
 	}
 	// Defense in depth: reject any ledger located inside the target workspace checkout.
 	if store.PathWithinDir(validDB, normInCwd) {
@@ -626,17 +633,23 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 	if verifyTimeout <= 0 {
 		verifyTimeout = 120 * time.Second
 	}
-	maxReplayWindow := verifyTimeout + stopOpGrace + 2*time.Second
+	grace := stopOpGrace
+	if grace <= 0 {
+		grace = 15 * time.Second
+	}
+	maxReplayWindow := verifyTimeout + grace + 2*time.Second
 	selfPID := os.Getpid()
 	selfTicks := store.ProcessStartTicks(selfPID)
 
 	// Reserve (goal_id, wave_num, run_gen, execution_num) BEFORE running verify_cmd (including execution_num == 0)
 	// so duplicate Stop deliveries NEVER re-execute verify_cmd side effects and consistently replay the stored
-	// decision across the FULL bounded verification deadline (with automatic reclamation if the owner dies).
+	// decision across the FULL bounded verification+commit deadline (with automatic reclamation if the owner dies).
 	var opDeadline time.Time
 	for {
-		opDeadline = time.Now().UTC().Add(verifyTimeout + stopOpGrace)
-		resv, err := hc.store.ReserveStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, opDeadline)
+		opDeadline = time.Now().UTC().Add(verifyTimeout + grace)
+		resvCtx, resvCancel := context.WithDeadline(ctx, opDeadline)
+		resv, err := hc.store.ReserveStopExecution(resvCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, opDeadline)
+		resvCancel()
 		if err != nil {
 			if errors.Is(err, store.ErrStaleGeneration) {
 				return writeEmpty(w)
@@ -644,14 +657,19 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 			return err
 		}
 		if resv.Reserved {
+			if resv.DeadlineAt != "" {
+				if parsed, pErr := time.Parse(time.RFC3339Nano, resv.DeadlineAt); pErr == nil {
+					opDeadline = parsed
+				}
+			}
 			break
 		}
 		if !resv.Pending {
 			return emitStopDecision(w, resv.Decision, resv.Reason)
 		}
 
-		// Wait up to the reserving owner's recorded deadline_at (derived from goal.VerifyTimeoutSec + grace),
-		// NEVER truncating replay at a hardcoded 15s cap!
+		// Wait past the reserving owner's recorded deadline_at (+2s margin) so any owner that commits
+		// within its hard deadline is always replayed cleanly, NEVER truncating at a hardcoded 15s cap.
 		waitDeadline := time.Now().Add(maxReplayWindow)
 		if resv.DeadlineAt != "" {
 			if parsed, pErr := time.Parse(time.RFC3339Nano, resv.DeadlineAt); pErr == nil {
@@ -670,8 +688,13 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			rec, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+			pollCtx, pollCancel := context.WithDeadline(ctx, waitDeadline)
+			rec, found, gErr := hc.store.GetStopExecution(pollCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+			pollCancel()
 			if gErr != nil {
+				if errors.Is(gErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					break
+				}
 				return gErr
 			}
 			if !found {
@@ -697,22 +720,32 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 			continue
 		}
 		// One final check right at the deadline boundary before declaring ErrStopInFlight.
-		if rec, found, gErr := hc.store.GetStopExecution(ctx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum); gErr == nil && found && rec.Decision != "pending" {
+		finalCtx, finalCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		rec, found, gErr := hc.store.GetStopExecution(finalCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum)
+		finalCancel()
+		if gErr == nil && found && rec.Decision != "pending" {
 			return emitStopDecision(w, rec.Decision, rec.Reason)
 		}
 		return fmt.Errorf("%w: goal=%s wave=%d exec=%d", store.ErrStopInFlight, hc.goal.ID, hc.wave.WaveNum, in.ExecutionNum)
 	}
 
+	// Enforce ONE single absolute opDeadline covering fingerprinting, verify_cmd, verify cleanup, AND
+	// final SQLite decision commit (never restarting the clock after reservation and never stalling
+	// behind unbounded background busy retries past opDeadline).
+	opCtx, opCancel := context.WithDeadline(ctx, opDeadline)
+	defer opCancel()
+
 	releaseOwnedPending := func() {
-		relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		relCtx, relCancel := context.WithDeadline(context.Background(), opDeadline)
 		_ = hc.store.ReleasePendingStopExecution(relCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks)
 		relCancel()
 	}
 
-	// Enforce ONE shared bounded verification deadline covering BOTH workspace fingerprinting and verify_cmd.
+	// Derive verifyDeadline strictly from the recorded opDeadline minus grace (NEVER restarting the
+	// verification clock after reservation!), preserving the full grace window for cleanup & commit.
 	workDir := hc.cwd
-	verifyDeadline := time.Now().Add(verifyTimeout)
-	fpCtx, fpCancel := context.WithDeadline(ctx, verifyDeadline)
+	verifyDeadline := opDeadline.Add(-grace)
+	fpCtx, fpCancel := context.WithDeadline(opCtx, verifyDeadline)
 	fp, fpErr := verify.WorkspaceFingerprintWithDeliverablesContext(fpCtx, workDir, hc.goal.Deliverables)
 	fpCancel()
 	if fpErr != nil {
@@ -764,16 +797,22 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 			}
 		} else {
 			verifyRegistered := false
-			res = verify.Run(ctx, verify.Options{
+			var regPID, regPGID int
+			var regTicks string
+			res = verify.Run(opCtx, verify.Options{
 				Cwd:          workDir,
 				VerifyCmd:    hc.goal.VerifyCmd,
 				Deliverables: hc.goal.Deliverables,
 				Timeout:      remVerify,
 				WorkspaceFP:  fp,
 				OnProcessStart: func(regCtx context.Context, pid, pgid int) error {
-					if err := hc.store.SetWaveVerifyProcessContext(regCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, pid, pgid, store.ProcessStartTicks(pid)); err != nil {
+					ticks := store.ProcessStartTicks(pid)
+					if err := hc.store.SetStopExecutionVerifyProcessContext(regCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, pid, pgid, ticks); err != nil {
 						return err
 					}
+					regPID = pid
+					regPGID = pgid
+					regTicks = ticks
 					verifyRegistered = true
 					return nil
 				},
@@ -783,9 +822,7 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 				return fmt.Errorf("stop verify process group cleanup unconfirmed: %w", res.CleanupErr)
 			}
 			if verifyRegistered {
-				clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				clearErr := hc.store.ClearWaveVerifyProcessContext(clearCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen)
-				clearCancel()
+				clearErr := hc.store.ClearStopExecutionVerifyProcessContext(opCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, regPID, regPGID, regTicks)
 				if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
 					return fmt.Errorf("clear stop verify process: %w", clearErr)
 				}
@@ -802,7 +839,8 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	if res.Passed {
 		// Record provisional pass ONLY; outer supervisor performs fresh fail-closed verification and terminal commit.
-		if _, err := hc.store.RecordHookVerifyPassOwned(hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, res.WorkspaceFP); err != nil {
+		// Strictly bounded by opCtx and opDeadline through BEGIN IMMEDIATE commit!
+		if _, err := hc.store.RecordHookVerifyPassOwnedContext(opCtx, hc.goal.ID, hc.wave.WaveNum, hc.auth.runGen, in.ExecutionNum, selfPID, selfTicks, res.WorkspaceFP, opDeadline); err != nil {
 			if errors.Is(err, store.ErrStaleGeneration) {
 				return writeEmpty(w)
 			}
@@ -811,7 +849,7 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		return writeEmpty(w)
 	}
 
-	outcome, err := hc.store.ProcessStopFailure(store.StopFailParams{
+	outcome, err := hc.store.ProcessStopFailureContext(opCtx, store.StopFailParams{
 		GoalID:          hc.goal.ID,
 		WaveNum:         hc.wave.WaveNum,
 		RunGen:          hc.auth.runGen,
@@ -827,7 +865,7 @@ func HandleStop(ctx context.Context, r io.Reader, w io.Writer) error {
 		BuildReason: func(streak, contNum int) string {
 			return buildStopContinueReason(hc.goal, res, streak, contNum)
 		},
-	})
+	}, opDeadline)
 	if err != nil {
 		if errors.Is(err, store.ErrStaleGeneration) {
 			return writeEmpty(w)

@@ -381,6 +381,14 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		waveStart := time.Now()
 		execRes := s.runWaveProcess(ctx, goal, wave, runGen, runToken, prompt, "", effWaveTimeout, cappedByWallBudget, priorEffectiveTokens, hasWallBudget, wallDeadline)
 		wallDelta := time.Since(waveStart).Seconds()
+		if !execRes.UnconfirmedShutdown {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopCleanErr := s.Store.CleanupDeadStopVerifiers(cleanCtx, goalID, wave.WaveNum, runGen)
+			cleanCancel()
+			if stopCleanErr != nil {
+				return nil, fmt.Errorf("wave %d orphaned stop verify cleanup failed (retaining active wave for recovery): %w", wave.WaveNum, stopCleanErr)
+			}
+		}
 		syncWallHitDeadline := false
 		if err := syncWallLive(); err != nil {
 			if errors.Is(err, store.ErrWallBudgetExceeded) {
@@ -613,15 +621,21 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		}
 
 		verifyRegistered := false
+		var regVerifyPID, regVerifyPGID int
+		var regVerifyTicks string
 		vres := verify.Run(wallCtx, verify.Options{
 			Cwd:          goal.Cwd,
 			VerifyCmd:    goal.VerifyCmd,
 			Deliverables: goal.Deliverables,
 			Timeout:      verifyTimeout,
 			OnProcessStart: func(regCtx context.Context, pid, pgid int) error {
-				if err := s.Store.SetWaveVerifyProcessContext(regCtx, goalID, wave.WaveNum, runGen, pid, pgid, store.ProcessStartTicks(pid)); err != nil {
+				ticks := store.ProcessStartTicks(pid)
+				if err := s.Store.SetWaveVerifyProcessContext(regCtx, goalID, wave.WaveNum, runGen, pid, pgid, ticks); err != nil {
 					return err
 				}
+				regVerifyPID = pid
+				regVerifyPGID = pgid
+				regVerifyTicks = ticks
 				verifyRegistered = true
 				return nil
 			},
@@ -632,7 +646,7 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		}
 		if verifyRegistered {
 			clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			clearErr := s.Store.ClearWaveVerifyProcessContext(clearCtx, goalID, wave.WaveNum, runGen)
+			clearErr := s.Store.ClearWaveVerifyProcessContext(clearCtx, goalID, wave.WaveNum, runGen, regVerifyPID, regVerifyPGID, regVerifyTicks)
 			clearCancel()
 			if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
 				return nil, fmt.Errorf("clear outer verify process: %w", clearErr)
@@ -641,11 +655,6 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 		if vres.RegisterErr != nil {
 			if errors.Is(vres.RegisterErr, store.ErrStaleGeneration) {
 				return s.Store.GetGoal(goalID)
-			}
-			if hasWallBudget && (errors.Is(vres.RegisterErr, context.DeadlineExceeded) || wallExceeded()) && ctx.Err() == nil {
-				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
-					"wall budget exceeded during outer verify registration", wallDelta,
-					fmt.Sprintf("Wall budget exhausted during outer verify registration on wave %d", wave.WaveNum))
 			}
 			if ctx.Err() != nil {
 				if err := syncWallCleanup(); err != nil {
@@ -656,7 +665,27 @@ func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoa
 				}
 				return s.Store.GetGoal(goalID)
 			}
-			return nil, fmt.Errorf("register outer verify process: %w", vres.RegisterErr)
+			// Mark budget_limited ONLY when the actual wall budget has expired — NEVER when a shorter
+			// verify_timeout expired during registration while wall budget still remains!
+			if hasWallBudget && (wallExceeded() || errors.Is(wallCtx.Err(), context.DeadlineExceeded)) {
+				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
+					"wall budget exceeded during outer verify registration", wallDelta,
+					fmt.Sprintf("Wall budget exhausted during outer verify registration on wave %d", wave.WaveNum))
+			}
+			if errors.Is(vres.RegisterErr, context.DeadlineExceeded) {
+				// Short verify_timeout expired during registration while wall budget remains:
+				// record a normal outer verify timeout failure and allow subsequent waves to proceed.
+				vres.Passed = false
+				vres.TimedOut = true
+				vres.ExitCode = 124
+				vres.Summary = fmt.Sprintf("FAIL: verify_cmd timed out after %s during process registration", verifyTimeout)
+				vres.RegisterErr = nil
+			} else {
+				if finishErr := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "verify_register_error", execRes.Summary.FinishedReason, vres.RegisterErr.Error(), false, wallDelta); finishErr != nil && !errors.Is(finishErr, store.ErrStaleGeneration) {
+					return nil, fmt.Errorf("register outer verify process: %w (and failed to mark wave failed: %v)", vres.RegisterErr, finishErr)
+				}
+				return nil, fmt.Errorf("register outer verify process: %w", vres.RegisterErr)
+			}
 		}
 		if err := syncWallLive(); err != nil {
 			if errors.Is(err, store.ErrWallBudgetExceeded) {

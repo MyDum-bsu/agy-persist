@@ -18,6 +18,13 @@ var ErrUnresolvedProcessOwnership = errors.New("live process group ownership cou
 
 var procFSRoot = "/proc"
 
+// ProcessIdentity identifies a tracked process group by leader PID, PGID, and Linux start ticks.
+type ProcessIdentity struct {
+	PID        int
+	PGID       int
+	StartTicks string
+}
+
 // ProcessSnapshot records process identities associated with a running goal/wave.
 type ProcessSnapshot struct {
 	SupervisorPID        int
@@ -29,6 +36,7 @@ type ProcessSnapshot struct {
 	VerifyPID            int
 	VerifyPGID           int
 	VerifyStartTicks     string
+	StopVerifiers        []ProcessIdentity
 }
 
 type procStatInfo struct {
@@ -140,62 +148,35 @@ func InspectProcessGroup(pid, pgid int, expectedStartTicks string) (alive bool, 
 	if strings.TrimSpace(expectedStartTicks) == "" {
 		return true, false, fmt.Errorf("%w: live process group %d has no recorded start_ticks", ErrUnresolvedProcessOwnership, pgid)
 	}
-	expectedVal, parseErr := strconv.ParseUint(expectedStartTicks, 10, 64)
-	if parseErr != nil {
+	if _, parseErr := strconv.ParseUint(expectedStartTicks, 10, 64); parseErr != nil {
 		return true, false, fmt.Errorf("%w: live process group %d has invalid start_ticks %q", ErrUnresolvedProcessOwnership, pgid, expectedStartTicks)
 	}
-
-	if pid > 1 {
-		st, statErr := readProcStatErr(pid)
-		if statErr == nil {
-			if st.startTicks == expectedStartTicks && st.pgrp == pgid {
-				return true, true, nil
-			}
-			return true, false, fmt.Errorf("%w: live process group %d leader pid %d has start_ticks=%q pgrp=%d (expected start_ticks=%q pgrp=%d)",
-				ErrUnresolvedProcessOwnership, pgid, pid, st.startTicks, st.pgrp, expectedStartTicks, pgid)
-		}
-		if !errors.Is(statErr, os.ErrNotExist) {
-			if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-				return false, false, nil
-			}
-			return true, false, fmt.Errorf("%w: inspect leader pid %d in group %d: %v", ErrUnresolvedProcessOwnership, pid, pgid, statErr)
-		}
+	if pid <= 1 {
+		return true, false, fmt.Errorf("%w: live process group %d has no recorded leader pid", ErrUnresolvedProcessOwnership, pgid)
 	}
 
-	// Leader PID exited while a descendant may remain in the same process group.
-	entries, dirErr := os.ReadDir(procFSRoot)
-	if dirErr != nil {
+	st, statErr := readProcStatErr(pid)
+	if statErr == nil {
+		if st.startTicks == expectedStartTicks && st.pgrp == pgid {
+			return true, true, nil
+		}
+		return true, false, fmt.Errorf("%w: live process group %d leader pid %d has start_ticks=%q pgrp=%d (expected start_ticks=%q pgrp=%d)",
+			ErrUnresolvedProcessOwnership, pgid, pid, st.startTicks, st.pgrp, expectedStartTicks, pgid)
+	}
+	if errors.Is(statErr, os.ErrNotExist) {
+		// Re-probe in case the entire process group exited right as the leader disappeared.
 		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
 			return false, false, nil
 		}
-		return true, false, fmt.Errorf("%w: read %s for live group %d: %v", ErrUnresolvedProcessOwnership, procFSRoot, pgid, dirErr)
+		// Leader PID exited while members still exist in -pgid. Linux /proc/<member>/stat does not
+		// prove those members belong to our original group rather than a recycled leaderless PGID;
+		// fail closed without signaling!
+		return true, false, fmt.Errorf("%w: live process group %d leader pid %d exited; cannot independently verify remaining members", ErrUnresolvedProcessOwnership, pgid, pid)
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		memberPID, convErr := strconv.Atoi(e.Name())
-		if convErr != nil || memberPID <= 1 {
-			continue
-		}
-		st, statErr := readProcStatErr(memberPID)
-		if statErr != nil || st.pgrp != pgid {
-			continue
-		}
-		if memberPID == selfPID {
-			return true, false, fmt.Errorf("%w: live process group %d contains current process %d", ErrUnresolvedProcessOwnership, pgid, selfPID)
-		}
-		memberVal, mErr := strconv.ParseUint(st.startTicks, 10, 64)
-		if mErr == nil && memberVal >= expectedVal {
-			return true, true, nil
-		}
-	}
-
-	// Re-probe in case the last descendant exited during the /proc scan.
 	if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
 		return false, false, nil
 	}
-	return true, false, fmt.Errorf("%w: live process group %d has no verified member matching start_ticks %s", ErrUnresolvedProcessOwnership, pgid, expectedStartTicks)
+	return true, false, fmt.Errorf("%w: inspect leader pid %d in group %d: %v", ErrUnresolvedProcessOwnership, pid, pgid, statErr)
 }
 
 // ProcessMatchesIdentity verifies a recorded PID/PGID is alive, belongs to the current user,
@@ -311,16 +292,10 @@ func SignalGoalProcesses(snap ProcessSnapshot) bool {
 	selfPID := os.Getpid()
 	selfPGID := syscall.Getpgrp()
 
-	if snap.SupervisorPID > 1 && snap.SupervisorPID != selfPID {
-		if syscall.Kill(snap.SupervisorPID, 0) == nil {
-			matched := true
-			if snap.SupervisorStartTicks != "" {
-				matched = ProcessStartTicks(snap.SupervisorPID) == snap.SupervisorStartTicks
-			}
-			if matched {
-				if err := syscall.Kill(snap.SupervisorPID, syscall.SIGTERM); err == nil {
-					signaled = true
-				}
+	if snap.SupervisorPID > 1 && snap.SupervisorPID != selfPID && snap.SupervisorStartTicks != "" {
+		if syscall.Kill(snap.SupervisorPID, 0) == nil && ProcessStartTicks(snap.SupervisorPID) == snap.SupervisorStartTicks {
+			if err := syscall.Kill(snap.SupervisorPID, syscall.SIGTERM); err == nil {
+				signaled = true
 			}
 		}
 	}
@@ -345,6 +320,15 @@ func SignalGoalProcesses(snap ProcessSnapshot) bool {
 	if snap.VerifyPGID > 1 && ProcessMatchesIdentity(snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks) {
 		if err := syscall.Kill(-snap.VerifyPGID, syscall.SIGTERM); err == nil {
 			signaled = true
+		}
+	}
+
+	// Signal any active per-execution Stop-hook verify process groups as well.
+	for _, sv := range snap.StopVerifiers {
+		if sv.PGID > 1 && ProcessMatchesIdentity(sv.PID, sv.PGID, sv.StartTicks) {
+			if err := syscall.Kill(-sv.PGID, syscall.SIGTERM); err == nil {
+				signaled = true
+			}
 		}
 	}
 

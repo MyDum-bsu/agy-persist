@@ -266,24 +266,35 @@ func hasUsage(u store.TokenUsage) bool {
 }
 
 var (
-	osQuotaErrorRE  = regexp.MustCompile(`(?i)(?:\b(?:disk|file\s*system|filesystem|fs|inode|storage|volume|block|user|group)\s+quota\b|\bedquot\b)`)
-	http429RE       = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit(?:ed)?|quota|error)\b|^\s*429\s*$)`)
+	osQuotaErrorRE          = regexp.MustCompile(`(?i)(?:\b(?:disk|file\s*system|filesystem|fs|inode|storage|volume|block|user|group)\s+quota\b|\bedquot\b)`)
+	nonProviderQuotaNoiseRE = regexp.MustCompile(`(?i)(?:` +
+		`\b(?:config(?:uration)?|flag|option|field|schema|yaml|json|toml)\s+(?:parse|parsing|validation|syntax)\s+(?:error|failed|failure)\b|` +
+		`\b(?:exceeded|exceeds)\s+(?:the\s+)?(?:max(?:imum)?|allowed)\s+(?:length|size|bytes|chars?|characters?|digits?|value|width|depth)\b|` +
+		`\b(?:not|never|cannot|can't|must\s+not|should\s+not|will\s+not|won't|may\s+not|would\s+not|haven't|hasn't|didn't|don't|doesn't)\s+(?:be\s+|have\s+|been\s+|have\s+been\s+)?(?:exceeded|reached|hit|exhausted|depleted|surpassed|triggered|throttl(?:ed|ing))\b` +
+		`)`)
+	http429RE = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[0-9.]+)?|status(?:\s+code)?|code|error|err|returned|got|received)\s*[:=]?\s*429\b|\b429\s*[:,-]?\s*(?:too\s+many\s+requests|resource[\s_-]?exhausted|rate[\s_-]?limit(?:ed)?|quota|error)\b|^\s*429\s*$)`)
+
+	// Grammatical connectors for provider exhaustion messages (never an unbounded wildcard):
+	// optional short scope ("for model gemini-4-neon", "for this project", "per minute")
+	// + optional affirmative copula/passive auxiliary ("is", "was", "has been", "have been", "got")
+	// + tight separator before the exhaustion state verb.
 	providerQuotaRE = regexp.MustCompile(`(?i)(?:` +
 		`\bresource[\s_-]?exhausted\b|` +
 		`\btoo\s+many\s+requests\b|` +
 		`\brate[\s_-]?limited\b|` +
 		`\busage[\s_-]?limited\b|` +
 		`\bquota[\s_-]?(?:exceeded|exhausted|depleted)\b|` +
-		`\brate[\s_-]?limits?\b[^.\n]{0,48}\b(?:exceeded|reached|hit|exhausted|triggered|throttl(?:ed|ing)|overloaded)\b|` +
-		`\b(?:(?:api|model|token|request|billing|daily|minute|monthly|current|free|account|project|org|organization)\s+)?quota\b[^.\n]{0,48}\b(?:exceeded|exhausted|reached|hit|depleted|spent|used\s+up)\b|` +
-		`\busage[\s_-]?limits?\b[^.\n]{0,48}\b(?:exceeded|reached|hit|exhausted|triggered)\b|` +
+		`\brate[\s_-]?limits?\b(?:\s+(?:for|on|of|in|per)\s+(?:(?:this|the|your|my|our|current|active)\s+)?(?:(?:model|project|account|org|organization|user|workspace|key|api|tier|plan|tenant|endpoint|region|service|minute|hour|day|month|second|token|request)s?(?:\s+[a-z0-9][a-z0-9._:@/-]*)?|[a-z0-9][a-z0-9._:@/-]*))?(?:\s+(?:is|was|were|has\s+been|have\s+been|had\s+been|been|got))?(?:[\s_-]+|:\s*)(?:exceeded|reached|hit|exhausted|triggered|throttl(?:ed|ing))\b|` +
+		`\b(?:(?:api|model|token|request|billing|daily|minute|monthly|current|free|account|project|org|organization)\s+)?quota\b(?:\s+(?:for|on|of|in|per)\s+(?:(?:this|the|your|my|our|current|active)\s+)?(?:(?:model|project|account|org|organization|user|workspace|key|api|tier|plan|tenant|endpoint|region|service|minute|hour|day|month|second|token|request)s?(?:\s+[a-z0-9][a-z0-9._:@/-]*)?|[a-z0-9][a-z0-9._:@/-]*))?(?:\s+(?:is|was|were|has\s+been|have\s+been|had\s+been|been|got))?(?:[\s_-]+|:\s*)(?:exceeded|exhausted|reached|hit|depleted|spent|used\s+up)\b|` +
+		`\busage[\s_-]?limits?\b(?:\s+(?:for|on|of|in|per)\s+(?:(?:this|the|your|my|our|current|active)\s+)?(?:(?:model|project|account|org|organization|user|workspace|key|api|tier|plan|tenant|endpoint|region|service|minute|hour|day|month|second|token|request)s?(?:\s+[a-z0-9][a-z0-9._:@/-]*)?|[a-z0-9][a-z0-9._:@/-]*))?(?:\s+(?:is|was|were|has\s+been|have\s+been|had\s+been|been|got))?(?:[\s_-]+|:\s*)(?:exceeded|reached|hit|exhausted|triggered)\b|` +
+		`\bthrottl(?:ed|ing)\s+(?:due\s+to|by|from|because\s+of)\s+(?:(?:the|your|my|our|its|their|this|a|an)\s+)?(?:(?:api|model|token|request|account|project|org|organization)\s+){0,2}(?:rate[\s_-]?limits?|quota|usage[\s_-]?limits?)\b|` +
 		`\b(?:exceeded|reached|hit|exhausted|depleted|surpassed)\s+(?:(?:the|your|my|our|its|their|this|a|an)\s+)?(?:(?:current|daily|monthly|hourly|minute|per[\s_-]?minute|api|model|token|request|billing|plan|account|free|tier|project|org|organization)\s+){0,3}(?:rate[\s_-]?limits?|quota|usage[\s_-]?limits?)\b` +
 		`)`)
 )
 
 // IsQuotaError returns true when stream result error or stderr indicates genuine provider
-// HTTP 429 / rate-limiting / API quota exhaustion (excluding arbitrary numbers like 14290
-// and OS filesystem errors like "disk quota exceeded").
+// HTTP 429 / rate-limiting / API quota exhaustion (excluding arbitrary numbers like 14290,
+// OS filesystem errors like "disk quota exceeded", and config/schema parse/validation errors).
 func IsQuotaError(summary StreamSummary, stderrText string) bool {
 	if summary.SawResult && strings.EqualFold(summary.Status, "SUCCESS") && strings.TrimSpace(summary.Error) == "" {
 		return false
@@ -304,7 +315,7 @@ func IsQuotaError(summary StreamSummary, stderrText string) bool {
 		if trimmed == "" {
 			continue
 		}
-		if osQuotaErrorRE.MatchString(trimmed) {
+		if osQuotaErrorRE.MatchString(trimmed) || nonProviderQuotaNoiseRE.MatchString(trimmed) {
 			continue
 		}
 		if http429RE.MatchString(trimmed) || providerQuotaRE.MatchString(trimmed) {
