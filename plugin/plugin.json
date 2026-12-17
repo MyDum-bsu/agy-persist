@@ -1,7 +1,7 @@
 {
   "name": "agy-persist",
-  "version": "0.2.0",
-  "description": "Cross-platform two-layer persistent execution harness for Antigravity with native MCP tools, mechanical verification gates, observation masking, and context-rot-free wave shifting.",
+  "version": "0.3.0",
+  "description": "Persistent Antigravity tasks in a live chat or supervised waves, with ordered verification commands, rooted artifact checks, and native MCP tools.",
   "repository": "https://github.com/amidrent/agy-persist",
   "homepage": "https://github.com/amidrent/agy-persist",
   "logo": "assets/logo.svg"
