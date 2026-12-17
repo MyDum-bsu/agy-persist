@@ -1,6 +1,6 @@
 # agy-persist one-line installer for Windows PowerShell 5.1+ / pwsh (no Go required).
 # Usage:
-#   irm https://raw.githubusercontent.com/MyDum-bsu/agy-persist/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/amidrent/agy-persist/main/install.ps1 | iex
 #   .\install.ps1 [-Version v0.2.0] [-BinDir "$env:LOCALAPPDATA\agy-persist\bin"] [-FromSource]
 
 [CmdletBinding()]
@@ -17,7 +17,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$Repo = "MyDum-bsu/agy-persist"
+$Repo = "amidrent/agy-persist"
 if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($env:AGY_PERSIST_VERSION)) {
     $Version = $env:AGY_PERSIST_VERSION.Trim()
 }

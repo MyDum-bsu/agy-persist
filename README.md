@@ -1,6 +1,6 @@
 # `agy-persist`
 
-[![CI](https://github.com/MyDum-bsu/agy-persist/actions/workflows/ci.yml/badge.svg)](https://github.com/MyDum-bsu/agy-persist/actions/workflows/ci.yml)
+[![CI](https://github.com/amidrent/agy-persist/actions/workflows/ci.yml/badge.svg)](https://github.com/amidrent/agy-persist/actions/workflows/ci.yml)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blue)
 ![Go](https://img.shields.io/badge/Go-1.26%2B%20(CGO__ENABLED%3D0)-00ADD8)
 ![License](https://img.shields.io/badge/license-Apache--2.0-green)
@@ -15,7 +15,7 @@ A **100% self-contained, zero-friction, cross-platform (Linux · macOS · Window
 
 Paste this single prompt into Antigravity:
 
-> Install https://github.com/MyDum-bsu/agy-persist on my machine and verify `agy-persist version` and plugin validation.
+> Install https://github.com/amidrent/agy-persist on my machine and verify `agy-persist version` and plugin validation.
 
 ### Option B — One-Line Install (No Go Required)
 
@@ -23,12 +23,12 @@ Downloads prebuilt static binaries + the native Antigravity plugin bundle from G
 
 **Linux & macOS:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MyDum-bsu/agy-persist/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/MyDum-bsu/agy-persist/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/amidrent/agy-persist/main/install.ps1 | iex
 ```
 
 *(Pin a version with `AGY_PERSIST_VERSION=v0.2.0` on Linux/macOS or `-Version v0.2.0` on Windows.)*

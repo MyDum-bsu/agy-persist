@@ -3,11 +3,11 @@ set -eu
 
 # agy-persist one-line installer for Linux and macOS (no Go required).
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/MyDum-bsu/agy-persist/main/install.sh | sh
-#   AGY_PERSIST_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/MyDum-bsu/agy-persist/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
+#   AGY_PERSIST_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
 #   ./install.sh [--from-source] [--version v0.2.0] [--bin-dir ~/.local/bin]
 
-REPO="MyDum-bsu/agy-persist"
+REPO="amidrent/agy-persist"
 VERSION="${AGY_PERSIST_VERSION:-}"
 BIN_DIR="${AGY_PERSIST_BIN_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
