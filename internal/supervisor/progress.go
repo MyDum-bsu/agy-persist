@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"agy-persist/internal/safety"
 	"agy-persist/internal/store"
 )
 
@@ -125,7 +126,7 @@ func SanitizeTerminalText(s string) string {
 	if s == "" {
 		return ""
 	}
-	stripped := stripEscapeSequences(s)
+	stripped := safety.SanitizeText(strings.ReplaceAll(stripEscapeSequences(s), "\r", "\n"))
 
 	var b strings.Builder
 	b.Grow(len(stripped))
@@ -284,7 +285,7 @@ func formatSanitizedMultiline(raw string, maxLines, maxTotalRunes int) []string 
 	}
 	// Strip escape sequences BEFORE splitting on newlines so multiline OSC/DCS payloads cannot sneak through.
 	normalized := strings.ReplaceAll(stripEscapeSequences(raw), "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = safety.SanitizeText(strings.ReplaceAll(normalized, "\r", "\n"))
 	rawLines := strings.Split(normalized, "\n")
 
 	var out []string
@@ -416,7 +417,7 @@ func isPosixAbsPath(p string) bool {
 }
 
 func (o *waveProgressObserver) formatDisplayPath(rawPath string) string {
-	p := RedactSensitiveText(strings.TrimSpace(rawPath))
+	p := RedactSensitiveText(strings.TrimSpace(safety.SanitizeText(rawPath)))
 	if p == "" {
 		return ""
 	}
@@ -556,7 +557,7 @@ func extractErrorTail(output string) string {
 		return ""
 	}
 	normalized := strings.ReplaceAll(stripEscapeSequences(output), "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = safety.SanitizeText(strings.ReplaceAll(normalized, "\r", "\n"))
 	lines := strings.Split(normalized, "\n")
 
 	var meaningful []string
@@ -808,11 +809,10 @@ func (o *waveProgressObserver) Observe(ev StreamEvent, sum StreamSummary) {
 				}
 			}
 			if su.ToolInfo.Output != "" {
-				out := su.ToolInfo.Output
-				if len(out) > maxBufferedOutputLen {
-					out = out[len(out)-maxBufferedOutputLen:]
-				}
-				st.output = out
+				// Never lose the opener of a multiline secret by slicing the raw tail.
+				buf := safety.NewSanitizingBuffer(maxBufferedOutputLen)
+				_, _ = buf.Write([]byte(su.ToolInfo.Output))
+				st.output = buf.String()
 			}
 		}
 		if su.DurationSeconds > st.duration {

@@ -2,13 +2,17 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
-	"sort"
 	"strings"
 	"time"
 
+	"agy-persist/internal/safety"
 	"agy-persist/internal/store"
+	"agy-persist/internal/verify"
 )
 
 // ValidateModel rejects retired models per runtime policy.
@@ -28,165 +32,148 @@ func ValidateModel(model string) error {
 	return nil
 }
 
-// BuildStaticPrefix constructs a cache-friendly static prompt prefix that is byte-for-byte
-// identical across all waves of a goal so prompt-prefix caching hits cleanly on Wave 2+.
-func BuildStaticPrefix(g *store.Goal) string {
-	var b strings.Builder
+func nativeGoalPrefix(g *store.Goal) string {
 	if g.UseNativeGoal {
-		b.WriteString("/goal\n")
+		return "/goal\n"
 	}
-	b.WriteString("# Persistent Execution Mission (agy-persist)\n\n")
-	b.WriteString("Operating Rules:\n")
-	b.WriteString("1. Work from Evidence: verify repository state, command exit codes, and test outputs directly from disk.\n")
-	b.WriteString("2. Fidelity: never weaken tests, disable assertions, or fabricate deliverables to pass verification.\n")
-	b.WriteString("3. No-Progress Check: if a verification failure repeats, diagnose the root cause from first principles instead of repeating the same edit.\n")
-	b.WriteString("4. Completion Audit: before stopping, ensure every required deliverable exists and is non-empty and the verification command exits 0.\n\n")
-
-	fmt.Fprintf(&b, "Working Directory: %s\n", g.Cwd)
-	if g.Name != "" {
-		fmt.Fprintf(&b, "Goal Name: %s\n", g.Name)
-	}
-	fmt.Fprintf(&b, "Goal ID: %s\n\n", g.ID)
-
-	b.WriteString("## Objective\n")
-	b.WriteString(strings.TrimSpace(g.Objective))
-	b.WriteString("\n\n")
-
-	if len(g.Deliverables) > 0 {
-		sorted := make([]string, len(g.Deliverables))
-		copy(sorted, g.Deliverables)
-		sort.Strings(sorted)
-		b.WriteString("## Required Deliverables (must exist and be non-empty)\n")
-		for _, d := range sorted {
-			fmt.Fprintf(&b, "- %s\n", d)
-		}
-		b.WriteString("\n")
-	}
-
-	if strings.TrimSpace(g.VerifyCmd) != "" {
-		b.WriteString("## Mechanical Verification Command (must exit 0)\n")
-		fmt.Fprintf(&b, "```sh\n%s\n```\n", strings.TrimSpace(g.VerifyCmd))
-	}
-
-	return b.String()
+	return ""
 }
 
-// BuildWavePrompt combines the invariant static prefix with a concise dynamic wave-handoff tail.
+// BuildStaticPrefix derives the exact invariant bytes from the shared renderer.
+// Even the objective belongs in the DATA_ONLY tail, never in the policy prefix.
+func BuildStaticPrefix(g *store.Goal) string {
+	return nativeGoalPrefix(g) + strings.TrimSuffix(store.RenderMission(nil, nil), "{}")
+}
+
+func renderWavePrompt(g *store.Goal, snap *store.HandoffSnapshot) string {
+	return nativeGoalPrefix(g) + store.RenderMission(g, snap)
+}
+
+// BuildWavePrompt and BuildWavePromptContext are the standalone adapters for
+// callers without a ledger. Live waves use the validated head below.
 func BuildWavePrompt(g *store.Goal, waveNum int, prevWaves []*store.Wave) string {
 	return BuildWavePromptContext(context.Background(), g, waveNum, prevWaves)
 }
 
-// BuildWavePromptContext builds the wave prompt while honoring ctx cancellation/deadlines
-// during git snapshot collection so setup probes stay strictly within the goal's wall deadline.
 func BuildWavePromptContext(ctx context.Context, g *store.Goal, waveNum int, prevWaves []*store.Wave) string {
-	var b strings.Builder
-	b.WriteString(BuildStaticPrefix(g))
-	b.WriteString("\n--- CURRENT STATE / WAVE HANDOFF ---\n")
-	fmt.Fprintf(&b, "Current Wave: %d of %d\n", waveNum, g.MaxWaves)
-
-	if waveNum == 1 {
-		b.WriteString("Session Type: Initial wave (fresh context window).\n")
-		if gs := gitSnapshot(ctx, g.Cwd, 5, false); gs != "" {
-			b.WriteString("\nInitial Workspace Snapshot:\n")
-			b.WriteString(gs)
-		}
-		b.WriteString("\nBegin by inspecting the workspace and executing toward the objective until verification exits 0.")
-		return b.String()
+	snap := &store.HandoffSnapshot{
+		Version: 1, GoalID: g.ID, ExecutionMode: g.ExecutionMode, RunGen: g.RunGen,
+		WaveNum: max(0, waveNum-1), ContractDigest: g.ContractDigest(), Disposition: g.Status,
+		WallRemainingSec: max(0, float64(g.WallBudgetSec)-g.WallSeconds), TokenRemaining: max(0, g.TokenBudget-g.EffectiveTokens),
 	}
-
-	// Wave 2+: fresh context handoff with ground-truth git & verification summary.
-	b.WriteString("Session Type: Fresh-context shift handoff (zero prior chat clutter). Inspect current workspace files first and build directly on existing progress.\n")
-	if len(prevWaves) > 0 {
-		b.WriteString("\nPrevious Waves Summary:\n")
-		start := 0
-		if len(prevWaves) > 6 {
-			start = len(prevWaves) - 6
-		}
-		for _, w := range prevWaves[start:] {
-			reason := w.HandoffReason
-			if reason == "" {
-				reason = w.TerminationReason
-			}
-			if reason == "" {
-				reason = w.Status
-			}
-			fmt.Fprintf(&b, "- Wave %d: status=%s, turns=%d, duration=%.1fs, reason=%s\n",
-				w.WaveNum, w.Status, w.NumTurns, w.DurationSeconds, reason)
+	if len(prevWaves) != 0 {
+		last := prevWaves[len(prevWaves)-1]
+		snap.AttemptID = last.LastStopAttemptID
+		if last.HandoffReason != "" {
+			snap.RecoveryFlags = append(snap.RecoveryFlags, last.HandoffReason)
 		}
 	}
+	populateHandoff(ctx, g, snap, nil)
+	return renderWavePrompt(g, snap)
+}
 
-	if gs := gitSnapshot(ctx, g.Cwd, 8, true); gs != "" {
-		b.WriteString("\nCurrent Git State:\n")
-		b.WriteString(gs)
-	}
-
-	if g.LastVerifyStatus == "fail" {
-		fmt.Fprintf(&b, "\nLast Verification Result: %s (exit=%d, no-progress streak=%d/%d)\n",
-			g.LastVerifySummary, g.LastVerifyExitCode, g.NoProgressStreak, g.MaxNoProgress)
-		if strings.TrimSpace(g.LastErrorTail) != "" {
-			b.WriteString("Exact Failing Verification Tail:\n")
-			b.WriteString(strings.TrimSpace(g.LastErrorTail))
-			b.WriteString("\n")
+func (s *Supervisor) wavePrompt(ctx context.Context, stateDir string, g *store.Goal) (string, error) {
+	snap, err := s.Store.LoadValidatedHandoffSnapshot(stateDir, g.ID)
+	if err != nil {
+		// An interrupted JSON write is stale data, not a new source of truth.
+		// Permission and path errors, on the other hand, must not be ignored.
+		var syntax *json.SyntaxError
+		if !errors.Is(err, store.ErrStaleHandoff) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, os.ErrNotExist) && !errors.As(err, &syntax) {
+			return "", err
+		}
+		snap, err = s.saveHandoff(ctx, stateDir, g.ID, nil)
+		if err != nil {
+			return "", err
 		}
 	}
+	return renderWavePrompt(g, snap), nil
+}
 
-	b.WriteString("\nNext Action: inspect the existing files/diffs, fix the exact verification failure root cause without redoing completed work, confirm all deliverables exist, and verify exit 0 before stopping.")
-	return b.String()
+func (s *Supervisor) saveHandoff(ctx context.Context, stateDir, goalID string, report *verify.ArtifactReport) (*store.HandoffSnapshot, error) {
+	g, err := s.Store.GetGoal(goalID)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := s.Store.NewHandoffSnapshot(goalID)
+	if err != nil {
+		return nil, err
+	}
+	populateHandoff(ctx, g, snap, report)
+	if err := store.SaveHandoffSnapshot(stateDir, *snap); err != nil {
+		return nil, fmt.Errorf("save wave handoff: %w", err)
+	}
+	return snap, nil
+}
+
+// Disk observations are bounded hints, never cached verification. Reuse only
+// the mandatory audit from the check that just finished, not an older snapshot.
+func populateHandoff(ctx context.Context, g *store.Goal, snap *store.HandoffSnapshot, report *verify.ArtifactReport) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snap.SanitizedLastCheck = safety.SanitizeText(g.LastVerifySummary)
+	if g.LastVerifyStatus == "fail" && g.LastErrorTail != "" {
+		snap.SanitizedLastCheck += "\n" + safety.SanitizeText(g.LastErrorTail)
+	}
+	snap.SanitizedLastCheck = truncateText(snap.SanitizedLastCheck, 4096)
+	switch snap.Disposition {
+	case store.StatusActive:
+		snap.NextAction = fmt.Sprintf("Wave %d: inspect the workspace, address the last check and verify all deliverables.", snap.WaveNum+1)
+	case store.StatusComplete:
+		snap.NextAction = "Verified complete."
+	default:
+		snap.NextAction = "Check the ledger disposition before resuming."
+	}
+	if report == nil {
+		audit := verify.InspectDeliverables(ctx, g.Cwd, g.Deliverables)
+		report = &audit
+	}
+	snap.ArtifactDigests = report.ArtifactDigests
+	if !report.Passed {
+		snap.RecoveryFlags = append(snap.RecoveryFlags, "artifacts_incomplete")
+	}
+	out, err := runGitSnapCmd(ctx, g.Cwd, "status", "--short", "--untracked-files=all", "--", ".")
+	if err != nil {
+		snap.RecoveryFlags = append(snap.RecoveryFlags, "git_unavailable")
+		return
+	}
+	remaining := 4096
+	for _, line := range strings.Split(string(out), "\n") {
+		if len(line) < 4 || line[2] != ' ' {
+			continue
+		}
+		path := safety.SanitizeText(line[3:])
+		if len(path) > remaining || len(snap.ChangedPaths) >= 64 {
+			snap.RecoveryFlags = append(snap.RecoveryFlags, "changed_paths_truncated")
+			break
+		}
+		snap.ChangedPaths = append(snap.ChangedPaths, path)
+		remaining -= len(path)
+	}
 }
 
 func runGitSnapCmd(ctx context.Context, cwd string, args ...string) ([]byte, error) {
 	full := append([]string{"-C", cwd}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.Env = safety.SanitizeVerifierEnv(cmd.Environ(), nil)
 	configureGitSnapCmd(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
-	return cmd.Output()
+	out := safety.NewSanitizingBuffer(64 << 10)
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	if out.Truncated() {
+		return nil, errors.New("git snapshot truncated")
+	}
+	return []byte(safety.SanitizeText(out.String())), nil
 }
 
-func gitSnapshot(parentCtx context.Context, cwd string, logLimit int, includeDiffStat bool) string {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
-	defer cancel()
-
-	if _, err := runGitSnapCmd(ctx, cwd, "rev-parse", "--is-inside-work-tree"); err != nil {
-		return ""
-	}
-
-	var b strings.Builder
-	if out, err := runGitSnapCmd(ctx, cwd, "status", "--short"); err == nil {
-		trimmed := strings.TrimSpace(string(out))
-		if trimmed == "" {
-			trimmed = "(clean)"
-		}
-		b.WriteString("git status --short:\n")
-		b.WriteString(truncateText(trimmed, 1500))
-		b.WriteString("\n")
-	}
-
-	if out, err := runGitSnapCmd(ctx, cwd, "log", fmt.Sprintf("-n%d", logLimit), "--oneline"); err == nil {
-		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
-			b.WriteString(fmt.Sprintf("git log -n %d --oneline:\n", logLimit))
-			b.WriteString(truncateText(trimmed, 1200))
-			b.WriteString("\n")
-		}
-	}
-
-	if includeDiffStat {
-		if out, err := runGitSnapCmd(ctx, cwd, "diff", "--stat"); err == nil {
-			if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
-				b.WriteString("git diff --stat:\n")
-				b.WriteString(truncateText(trimmed, 1500))
-				b.WriteString("\n")
-			}
-		}
-	}
-	return b.String()
-}
-
-func truncateText(s string, max int) string {
-	if len(s) <= max {
+func truncateText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:max] + "\n... [truncated]"
+	return safety.TruncateUTF8(s, maxBytes) + "\n... [truncated]"
 }

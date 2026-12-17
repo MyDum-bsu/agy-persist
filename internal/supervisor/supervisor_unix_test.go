@@ -3,8 +3,11 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -775,20 +778,21 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-wall","status
 }
 
 func TestR2CumulativeEffectiveTokenBudgetAcrossWavesAndMixedPartialSteps(t *testing.T) {
-	t.Run("two_waves_input_only_no_total", func(t *testing.T) {
+	t.Run("two_waves_zero_output_no_total", func(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		cwd := t.TempDir()
 		dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
-		// Exact L2_VERDICT_R2 repro: token budget 100, two waves reporting 70 input tokens each and NO total_tokens!
+		// Two waves reporting 70 input tokens each and NO total_tokens. FL-5
+		// requires observed zero output (input alone now blocks on wave 1).
 		fakeAgy := writeFakeAgy(t, `
 wave="${AGY_PERSIST_WAVE:-1}"
 if [ "$wave" = "1" ]; then
-  printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w1","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70}}}'
+  printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w1","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70,"output_tokens":0}}}'
   exit 0
 fi
 echo "PASS" > done.txt
-printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w2","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70}}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w2","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70,"output_tokens":0}}}'
 `)
 
 		st, err := store.Open(dbPath)
@@ -1495,6 +1499,236 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"c-wall","status":"
 			t.Fatalf("expected wall_budget_exceeded during outer verify registration event; events=%+v", events)
 		}
 	})
+}
+
+func TestSupervisorRejectedHostNeverRunsOuter(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, outcome, status string
+		budget                        int64
+	}{
+		{"input_only", `echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":70}}}'`, "unattributable_usage", store.StatusBlocked, 100},
+		{"cache_only", `echo '{"event":"result","result":{"status":"SUCCESS","usage":{"cache_read_tokens":500}}}'`, "unattributable_usage", store.StatusBlocked, 100},
+		{"missing_terminal", `exit 0`, "missing_terminal", store.StatusBlocked, 0},
+		{"nonzero", `exec /bin/false`, "nonzero_exit", store.StatusBlocked, 0},
+		{"crash", `echo '{"event":"result","result":{"status":"SUCCESS"}}'; exit 5`, "nonzero_exit", store.StatusBlocked, 0},
+		{"malformed", `echo '{"event":"result","result":{"status":"SUCCESS"}}'; printf '{"event":'`, "malformed_stream", store.StatusBlocked, 0},
+		{"provider", `echo '{"event":"result","result":{"status":"ERROR","error":"API_KEY=providerCanary"}}'`, "provider_error", store.StatusBlocked, 0},
+		{"quota", `echo '{"event":"result","result":{"status":"429"}}'; exit 1`, "quota_limited", store.StatusUsageLimited, 0},
+		{"cancel", `echo '{"event":"result","result":{"status":"SUCCESS","finished_reason":"USER_CANCELED"}}'`, "canceled", store.StatusCanceled, 0},
+		{"timeout", `echo '{"event":"result","result":{"status":"SUCCESS"}}'; exec sleep 20`, "timeout", store.StatusBlocked, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, g := testGoal(t, store.CreateGoalParams{VerifyCmd: "touch should-not-run", AgyBin: writeFakeAgy(t, tc.script), TokenBudget: tc.budget, WaveTimeoutSec: 1})
+			final, err := New(st, nil).RunGoal(context.Background(), g.ID)
+			if err != nil || final.Status != tc.status || final.CurrentWave != 1 || final.CompletedAt != "" || final.ActiveLeaseStartedAt != "" {
+				t.Fatalf("host failure settled incorrectly: %+v %v", final, err)
+			}
+			if _, err := os.Stat(filepath.Join(g.Cwd, "should-not-run")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("executed outer gate on %s: %v", tc.name, err)
+			}
+			r, err := st.GetWaveReceipt(g.ID, final.RunGen, 1)
+			if err != nil || r.ExecutionOutcome != tc.outcome || r.ArtifactVerdict != "not_run" || r.ResetReason == "" || r.ObservedModel != nil || r.ObservedEffort != nil {
+				t.Fatalf("wrong host receipt: %+v %v", r, err)
+			}
+			w, err := st.GetWave(g.ID, 1)
+			if err != nil || w.VerifyPassed || strings.Contains(w.Error, "providerCanary") {
+				t.Fatalf("unsafe wave: %+v %v", w, err)
+			}
+		})
+	}
+}
+
+func TestGitSnapshotAndProgressStripControlAndProviderSecrets(t *testing.T) {
+	bin := t.TempDir()
+	git := `#!/bin/sh
+set -eu
+if env | grep -Ei '^(AGY_PERSIST_|OPENAI_|GEMINI_|GOOGLE_API_KEY=)' >/dev/null; then
+  echo capability-leaked
+  exit 1
+fi
+printf '?? visible\n?? API_KEY=outputCanary\n\033]7501;state=evil\007'
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(git), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, k := range []string{"AGY_PERSIST_TOKEN", "aGy_PeRsIsT_DB", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+		t.Setenv(k, "envCanary")
+	}
+	cwd := t.TempDir()
+	out, err := runGitSnapCmd(context.Background(), cwd, "status", "--short")
+	if err != nil || !bytes.Contains(out, []byte("visible")) || !bytes.Contains(out, []byte("[REDACTED]")) {
+		t.Fatalf("git helper did not filter its environment/output: %q %v", out, err)
+	}
+	g := &store.Goal{Cwd: cwd, Objective: "API_KEY=objectiveCanary", LastVerifyStatus: "fail", LastVerifySummary: "Bearer summaryCanary", LastErrorTail: "API_KEY=tailCanary"}
+	prompt := BuildWavePrompt(g, 2, nil)
+	var log bytes.Buffer
+	sup := New(nil, &log)
+	sup.EnableOSC = true
+	sup.emitOSC7501("working", "API_KEY=phaseCanary\x1b]0;evil\x07")
+	obs := newWaveProgressObserver(1, cwd, false, sup.writeLine)
+	obs.Observe(StreamEvent{Event: "result", Result: &ResultEvent{Response: "ok\nAPI_KEY=assistantCanary"}}, StreamSummary{})
+	obs.Observe(StreamEvent{Event: "step_update", StepUpdate: &StepUpdateEvent{StepType: "tool", ToolName: "run_command", State: "FAILED", ToolInfo: &ToolInfoPayload{Output: "API_KEY=\"" + strings.Repeat("x", 2*maxBufferedOutputLen) + "\nlongCanary\""}}}, StreamSummary{})
+	all := string(out) + prompt + log.String()
+	if strings.Contains(all, "Canary") || strings.Contains(all, "evil") || !strings.Contains(prompt, "visible") || strings.Count(log.String(), "\x1b]7501;") != 1 {
+		t.Fatalf("unsafe progress or mission: %q", all)
+	}
+}
+
+func TestSupervisorThreeWaveHandoffAndOrderedPlan(t *testing.T) {
+	cwd, prompts := t.TempDir(), t.TempDir()
+	if out, err := exec.Command("git", "-C", cwd, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	bin := writeFakeAgy(t, fmt.Sprintf(`
+wave="$AGY_PERSIST_WAVE"
+printf '%%s' "$2" > %q/"$wave"
+echo "$wave" > work
+printf '%%s\n' '{"event":"init","init":{"model":"actual","cli_version":"1.5.30"}}'
+printf '%%s\n' '{"event":"result","result":{"status":"SUCCESS","finished_reason":"MAX_INVOCATIONS","usage":{"input_tokens":2,"output_tokens":0}}}'`, prompts))
+	st, g := testGoal(t, store.CreateGoalParams{Cwd: cwd, AgyBin: bin, VerifyCmds: []string{
+		`cat work >> first; test "$(cat work)" -ge 2`,
+		`cat work >> second; if [ "$(cat work)" = 3 ]; then echo ok > artifact; fi`,
+	}, Deliverables: []string{"artifact"}, MaxWaves: 3, TokenBudget: 10})
+	final, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil || final.Status != store.StatusComplete || final.CurrentWave != 3 || final.LastErrorHash != "" || final.LastErrorTail != "" || final.EffectiveTokens != 6 {
+		t.Fatalf("three-wave settlement: %+v %v", final, err)
+	}
+	for file, want := range map[string]string{"first": "1\n2\n3\n", "second": "2\n3\n"} {
+		b, err := os.ReadFile(filepath.Join(cwd, file))
+		if err != nil || string(b) != want {
+			t.Fatalf("ordered gates %s: %q %v", file, b, err)
+		}
+	}
+	var prevEvent int64
+	prefix := BuildStaticPrefix(g)
+	for wave := 1; wave <= 3; wave++ {
+		b, err := os.ReadFile(filepath.Join(prompts, fmt.Sprint(wave)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data struct {
+			Handoff store.HandoffSnapshot `json:"handoff"`
+		}
+		if !strings.HasPrefix(string(b), prefix) || json.Unmarshal(b[len(prefix):], &data) != nil {
+			t.Fatalf("bad shared prompt on wave %d: %s", wave, b)
+		}
+		snap := data.Handoff
+		if snap.RunGen != final.RunGen || snap.WaveNum != wave-1 || snap.LastEventID <= prevEvent || snap.ContractDigest != g.ContractDigest() || (wave > 1 && (snap.AttemptID == "" || !strings.Contains(snap.SanitizedLastCheck, "FAIL") || len(snap.ChangedPaths) == 0)) {
+			t.Fatalf("bad handoff on wave %d: %+v", wave, snap)
+		}
+		prevEvent = snap.LastEventID
+		r, err := st.GetWaveReceipt(g.ID, final.RunGen, wave)
+		if err != nil || r.PrefixDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(prefix))) || r.TailBytes != len(b)-len(prefix) || r.TotalTokens != nil || r.BudgetEffectiveTokens != 2 || r.ObservedEffort != nil || r.CLIVersion != "1.5.30" {
+			t.Fatalf("bad receipt on wave %d: %+v %v", wave, r, err)
+		}
+		if wave < 3 && (r.ExecutionOutcome != "wave_rotated" || r.ArtifactVerdict != "fail") || wave == 3 && (r.ExecutionOutcome != "success" || r.ArtifactVerdict != "pass") {
+			t.Fatalf("wrong outcome: %+v", r)
+		}
+		w, err := st.GetWave(g.ID, wave)
+		if err != nil || w.VerifyPID != 0 || w.VerifyPGID != 0 || w.VerifyJobName != "" {
+			t.Fatalf("slot leaked: %+v %v", w, err)
+		}
+	}
+	state, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := st.LoadValidatedHandoffSnapshot(state, g.ID)
+	if err != nil || head.Disposition != store.StatusComplete || head.AttemptID == "" || head.LastEventID <= prevEvent || head.ArtifactDigests["artifact"] != fmt.Sprintf("%x", sha256.Sum256([]byte("ok\n"))) {
+		t.Fatalf("bad final handoff: %+v %v", head, err)
+	}
+}
+
+func TestSupervisorCrashBeforeSpawnRebuildsHandoff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "resume-prompt")
+	bin := writeFakeAgy(t, fmt.Sprintf(`printf '%%s' "$2" > %q
+echo '{"event":"result","result":{"status":"SUCCESS"}}'`, path))
+	st, g := testGoal(t, store.CreateGoalParams{AgyBin: bin, Deliverables: []string{"out"}, WallBudgetSec: 30})
+	gen, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), currentProcessGroupID(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := store.CurrentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := New(st, nil)
+	snap, err := sup.saveHandoff(context.Background(), state, g.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.NextAction = "stale-before-spawn"
+	if err := store.SaveHandoffSnapshot(state, *snap); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(-2 * time.Second)
+	if err := st.BeginWallLease(g.ID, gen, started, started.Add(30*time.Second), boot); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncWallLease(g.ID, gen, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartWave(g.ID, gen); err != nil {
+		t.Fatal(err)
+	}
+	// No child identity or terminal result: crash immediately after StartWave.
+	if err := os.WriteFile(filepath.Join(g.Cwd, "out"), []byte("new disk evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	final, recovered, err := sup.ResumeGoal(context.Background(), g.ID, store.ResumeOverrides{})
+	if err != nil || final.Status != store.StatusComplete || recovered != 1 || final.RunGen != 2 || final.CurrentWave != 2 || final.ActiveLeaseStartedAt != "" || final.WallSeconds < 2 || final.WallSeconds > time.Since(started).Seconds()+0.02 {
+		t.Fatalf("crash-before-spawn recovery: %+v recovered=%d %v", final, recovered, err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("stale-before-spawn")) || !bytes.Contains(b, []byte(`"run_gen":2`)) || !bytes.Contains(b, []byte(fmt.Sprintf("%x", sha256.Sum256([]byte("new disk evidence"))))) {
+		t.Fatalf("stale resume prompt: %s", b)
+	}
+	r, err := st.GetWaveReceipt(g.ID, gen, 1)
+	if err != nil || r.ResetReason != "interrupted" || r.ExecutionOutcome != "missing_terminal" || r.UsageEvidence != "missing" || r.InputTokens != nil {
+		t.Fatalf("invented evidence for unlaunched wave: %+v %v", r, err)
+	}
+}
+
+func TestSupervisorCleanLeaseCoversBackoffAndOuterWithoutDoubleCharge(t *testing.T) {
+	bin := writeFakeAgy(t, `
+if [ "$AGY_PERSIST_WAVE" = 1 ]; then
+  echo '{"event":"result","result":{"status":"ERROR","error":"HTTP 429"}}'
+  exit 1
+fi
+echo '{"event":"result","result":{"status":"SUCCESS"}}'`)
+	st, g := testGoal(t, store.CreateGoalParams{AgyBin: bin, VerifyCmd: "sleep 0.7", WallBudgetSec: 30, QuotaBackoffMS: 700, MaxQuotaWaits: 1})
+	started := time.Now()
+	final, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	elapsed := time.Since(started).Seconds()
+	if err != nil || final.Status != store.StatusComplete || final.ActiveLeaseStartedAt != "" || final.WallSeconds < 1.4 || final.WallSeconds > elapsed+0.025 || final.ActiveLeaseBaseWallSec < 0.7 {
+		t.Fatalf("watermark refunded or double charged: elapsed %.3f goal %+v err=%v", elapsed, final, err)
+	}
+	if err := st.ReconcileWallLease(g.ID, time.Now().Add(time.Hour), ""); err != nil {
+		t.Fatal(err)
+	}
+	after, err := st.GetGoal(g.ID)
+	if err != nil || after.WallSeconds != final.WallSeconds || after.Status != store.StatusComplete {
+		t.Fatalf("clean exit charged idle time: %+v %v", after, err)
+	}
+}
+
+func TestSupervisorUnknownProgressBreaker(t *testing.T) {
+	st, g := testGoal(t, store.CreateGoalParams{AgyBin: writeFakeAgy(t, `echo '{"event":"result","result":{"status":"SUCCESS"}}'`), VerifyCmd: "false", MaxWaves: 6, MaxNoProgress: 1})
+	if err := os.MkdirAll(filepath.Join(g.Cwd, "nested", ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	final, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err != nil || final.Status != store.StatusBlocked || final.CurrentWave != 3 || final.UnknownProgressStreak != 3 || final.NoProgressStreak != 0 {
+		t.Fatalf("unknown progress breaker: %+v %v", final, err)
+	}
 }
 
 func TestR2IsQuotaErrorDoesNotMatchConfigParseError(t *testing.T) {

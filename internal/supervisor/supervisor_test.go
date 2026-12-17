@@ -3,7 +3,10 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"agy-persist/internal/store"
+	"agy-persist/internal/verify"
 )
 
 func TestBuildAgyArgsAndModelValidation(t *testing.T) {
@@ -78,17 +82,55 @@ func TestPromptCacheStaticPrefixIdenticalAcrossWaves(t *testing.T) {
 		{WaveNum: 1, Status: store.WaveRotated, NumTurns: 4, DurationSeconds: 12.5, HandoffReason: "wave_rotation"},
 	})
 
-	sep := "\n--- CURRENT STATE / WAVE HANDOFF ---\n"
+	sep := "DATA_ONLY\n"
 	parts1 := strings.SplitN(p1, sep, 2)
 	parts2 := strings.SplitN(p2, sep, 2)
 	if len(parts1) != 2 || len(parts2) != 2 {
 		t.Fatalf("missing handoff separator")
 	}
-	if parts1[0] != parts2[0] {
+	if parts1[0] != parts2[0] || parts1[0]+sep != BuildStaticPrefix(g) {
 		t.Fatalf("static prefix differs between wave 1 and wave 2")
+	}
+	for _, tail := range []string{parts1[1], parts2[1]} {
+		if !json.Valid([]byte(tail)) || strings.Contains(tail, g.VerifyCmd) || !strings.Contains(tail, g.Objective) {
+			t.Fatalf("invalid or unsafe DATA_ONLY tail: %s", tail)
+		}
 	}
 	if !strings.Contains(parts2[1], "--- FAIL: TestX") || !strings.Contains(parts2[1], "wave_rotation") {
 		t.Fatalf("wave 2 dynamic tail missing handoff details:\n%s", parts2[1])
+	}
+}
+
+func testGoal(t *testing.T, p store.CreateGoalParams) (*store.Store, *store.Goal) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if p.Cwd == "" {
+		p.Cwd = t.TempDir()
+	}
+	if p.Objective == "" {
+		p.Objective = "verify the wave"
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "state", "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	g, err := st.CreateGoal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st, g
+}
+
+func TestSupervisorMissingBinaryLaunchFailed(t *testing.T) {
+	st, g := testGoal(t, store.CreateGoalParams{AgyBin: filepath.Join(t.TempDir(), "missing-agy"), VerifyCmd: "true"})
+	final, err := New(st, nil).RunGoal(context.Background(), g.ID)
+	if err == nil || final == nil || final.Status != store.StatusFailed || final.CompletedAt != "" {
+		t.Fatalf("missing binary must be launch_failed, never complete: goal=%+v err=%v", final, err)
+	}
+	r, err := st.GetWaveReceipt(g.ID, final.RunGen, 1)
+	if err != nil || r.ExecutionOutcome != "launch_failed" || r.ArtifactVerdict != "not_run" || r.UsageEvidence != "missing" || r.TotalTokens != nil {
+		t.Fatalf("expected launch_failed without outer verification, got %+v, %v", r, err)
 	}
 }
 
@@ -152,6 +194,151 @@ func TestP1ParseStreamOversizedLineOver16MiBNoStallAndPartialUsagePreserved(t *t
 	}
 	if sum.Usage.InputTokens != 24637 || sum.Usage.CacheReadTokens != 69185 || sum.Usage.OutputTokens != 462 || sum.Usage.ThinkingTokens != 100 || sum.Usage.TotalTokens != 25099 {
 		t.Fatalf("partial result erased streamed usage: %+v", sum.Usage)
+	}
+}
+
+// Drive real Stop reservations and the uncached outer gate against the same
+// unchanged workspace. No hand-written attempts or streaks in the database.
+func exerciseAttempts(t *testing.T, stops, turns int, rotation bool, wantStreak int, inherited bool) {
+	t.Helper()
+	ctx := context.Background()
+	limit := 5
+	if rotation {
+		limit = 1
+	}
+	st, g := testGoal(t, store.CreateGoalParams{Deliverables: []string{"not-produced"}, MaxNoProgress: 5, MaxContinuationsPerWave: limit})
+	gen, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), currentProcessGroupID(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wave, err := st.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prevID string
+	for i := 1; i <= stops; i++ {
+		v := verify.RunPlan(ctx, verify.PlanOptions{Cwd: g.Cwd, Plan: g.GatePlan()})
+		if v.Passed || !v.PostFPComplete || v.ErrorHash == "" {
+			t.Fatalf("expected an attributable failure: %+v", v)
+		}
+		reservation, err := st.ReserveStopExecution(ctx, g.ID, wave.WaveNum, gen, i, os.Getpid(), "", time.Now().Add(time.Minute))
+		if err != nil || !reservation.Reserved || reservation.Record.AttemptID == prevID {
+			t.Fatalf("reservation %d: %+v, %v", i, reservation, err)
+		}
+		prevID = reservation.Record.AttemptID
+		out, err := st.CommitStopFailure(ctx, reservation.Record, store.StopFailParams{WorkspaceFP: v.PostWorkspaceFP, ErrorHash: v.ErrorHash, ErrorTail: v.Tail, Summary: v.Summary, ExitCode: v.ExitCode, NumTurns: i}, time.Time{})
+		if err != nil || out.NewStreak != i {
+			t.Fatalf("identical distinct turn %d: %+v, %v", i, out, err)
+		}
+	}
+	wave, err = st.GetWave(g.ID, wave.WaveNum)
+	if err != nil || wave.LastStopTurns != stops || (wave.HandoffReason == "wave_rotation") != rotation {
+		t.Fatalf("Stop evidence: %+v %v", wave, err)
+	}
+	boot, err := store.CurrentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &goalRun{Supervisor: New(st, nil), id: g.ID, gen: gen, ctx: ctx, wallCtx: ctx, bootID: boot, stateDir: state}
+	w := &waveRun{goalRun: run, wave: wave}
+	stream := parseTestStream(t, successLine)
+	stream.NumTurns = turns
+	if err := run.leased(func() error { return w.settle(waveExecResult{Summary: stream}, g) }); err != nil {
+		t.Fatal(err)
+	}
+	current, err := st.GetGoal(g.ID)
+	if err != nil || current.NoProgressStreak != wantStreak {
+		t.Fatalf("expected exact streak == %d after %d stops and %d turns, got %+v err=%v", wantStreak, stops, turns, current, err)
+	}
+	head, err := st.NewHandoffSnapshot(g.ID)
+	if err != nil || head.AttemptID == "" || (head.AttemptID == prevID) != inherited {
+		t.Fatalf("wrong outer attempt identity: %+v stop=%q inherited=%v err=%v", head, prevID, inherited, err)
+	}
+}
+
+func TestRotationExactStreakG3(t *testing.T)           { exerciseAttempts(t, 2, 2, true, 2, true) }
+func TestNewAttemptIncrementsStreakG3Inv(t *testing.T) { exerciseAttempts(t, 1, 2, false, 2, false) }
+func TestNewTurnOverridesWaveRotation(t *testing.T)    { exerciseAttempts(t, 2, 3, true, 3, false) }
+func TestTwoIdenticalDistinctTurns(t *testing.T)       { exerciseAttempts(t, 2, 2, false, 2, true) }
+
+func TestSameTurnRequiresStopEvidence(t *testing.T) {
+	wave := &store.Wave{LastStopAttemptID: "stop", LastStopFP: "fp", LastStopErrorHash: "hash", LastStopTurns: 2, HandoffReason: "wave_rotation"}
+	for _, v := range []verify.Result{
+		{PostFPComplete: false, PostWorkspaceFP: "fp", ErrorHash: "hash"},
+		{PostFPComplete: true, PostWorkspaceFP: "changed", ErrorHash: "hash"},
+		{PostFPComplete: true, PostWorkspaceFP: "fp", ErrorHash: "changed"},
+	} {
+		if outerAttemptID(wave, StreamSummary{NumTurns: 2}, v) == "stop" {
+			t.Fatalf("inherited on changed or unknown evidence: %+v", v)
+		}
+	}
+	wave.LastStopFP = ""
+	if outerAttemptID(wave, StreamSummary{NumTurns: 2}, verify.Result{}) != "stop" {
+		t.Fatal("lost same-turn rotation without a prior fingerprint")
+	}
+	wave.HandoffReason = ""
+	if outerAttemptID(wave, StreamSummary{NumTurns: 2}, verify.Result{}) == "stop" {
+		t.Fatal("inherited without fingerprint or rotation")
+	}
+}
+
+func TestSupervisorRecoveryUncertainLeaseStopsBeforeRestart(t *testing.T) {
+	st, g := testGoal(t, store.CreateGoalParams{AgyBin: filepath.Join(t.TempDir(), "must-not-launch"), VerifyCmd: "true", WallBudgetSec: 60})
+	gen, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), currentProcessGroupID(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartWave(g.ID, gen); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-2 * time.Second)
+	if err := st.BeginWallLease(g.ID, gen, start, start.Add(30*time.Second), "different-boot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncWallLease(g.ID, gen, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	final, recovered, err := New(st, nil).ResumeGoal(context.Background(), g.ID, store.ResumeOverrides{})
+	if err != nil || final.Status != store.StatusBudgetLimited || recovered != 1 || final.RunGen != gen || final.CurrentWave != 1 || final.ActiveLeaseStartedAt != "" || final.WallSeconds != 30 || !strings.Contains(final.LastVerifySummary, "uncertain") {
+		t.Fatalf("uncertain lease resumed or double-charged: %+v recovered=%d err=%v", final, recovered, err)
+	}
+}
+
+func TestOuterGateRetainsUnconfirmedSlot(t *testing.T) {
+	st, g := testGoal(t, store.CreateGoalParams{VerifyCmd: "true"})
+	gen, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), currentProcessGroupID(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartWave(g.ID, gen); err != nil {
+		t.Fatal(err)
+	}
+	g, err = st.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ref := store.OuterVerifySlot(g)
+	h := (&goalRun{Supervisor: New(st, nil), stateDir: st.StateDir()}).gateHooks(ref)
+	proc := verify.ProcIdentity{PID: 12345, PGID: 12345, StartTicks: "123"}
+	if err := h.OnProcessStart(ctx, 0, proc); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.OnCommandFinish(ctx, 0, errors.New("unconfirmed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.BeforeCommandStart(ctx, 1); !errors.Is(err, store.ErrVerifySlotOccupied) {
+		t.Fatalf("lost unresolved verifier: %v", err)
+	}
+	if err := h.OnCommandFinish(ctx, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.BeforeCommandStart(ctx, 1); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -4,10 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
+	"reflect"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"agy-persist/internal/store"
 )
@@ -28,9 +29,14 @@ type StreamEvent struct {
 
 // InitPayload matches the init event payload.
 type InitPayload struct {
-	Model          string `json:"model"`
-	Cwd            string `json:"cwd"`
-	PermissionMode string `json:"permission_mode"`
+	ConversationID   string `json:"conversation_id"`
+	Model            string `json:"model"`
+	Effort           string `json:"effort"`
+	CLIVersion       string `json:"cli_version"`
+	Version          string `json:"version"`
+	ToolSchemaDigest string `json:"tool_schema_digest"`
+	Cwd              string `json:"cwd"`
+	PermissionMode   string `json:"permission_mode"`
 }
 
 // ToolInfoPayload matches step_update.tool_info in `agy -p --output-format stream-json`.
@@ -55,30 +61,153 @@ type StepUpdateEvent struct {
 
 // ResultEvent matches the terminal result event payload.
 type ResultEvent struct {
-	ConversationID  string           `json:"conversation_id"`
-	Status          string           `json:"status"`
-	Response        string           `json:"response"`
-	Error           string           `json:"error"`
-	DurationSeconds float64          `json:"duration_seconds"`
-	NumTurns        int              `json:"num_turns"`
-	Usage           store.TokenUsage `json:"usage"`
-	FinishedReason  string           `json:"finished_reason"`
+	ConversationID           string           `json:"conversation_id"`
+	Model                    string           `json:"model"`
+	Effort                   string           `json:"effort"`
+	ThinkingIncludedInOutput *bool            `json:"thinking_included_in_output"`
+	Status                   string           `json:"status"`
+	Response                 string           `json:"response"`
+	Error                    string           `json:"error"`
+	DurationSeconds          float64          `json:"duration_seconds"`
+	NumTurns                 int              `json:"num_turns"`
+	Usage                    store.TokenUsage `json:"usage"`
+	FinishedReason           string           `json:"finished_reason"`
 }
 
 // StreamSummary aggregates parsed NDJSON events for a single wave.
 type StreamSummary struct {
-	ConversationID  string
-	Status          string
-	Response        string
-	Error           string
-	FinishedReason  string
-	NumTurns        int
-	DurationSeconds float64
-	Usage           store.TokenUsage
-	EffectiveTokens int64
-	SawResult       bool
-	MaxStepIndex    int
-	OversizedLines  int
+	ConversationID           string
+	Status                   string
+	Response                 string
+	Error                    string
+	FinishedReason           string
+	NumTurns                 int
+	DurationSeconds          float64
+	Usage                    store.TokenUsage
+	EffectiveTokens          int64
+	SawResult                bool
+	MaxStepIndex             int
+	OversizedLines           int
+	ScanErr                  error
+	MalformedTerminal        bool
+	OversizedTerminal        bool
+	ConflictingResults       bool
+	InitConvID               string
+	ResultConvID             string
+	ObservedModel            *string
+	ObservedEffort           *string
+	CLIVersion               string
+	ToolSchemaDigest         string
+	InputTokens              *int64
+	OutputTokens             *int64
+	ThinkingTokens           *int64
+	CacheReadTokens          *int64
+	TotalTokens              *int64
+	UsageEvidence            string
+	ThinkingIncludedInOutput *bool
+	// Higher-priority terminal signals cannot be undone by a conflicting
+	// later result. Keep these separate from the last event's raw fields.
+	sawCancel bool
+	sawQuota  bool
+}
+
+// Shadow usage only on the wire. The event API still exposes TokenUsage,
+// while the receipt can distinguish an explicit zero from an absent key.
+type usageFields map[string]json.RawMessage
+
+type wireResult struct {
+	ResultEvent
+	Fields usageFields `json:"usage"`
+}
+
+type wireEvent struct {
+	StreamEvent
+	Step *struct {
+		StepUpdateEvent
+		Fields usageFields `json:"usage"`
+	} `json:"step_update"`
+	Terminal *wireResult `json:"result"`
+}
+
+func (s *StreamSummary) observeUsage(fields usageFields, u *store.TokenUsage) {
+	if len(fields) == 0 {
+		return
+	}
+	if s.UsageEvidence == "missing" {
+		s.UsageEvidence = "partial"
+	}
+	for _, field := range []struct {
+		name     string
+		value    *int64
+		observed **int64
+	}{
+		{"input_tokens", &u.InputTokens, &s.InputTokens},
+		{"output_tokens", &u.OutputTokens, &s.OutputTokens},
+		{"thinking_tokens", &u.ThinkingTokens, &s.ThinkingTokens},
+		{"cache_read_tokens", &u.CacheReadTokens, &s.CacheReadTokens},
+		{"total_tokens", &u.TotalTokens, &s.TotalTokens},
+	} {
+		raw, ok := fields[field.name]
+		if !ok || string(raw) == "null" {
+			continue
+		}
+		if json.Unmarshal(raw, field.value) != nil || *field.value < 0 {
+			s.MalformedTerminal = true
+			*field.value = 0
+			continue
+		}
+		*field.observed = field.value
+	}
+	if raw, ok := fields["thinking_included_in_output"]; ok && string(raw) != "null" {
+		var included bool
+		if json.Unmarshal(raw, &included) != nil {
+			s.MalformedTerminal = true
+		} else {
+			s.ThinkingIncludedInOutput = &included
+		}
+	}
+}
+
+// Take pointers into a copy: later events must not mutate an earlier callback's snapshot.
+func (s *StreamSummary) publishUsage() {
+	u := s.Usage
+	if s.InputTokens != nil {
+		s.InputTokens = &u.InputTokens
+	}
+	if s.OutputTokens != nil {
+		s.OutputTokens = &u.OutputTokens
+	}
+	if s.ThinkingTokens != nil {
+		s.ThinkingTokens = &u.ThinkingTokens
+	}
+	if s.CacheReadTokens != nil {
+		s.CacheReadTokens = &u.CacheReadTokens
+	}
+	if s.TotalTokens != nil {
+		s.TotalTokens = &u.TotalTokens
+	}
+	if hasAttributableCounters(*s) {
+		s.UsageEvidence = "observed"
+	}
+}
+
+func (s *StreamSummary) observeRoute(model, effort string) {
+	if model != "" {
+		s.ObservedModel = &model
+	}
+	if effort != "" {
+		s.ObservedEffort = &effort
+	}
+}
+
+func (s *StreamSummary) conversation(outer, inner string) string {
+	if inner == "" {
+		return outer
+	}
+	if outer != "" && outer != inner {
+		s.MalformedTerminal = true
+	}
+	return inner
 }
 
 // readBoundedLine reads one '\n'-delimited line from br without failing or stalling on lines > maxBytes.
@@ -102,16 +231,16 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) (line []byte, oversized boo
 			}
 			return buf.Bytes(), false, nil
 		}
-		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+		if sliceErr == bufio.ErrBufferFull {
 			continue
 		}
-		if errors.Is(sliceErr, io.EOF) {
+		if sliceErr == io.EOF {
 			if oversized {
 				return nil, true, io.EOF
 			}
 			return buf.Bytes(), false, io.EOF
 		}
-		return nil, oversized, sliceErr
+		return buf.Bytes(), oversized, sliceErr
 	}
 }
 
@@ -151,7 +280,9 @@ func ParseStream(r io.Reader, onUpdate func(StreamSummary)) (StreamSummary, erro
 func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent func(StreamEvent, StreamSummary)) (StreamSummary, error) {
 	br := bufio.NewReaderSize(r, streamReaderBufSize)
 
-	var summary StreamSummary
+	summary := StreamSummary{UsageEvidence: "missing"}
+	var firstResult *wireResult
+	assistantTurns := make(map[int]bool)
 	stepUsages := make(map[int]store.TokenUsage)
 	stepDurations := make(map[int]float64)
 
@@ -177,12 +308,30 @@ func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent 
 	}
 
 	processLine := func(raw []byte) {
-		line := strings.TrimSpace(string(raw))
-		if line == "" || !strings.HasPrefix(line, "{") {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
 			return
 		}
-		var ev StreamEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		if line[0] != '{' {
+			if line[0] == '[' || bytes.Contains(line, []byte(`"event"`)) || bytes.Contains(line, []byte(`"result"`)) {
+				summary.MalformedTerminal = true
+			}
+			return
+		}
+		var wire wireEvent
+		if !utf8.Valid(line) || json.Unmarshal(line, &wire) != nil {
+			summary.MalformedTerminal = true
+			return
+		}
+		ev := wire.StreamEvent
+		if wire.Step != nil {
+			ev.StepUpdate = &wire.Step.StepUpdateEvent
+		}
+		if wire.Terminal != nil {
+			ev.Result = &wire.Terminal.ResultEvent
+		}
+		if (ev.Event == "result") != (ev.Result != nil) {
+			summary.MalformedTerminal = true
 			return
 		}
 		updated := false
@@ -194,12 +343,33 @@ func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent 
 
 		switch ev.Event {
 		case "init":
+			id := ev.ConversationID
+			if ev.Init != nil {
+				id = summary.conversation(id, ev.Init.ConversationID)
+				summary.observeRoute(ev.Init.Model, ev.Init.Effort)
+				summary.CLIVersion = ev.Init.CLIVersion
+				if summary.CLIVersion == "" {
+					summary.CLIVersion = ev.Init.Version
+				}
+				summary.ToolSchemaDigest = ev.Init.ToolSchemaDigest
+			}
+			summary.InitConvID = summary.conversation(summary.InitConvID, id)
+			if summary.ConversationID == "" {
+				summary.ConversationID = id
+			}
 			updated = true
 			observed = true
 		case "step_update":
 			if ev.StepUpdate != nil {
 				observed = true
 				su := ev.StepUpdate
+				summary.observeUsage(wire.Step.Fields, &su.Usage)
+				// A tool index is not evidence that an assistant turn ran.
+				if isAssistantStepType(su.StepType) && !assistantTurns[su.StepIndex] {
+					assistantTurns[su.StepIndex] = true
+					summary.NumTurns = max(summary.NumTurns, len(assistantTurns))
+					updated = true
+				}
 				if su.ConversationID != "" && summary.ConversationID == "" {
 					summary.ConversationID = su.ConversationID
 				}
@@ -220,23 +390,34 @@ func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent 
 					if streamedDur > summary.DurationSeconds {
 						summary.DurationSeconds = streamedDur
 					}
-					if summary.MaxStepIndex > summary.NumTurns {
-						summary.NumTurns = summary.MaxStepIndex
-					}
 				}
 			}
 		case "result":
 			if ev.Result != nil {
 				observed = true
 				res := ev.Result
+				summary.observeUsage(wire.Terminal.Fields, &res.Usage)
+				if res.ThinkingIncludedInOutput != nil {
+					summary.ThinkingIncludedInOutput = res.ThinkingIncludedInOutput
+				}
+				summary.observeRoute(res.Model, res.Effort)
+				id := summary.conversation(ev.ConversationID, res.ConversationID)
+				if firstResult == nil {
+					firstResult = wire.Terminal
+				} else if id != summary.ResultConvID || !reflect.DeepEqual(firstResult, wire.Terminal) {
+					summary.ConflictingResults = true
+				}
 				summary.SawResult = true
-				if res.ConversationID != "" {
-					summary.ConversationID = res.ConversationID
+				summary.ResultConvID = id
+				if id != "" {
+					summary.ConversationID = id
 				}
 				summary.Status = res.Status
 				summary.Response = res.Response
 				summary.Error = res.Error
 				summary.FinishedReason = res.FinishedReason
+				summary.sawCancel = summary.sawCancel || userCanceled(res.FinishedReason) || userCanceled(res.Status)
+				summary.sawQuota = IsQuotaError(summary, "")
 				if res.NumTurns > summary.NumTurns {
 					summary.NumTurns = res.NumTurns
 				}
@@ -260,6 +441,7 @@ func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent 
 			}
 		}
 
+		summary.publishUsage()
 		if observed && onEvent != nil {
 			onEvent(ev, summary)
 		}
@@ -272,13 +454,16 @@ func ParseStreamWithObserver(r io.Reader, onUpdate func(StreamSummary), onEvent 
 		raw, oversized, err := readBoundedLine(br, maxStreamLineBytes)
 		if oversized {
 			summary.OversizedLines++
+			// The dropped suffix could have contained a terminal payload.
+			summary.OversizedTerminal = true
 		} else if len(raw) > 0 {
 			processLine(raw)
 		}
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			if err == io.EOF {
 				return summary, nil
 			}
+			summary.ScanErr = err
 			return summary, err
 		}
 	}
@@ -319,13 +504,17 @@ var (
 // HTTP 429 / rate-limiting / API quota exhaustion (excluding arbitrary numbers like 14290,
 // OS filesystem errors like "disk quota exceeded", and config/schema parse/validation errors).
 func IsQuotaError(summary StreamSummary, stderrText string) bool {
+	if summary.sawQuota {
+		return true
+	}
+	for _, field := range []string{summary.Status, summary.FinishedReason} {
+		switch strings.ToUpper(strings.TrimSpace(field)) {
+		case "429", "USAGE_LIMITED", "RESOURCE_EXHAUSTED", "RATE_LIMITED":
+			return true
+		}
+	}
 	if summary.SawResult && strings.EqualFold(summary.Status, "SUCCESS") && strings.TrimSpace(summary.Error) == "" {
 		return false
-	}
-	reasonUpper := strings.ToUpper(strings.TrimSpace(summary.FinishedReason))
-	switch reasonUpper {
-	case "USAGE_LIMITED", "RESOURCE_EXHAUSTED", "RATE_LIMITED":
-		return true
 	}
 
 	combined := summary.Error + "\n" + summary.FinishedReason + "\n" + stderrText

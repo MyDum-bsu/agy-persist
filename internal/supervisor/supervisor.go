@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"agy-persist/internal/hooks"
+	"agy-persist/internal/safety"
 	"agy-persist/internal/store"
 	"agy-persist/internal/verify"
 )
@@ -64,6 +65,7 @@ func (s *Supervisor) emitOSC7501(state, phase string) {
 	if !s.EnableOSC || s.Logger == nil {
 		return
 	}
+	state, phase = SanitizeTerminalText(state), SanitizeTerminalText(phase)
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
 	if phase != "" {
@@ -116,11 +118,11 @@ func validateGoalForExecution(dbPath string, goal *store.Goal, overrides *store.
 	if err := ValidateModel(goal.Model); err != nil {
 		return err
 	}
-	if strings.TrimSpace(goal.VerifyCmd) == "" && len(goal.Deliverables) == 0 {
-		return fmt.Errorf("goal %s has neither verify_cmd nor deliverables configured", goal.ID)
+	if goal.ExecutionMode != store.ModeSupervised || goal.ArmedBindingID != "" {
+		return store.ErrModeMismatch
 	}
-	if err := verify.ValidateDeliverables(goal.Deliverables); err != nil {
-		return fmt.Errorf("invalid goal deliverables: %w", err)
+	if err := goal.GatePlan().Validate(); err != nil {
+		return fmt.Errorf("invalid goal verification gate: %w", err)
 	}
 	if goal.Yolo && !goal.YoloExplicit && (overrides == nil || overrides.Yolo == nil) {
 		return fmt.Errorf("goal %s has legacy yolo=true without explicit consent; pass --yolo explicitly to confirm permission bypass (or --yolo=false to disable)", goal.ID)
@@ -128,768 +130,714 @@ func validateGoalForExecution(dbPath string, goal *store.Goal, overrides *store.
 	return nil
 }
 
-// ResumeGoal validates the goal gate and legacy yolo consent BEFORE PrepareResume, acquires the
-// exclusive per-workspace lock FIRST, reconciles & terminates any surviving orphaned child/verify
-// process groups, prepares resume in SQLite with CAS protection, and drives the supervisor loop
-// while holding the same lock.
-func (s *Supervisor) ResumeGoal(ctx context.Context, goalID string, overrides store.ResumeOverrides) (*store.Goal, int, error) {
-	goal, err := s.Store.GetGoal(goalID)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := validateGoalForExecution(s.Store.DBPath(), goal, &overrides); err != nil {
-		return nil, 0, err
-	}
-	lock, err := store.AcquireWorkspaceLock(goal.Cwd)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() {
-		_ = lock.Release()
-	}()
+// RunGoal and ResumeGoal keep the existing CLI contract. The workspace lock
+// covers recovery, generation publication, every wave, and final cleanup.
+func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, error) {
+	goal, _, err := s.start(ctx, goalID, nil)
+	return goal, err
+}
 
-	resumed, recovered, err := s.Store.PrepareResume(goalID, overrides)
+func (s *Supervisor) ResumeGoal(ctx context.Context, goalID string, overrides store.ResumeOverrides) (*store.Goal, int, error) {
+	return s.start(ctx, goalID, &overrides)
+}
+
+func (s *Supervisor) start(ctx context.Context, goalID string, overrides *store.ResumeOverrides) (*store.Goal, int, error) {
+	g, err := s.Store.GetGoal(goalID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := validateGoalForExecution(s.Store.DBPath(), g, overrides); err != nil {
+		return nil, 0, err
+	}
+	if g.AdmissionIntentID != "" || g.Status == store.StatusStarting {
+		return nil, 0, store.ErrAdmissionLost
+	}
+	lock, err := store.AcquireWorkspaceLock(g.Cwd)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer lock.Release()
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, 0, err
+	}
+	bootID, bootErr := store.CurrentBootID()
+	r := &goalRun{Supervisor: s, ctx: ctx, id: goalID, stateDir: stateDir, bootID: bootID}
+	current, recovered, err := r.recoverLocked(g, overrides, bootErr)
+	if err != nil || current.Status != store.StatusActive {
+		return current, recovered, err
+	}
+	r.gen, r.token, err = s.Store.StartSupervisorRun(goalID, os.Getpid(), currentProcessGroupID(), store.ProcessStartTicks(os.Getpid()))
+	if errors.Is(err, store.ErrGoalNotActive) {
+		current, err = s.Store.GetGoal(goalID)
+		return current, recovered, err
+	}
 	if err != nil {
 		return nil, recovered, err
 	}
-	finalGoal, runErr := s.runGoalLocked(ctx, resumed.ID)
-	return finalGoal, recovered, runErr
+	final, err := r.drive()
+	return final, recovered, err
 }
 
-// RunGoal validates the goal gate and acquires the exclusive per-workspace lock to drive a goal
-// until completion, block, pause/cancel, budget exhaustion, launch failure, or quota wait exhaustion.
-func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, error) {
-	goal, err := s.Store.GetGoal(goalID)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateGoalForExecution(s.Store.DBPath(), goal, nil); err != nil {
-		return nil, err
-	}
-
-	lock, err := store.AcquireWorkspaceLock(goal.Cwd)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = lock.Release()
-	}()
-
-	return s.runGoalLocked(ctx, goalID)
+// All state below belongs to one workspace-locked generation. Context is the
+// operator's signal; wallCtx additionally carries one non-renewable deadline.
+type goalRun struct {
+	*Supervisor
+	ctx, wallCtx                context.Context
+	id, stateDir, bootID, token string
+	gen                         int64
+	deadline, leaseStart        time.Time
 }
 
-func (s *Supervisor) runGoalLocked(ctx context.Context, goalID string) (finalGoal *store.Goal, runErr error) {
-	supPID := os.Getpid()
-	supPGID := currentProcessGroupID()
-	supTicks := store.ProcessStartTicks(supPID)
-
-	runGen, runToken, err := s.Store.StartSupervisorRun(goalID, supPID, supPGID, supTicks)
+func (r *goalRun) recoverLocked(before *store.Goal, overrides *store.ResumeOverrides, bootErr error) (*store.Goal, int, error) {
+	// Serialize recovery with any surviving gated verifier. Never acquire a
+	// file lock while holding a transaction, or wait for an OS process in one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), 10*time.Second)
+	defer cancel()
+	if before.CurrentWave != 0 || before.ActiveLeaseStartedAt != "" {
+		gate, err := store.AcquireVerifyGateLockContext(ctx, r.stateDir, r.id)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer gate.Release()
+	}
+	g, err := r.Store.GetGoal(r.id)
 	if err != nil {
-		if errors.Is(err, store.ErrGoalNotActive) {
-			return s.Store.GetGoal(goalID)
-		}
-		return nil, err
+		return nil, 0, err
 	}
-	defer func() {
-		if finalGoal != nil {
-			s.logf("goal %s: finished status=%s waves=%d/%d cache=%.1f%% tok=%s wall=%.1fs",
-				finalGoal.ID, finalGoal.Status, finalGoal.CurrentWave, finalGoal.MaxWaves,
-				finalGoal.CacheHitPct, formatCompactTokens(finalGoal.EffectiveTokens), finalGoal.WallSeconds)
-		}
-		s.emitOSC7501(osc7501StateForGoal(finalGoal, runErr), "")
-	}()
-	defer func() {
-		clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		clearErr := s.Store.ClearSupervisorProcessContext(clearCtx, goalID, runGen)
-		clearCancel()
-		if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
-			if runErr == nil {
-				finalGoal = nil
-				runErr = fmt.Errorf("clear supervisor process: %w", clearErr)
-			} else {
-				runErr = fmt.Errorf("%w (also failed to clear supervisor process: %v)", runErr, clearErr)
-			}
-		}
-	}()
-
-	// Establish ONE single absolute wallDeadline from (wall_budget_sec - wall_used_sec) covering
-	// setup, prompt git snapshots, waves, quota backoff, and outer verification.
-	runStart := time.Now()
-	lastWallSync := runStart
-	initialGoal, err := s.Store.GetGoal(goalID)
+	if g.ExecutionMode != store.ModeSupervised || g.ArmedBindingID != "" {
+		return nil, 0, store.ErrModeMismatch
+	}
+	if g.RunGen != before.RunGen || g.Status != before.Status || g.AdmissionIntentID != "" {
+		return nil, 0, store.ErrStaleGeneration
+	}
+	// A missing boot identity must still reach recovery: it charges the
+	// conservative deadline and fails closed instead of refunding time.
+	if err := r.Store.ReconcileWallLease(r.id, time.Now().UTC(), r.bootID); err != nil {
+		return nil, 0, err
+	}
+	current, err := r.Store.GetGoal(r.id)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	hasWallBudget := initialGoal.WallBudgetSec > 0
-	var wallDeadline time.Time
-	wallCtx := ctx
-	var wallCancel context.CancelFunc
-	if hasWallBudget {
-		remSec := float64(initialGoal.WallBudgetSec) - initialGoal.WallSeconds
-		if remSec <= 0 {
-			wallDeadline = runStart
-		} else {
-			wallDeadline = runStart.Add(time.Duration(remSec * float64(time.Second)))
-		}
-		wallCtx, wallCancel = context.WithDeadline(ctx, wallDeadline)
-		defer wallCancel()
+	waves, err := r.Store.ListWaves(r.id)
+	if err != nil {
+		return nil, 0, err
 	}
-	remWall := func() time.Duration {
-		if !hasWallBudget {
-			return 0
-		}
-		return time.Until(wallDeadline)
-	}
-	wallExceeded := func() bool {
-		return hasWallBudget && !time.Now().Before(wallDeadline)
-	}
-	syncWallCtx := func(opCtx context.Context) error {
-		now := time.Now()
-		delta := now.Sub(lastWallSync).Seconds()
-		if delta <= 0 {
-			return nil
-		}
-		if err := s.Store.AddWallSecondsContext(opCtx, goalID, delta); err != nil {
-			return err
-		}
-		lastWallSync = now
-		return nil
-	}
-	syncWallCleanup := func() error {
-		cCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cCancel()
-		return syncWallCtx(cCtx)
-	}
-	syncWallLive := func() error {
-		if ctx.Err() != nil {
-			return syncWallCleanup()
-		}
-		if hasWallBudget {
-			err := syncWallCtx(wallCtx)
-			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-				return store.ErrWallBudgetExceeded
-			}
-			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-				return syncWallCleanup()
-			}
-			return err
-		}
-		return syncWallCleanup()
-	}
-	transitionWallBudgetLimited := func(waveNum int, termReason, waveErrMsg string, durationSec float64, eventMsg string) (*store.Goal, error) {
-		if err := syncWallCleanup(); err != nil {
-			return nil, err
-		}
-		gCur, gErr := s.Store.GetGoal(goalID)
-		if gErr != nil {
-			return nil, gErr
-		}
-		if waveErrMsg == "" {
-			waveErrMsg = fmt.Sprintf("wall budget exceeded (%.2fs >= %ds)", gCur.WallSeconds, gCur.WallBudgetSec)
-		}
-		if eventMsg == "" {
-			eventMsg = fmt.Sprintf("Wall budget exhausted (%.2fs >= %ds)", gCur.WallSeconds, gCur.WallBudgetSec)
-		}
-		if _, err := s.Store.TransitionToBudgetLimited(
-			goalID, waveNum, runGen, "wall_budget_exceeded", termReason,
-			waveErrMsg, durationSec,
-			"wall_budget_exceeded",
-			eventMsg,
-		); err != nil {
-			return nil, err
-		}
-		s.logf("goal %s: %s; stopping as budget_limited", goalID, eventMsg)
-		return s.Store.GetGoal(goalID)
-	}
-
-	for {
-		if ctx.Err() != nil {
-			if err := syncWallCleanup(); err != nil {
-				return nil, fmt.Errorf("persist wall seconds on interrupt: %w", err)
-			}
-			if err := s.handleInterruptPause(goalID, 0, runGen, 0); err != nil {
-				return nil, fmt.Errorf("persist interrupt pause: %w", err)
-			}
-			return s.Store.GetGoal(goalID)
-		}
-
-		goal, err := s.Store.GetGoal(goalID)
-		if err != nil {
-			return nil, err
-		}
-
-		// Stop immediately if terminal or externally paused/canceled/blocked.
-		if goal.Status != store.StatusActive || goal.RunGen != runGen {
-			return goal, nil
-		}
-
-		// Enforce hard wall & effective token budgets before launching a wave.
-		if wallExceeded() {
-			return transitionWallBudgetLimited(0, "", "", 0, "")
-		}
-		if goal.TokenBudget > 0 && goal.EffectiveTokens >= goal.TokenBudget {
-			_, err := s.Store.TransitionToBudgetLimited(
-				goalID, 0, runGen, "", "", "", 0,
-				"token_budget_exceeded",
-				fmt.Sprintf("Token budget exhausted (effective=%d >= %d)", goal.EffectiveTokens, goal.TokenBudget),
-			)
-			if err != nil {
-				return nil, err
-			}
-			s.logf("goal %s reached token budget (effective=%d >= %d); stopping as budget_limited", goalID, goal.EffectiveTokens, goal.TokenBudget)
-			return s.Store.GetGoal(goalID)
-		}
-
-		workWaves, err := s.Store.CountWorkWaves(goalID)
-		if err != nil {
-			return nil, err
-		}
-		if workWaves >= goal.MaxWaves {
-			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusBlocked); err != nil {
-				return nil, err
-			}
-			if err := s.Store.LogEvent(goalID, goal.CurrentWave, "max_waves_reached",
-				fmt.Sprintf("Reached max waves limit (%d/%d) without passing verification", workWaves, goal.MaxWaves), nil); err != nil {
-				return nil, err
-			}
-			s.logf("goal %s reached max waves (%d); marking blocked", goalID, goal.MaxWaves)
-			return s.Store.GetGoal(goalID)
-		}
-
-		prevWaves, err := s.Store.ListWaves(goalID)
-		if err != nil {
-			return nil, err
-		}
-
-		// Build prompt (including git snapshot) strictly under the single absolute wallCtx/wallDeadline.
-		prompt := BuildWavePromptContext(wallCtx, goal, goal.CurrentWave+1, prevWaves)
-		if err := syncWallLive(); err != nil {
-			if errors.Is(err, store.ErrWallBudgetExceeded) {
-				return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted during wave setup")
-			}
-			return nil, err
-		}
-		if ctx.Err() != nil {
-			if err := s.handleInterruptPause(goalID, 0, runGen, 0); err != nil {
-				return nil, fmt.Errorf("persist interrupt pause: %w", err)
-			}
-			return s.Store.GetGoal(goalID)
-		}
-		if wallExceeded() {
-			return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted during wave setup")
-		}
-
-		wave, err := s.Store.StartWave(goalID, runGen)
-		if err != nil {
-			if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
-				return s.Store.GetGoal(goalID)
-			}
-			return nil, err
-		}
-
-		// Derive per-wave timeout as min(wave_timeout, remaining_wall_budget).
-		effWaveTimeout := time.Duration(goal.WaveTimeoutSec) * time.Second
-		cappedByWallBudget := false
-		if hasWallBudget {
-			rw := remWall()
-			if rw <= 0 {
-				if _, err := s.Store.TransitionToBudgetLimited(
-					goalID, wave.WaveNum, runGen, "wall_budget_exceeded", "",
-					"wall budget exhausted before child launch", 0,
-					"wall_budget_exceeded",
-					fmt.Sprintf("Wall budget exhausted before launching wave %d", wave.WaveNum),
-				); err != nil {
-					return nil, err
-				}
-				return s.Store.GetGoal(goalID)
-			}
-			if effWaveTimeout <= 0 || rw <= effWaveTimeout {
-				effWaveTimeout = rw
-				cappedByWallBudget = true
-			}
-		}
-
-		priorEffectiveTokens := goal.EffectiveTokens
-		s.emitOSC7501("working", fmt.Sprintf("wave-%d", wave.WaveNum))
-		s.logf("goal %s: starting wave %d/%d (gen=%d model=%s effort=%s)", goal.ID, wave.WaveNum, goal.MaxWaves, runGen, goal.Model, goal.Effort)
-
-		waveStart := time.Now()
-		execRes := s.runWaveProcess(ctx, goal, wave, runGen, runToken, prompt, "", effWaveTimeout, cappedByWallBudget, priorEffectiveTokens, hasWallBudget, wallDeadline)
-		wallDelta := time.Since(waveStart).Seconds()
-		if !execRes.UnconfirmedShutdown {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			stopCleanErr := s.Store.CleanupDeadStopVerifiers(cleanCtx, goalID, wave.WaveNum, runGen)
-			cleanCancel()
-			if stopCleanErr != nil {
-				return nil, fmt.Errorf("wave %d orphaned stop verify cleanup failed (retaining active wave for recovery): %w", wave.WaveNum, stopCleanErr)
-			}
-		}
-		syncWallHitDeadline := false
-		if err := syncWallLive(); err != nil {
-			if errors.Is(err, store.ErrWallBudgetExceeded) {
-				syncWallHitDeadline = true
-			} else {
-				return nil, err
-			}
-		}
-
-		// Critical persistence / child registration / process-group shutdown failures MUST propagate.
-		// If process shutdown was unconfirmed, retain wave as active (with child_pgid intact) for orphan recovery!
-		if execRes.PersistErr != nil {
-			if execRes.UnconfirmedShutdown {
-				return nil, fmt.Errorf("wave %d child shutdown unconfirmed (retaining active wave for orphan recovery): %w", wave.WaveNum, execRes.PersistErr)
-			}
-			if finishErr := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "persistence_error", execRes.Summary.FinishedReason, execRes.PersistErr.Error(), false, wallDelta); finishErr != nil && !errors.Is(finishErr, store.ErrStaleGeneration) {
-				return nil, fmt.Errorf("wave %d state persistence failed: %w (and failed to mark wave failed: %v)", wave.WaveNum, execRes.PersistErr, finishErr)
-			}
-			return nil, fmt.Errorf("wave %d state persistence failed: %w", wave.WaveNum, execRes.PersistErr)
-		}
-
-		// Explicit handling of missing/unlaunchable agy binary: fail immediately, NEVER run outer verify or mark complete.
-		if execRes.LaunchFailed {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "launch_failed", "", execRes.ErrText, false, wallDelta); err != nil {
-				return nil, err
-			}
-			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusFailed); err != nil {
-				return nil, err
-			}
-			if err := s.Store.LogEvent(goalID, wave.WaveNum, "wave_launch_failed", execRes.ErrText, nil); err != nil {
-				return nil, err
-			}
-			failedGoal, _ := s.Store.GetGoal(goalID)
-			return failedGoal, fmt.Errorf("launch wave %d failed: %s", wave.WaveNum, execRes.ErrText)
-		}
-
-		// Reload state in case hooks or external CLI updated SQLite during wave execution.
-		goal, err = s.Store.GetGoal(goalID)
-		if err != nil {
-			return nil, err
-		}
-		curWave, err := s.Store.GetWave(goalID, wave.WaveNum)
-		if err != nil {
-			return nil, err
-		}
-
-		// 1. Cancellation ALWAYS takes precedence over outer verify, retries, and signal pause:
-		// detect USER_CANCELED from Stop hook OR stream-json finished_reason (case-insensitive).
-		streamCanceled := strings.EqualFold(strings.TrimSpace(execRes.Summary.FinishedReason), "USER_CANCELED")
-		waveCanceled := curWave != nil && strings.EqualFold(strings.TrimSpace(curWave.TerminationReason), "USER_CANCELED")
-		if goal.Status == store.StatusCanceled || streamCanceled || waveCanceled {
-			if _, err := s.Store.CancelGoalFromSupervisor(goalID, wave.WaveNum, runGen, execRes.ErrText, wallDelta); err != nil {
-				return nil, err
-			}
-			return s.Store.GetGoal(goalID)
-		}
-
-		// 2. Handle SIGINT/SIGTERM gracefully: preserve canceled/paused, else pause cleanly.
-		if ctx.Err() != nil {
-			if err := s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta); err != nil {
-				return nil, fmt.Errorf("persist interrupt pause: %w", err)
-			}
-			return s.Store.GetGoal(goalID)
-		}
-
-		// 3. Respect external pause BEFORE budgets/quota/verify/retry.
-		if goal.Status == store.StatusPaused {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil && !errors.Is(err, store.ErrStaleGeneration) {
-				return nil, err
-			}
-			return goal, nil
-		}
-
-		// 4. Hard effective token budget enforcement (live mid-wave cancel OR cumulative effective tokens).
-		if execRes.TokenBudgetExceeded || (goal.TokenBudget > 0 && goal.EffectiveTokens >= goal.TokenBudget) {
-			if _, err := s.Store.TransitionToBudgetLimited(
-				goalID, wave.WaveNum, runGen,
-				"token_budget_exceeded", execRes.Summary.FinishedReason,
-				fmt.Sprintf("token budget exceeded (effective=%d >= %d)", goal.EffectiveTokens, goal.TokenBudget),
-				wallDelta,
-				"token_budget_exceeded",
-				fmt.Sprintf("Token budget exhausted during wave %d (effective=%d >= %d)", wave.WaveNum, goal.EffectiveTokens, goal.TokenBudget),
-			); err != nil {
-				return nil, err
-			}
-			s.logf("goal %s: token budget exceeded (effective=%d >= %d); stopping as budget_limited", goalID, goal.EffectiveTokens, goal.TokenBudget)
-			return s.Store.GetGoal(goalID)
-		}
-
-		// 5. Hard wall budget enforcement (wave timed out against wall budget OR single wallDeadline elapsed).
-		if execRes.WallBudgetExceeded || wallExceeded() || syncWallHitDeadline {
-			return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
-				fmt.Sprintf("Wall budget exhausted during wave %d", wave.WaveNum))
-		}
-
-		// 6. Detect genuine provider quota / HTTP 429 / throttling errors -> rest with zero tokens burned.
-		if IsQuotaError(execRes.Summary, execRes.Stderr) {
-			errMsg := strings.TrimSpace(execRes.Summary.Error)
-			if errMsg == "" {
-				errMsg = strings.TrimSpace(execRes.Stderr)
-			}
-			waits, transitioned, err := s.Store.TransitionToUsageLimited(
-				goalID, wave.WaveNum, runGen, execRes.Summary.FinishedReason, truncateText(errMsg, 300), wallDelta, goal.MaxQuotaWaits,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if !transitioned {
-				// External pause/cancel happened concurrently; never override it.
-				return s.Store.GetGoal(goalID)
-			}
-
-			if waits > goal.MaxQuotaWaits {
-				s.logf("goal %s: exceeded max quota waits (%d/%d); stopping as usage_limited", goalID, waits, goal.MaxQuotaWaits)
-				return s.Store.GetGoal(goalID)
-			}
-
-			base := time.Duration(goal.QuotaBackoffMS) * time.Millisecond
-			if base <= 0 {
-				base = 5 * time.Minute
-			}
-			mult := waits
-			if mult > 4 {
-				mult = 4
-			}
-			backoff := base * time.Duration(mult)
-
-			// Never sleep past the single absolute wallDeadline.
-			if hasWallBudget {
-				rw := remWall()
-				if rw <= 0 || backoff >= rw {
-					if _, err := s.Store.TransitionToBudgetLimited(
-						goalID, 0, runGen, "", "", "", 0,
-						"wall_budget_exceeded",
-						fmt.Sprintf("Quota backoff (%s) exceeds remaining wall budget (%s)", backoff, rw.Round(time.Millisecond)),
-					); err != nil {
-						return nil, err
-					}
-					s.logf("goal %s: quota backoff (%s) exceeds remaining wall budget (%s); stopping as budget_limited", goalID, backoff, rw.Round(time.Millisecond))
-					return s.Store.GetGoal(goalID)
-				}
-			}
-
-			s.logf("goal %s: usage_limited (%d/%d), resting %s with 0 tokens burned", goalID, waits, goal.MaxQuotaWaits, backoff)
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				if err := syncWallCleanup(); err != nil {
-					return nil, fmt.Errorf("persist wall seconds on backoff interrupt: %w", err)
-				}
-				if err := s.handleInterruptPause(goalID, 0, runGen, 0); err != nil {
-					return nil, fmt.Errorf("persist interrupt pause during backoff: %w", err)
-				}
-				return s.Store.GetGoal(goalID)
-			case <-timer.C:
-				if err := syncWallLive(); err != nil {
-					if errors.Is(err, store.ErrWallBudgetExceeded) {
-						return transitionWallBudgetLimited(0, "", "", 0, "Wall budget exhausted after quota backoff")
-					}
-					return nil, err
-				}
-			}
-
-			if wallExceeded() {
-				if _, err := s.Store.TransitionToBudgetLimited(
-					goalID, 0, runGen, "", "", "", 0,
-					"wall_budget_exceeded",
-					"Wall budget exhausted after quota backoff",
-				); err != nil {
-					return nil, err
-				}
-				return s.Store.GetGoal(goalID)
-			}
-
-			// Atomically resume usage_limited -> active ONLY if not externally paused/canceled during sleep!
-			resumed, err := s.Store.ResumeFromUsageLimited(goalID, wave.WaveNum, runGen, backoff)
-			if err != nil {
-				return nil, err
-			}
-			if !resumed {
-				return s.Store.GetGoal(goalID)
-			}
+	for _, w := range waves {
+		if w.Status != store.WaveActive || current.Status != store.StatusActive || w.WaveNum != current.CurrentWave || w.RunGen != current.RunGen {
 			continue
 		}
-
-		// 7. Respect Stop-hook circuit breaker if it already marked goal blocked.
-		if goal.Status == store.StatusBlocked {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
-				return nil, err
-			}
-			s.logf("goal %s: blocked by no-progress circuit breaker (%d/%d)", goalID, goal.NoProgressStreak, goal.MaxNoProgress)
-			return goal, nil
+		snaps, err := r.Store.RevokeAndSnapshotVerifiers(ctx, r.id, current.RunGen, "", "", "supervisor recovery")
+		if err != nil {
+			return nil, 0, err
 		}
+		if err := r.Store.TerminateVerifiers(ctx, snaps); err != nil {
+			return nil, 0, err
+		}
+	}
+	var recovered int
+	recoveryLimited := g.ActiveLeaseStartedAt != "" && current.Status == store.StatusBudgetLimited
+	switch {
+	case recoveryLimited || bootErr != nil || overrides == nil:
+		recovered, err = r.Store.RecoverOrphanedWaves(r.id)
+	case current.Status != g.Status:
+		return current, 0, store.ErrStaleGeneration
+	default:
+		// PrepareResume fences the original status during child cleanup.
+		current, recovered, err = r.Store.PrepareResume(r.id, *overrides)
+	}
+	if err != nil {
+		return nil, recovered, err
+	}
+	for _, w := range waves {
+		// An open v6 lease also covers a crash just after FinishWave.
+		if w.Status == store.WaveActive || (g.ActiveLeaseStartedAt != "" && w.WaveNum == g.CurrentWave && w.RunGen == g.RunGen) {
+			if err := r.recordInterruptedReceipt(g, w); err != nil {
+				return nil, recovered, err
+			}
+		}
+	}
+	if recoveryLimited {
+		if err := r.Store.ClearSupervisorProcessContext(ctx, g.ID, g.RunGen); err != nil {
+			return nil, recovered, err
+		}
+		if _, err := r.saveHandoff(r.ctx, r.stateDir, r.id, nil); err != nil {
+			return nil, recovered, err
+		}
+		current, err = r.Store.GetGoal(r.id)
+		return current, recovered, err
+	}
+	return current, recovered, bootErr
+}
 
-		// 8. Re-read goal status right BEFORE outer verify (never verify or commit if paused/canceled).
-		goal, err = s.Store.GetGoal(goalID)
+func (r *goalRun) drive() (final *store.Goal, runErr error) {
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.Store.ClearSupervisorProcessContext(ctx, r.id, r.gen); err != nil && !errors.Is(err, store.ErrStaleGeneration) {
+			runErr = errors.Join(runErr, fmt.Errorf("clear supervisor process: %w", err))
+		}
+		var err error
+		final, err = r.Store.GetGoal(r.id)
+		runErr = errors.Join(runErr, err)
+		if final != nil {
+			r.logf("goal %s: finished status=%s waves=%d/%d cache=%.1f%% tok=%s wall=%.1fs", final.ID, final.Status, final.CurrentWave, final.MaxWaves, final.CacheHitPct, formatCompactTokens(final.EffectiveTokens), final.WallSeconds)
+		}
+		r.emitOSC7501(osc7501StateForGoal(final, runErr), "")
+	}()
+	g, err := r.Store.GetGoal(r.id)
+	if err != nil {
+		return nil, err
+	}
+	r.wallCtx = r.ctx
+	if g.WallBudgetSec > 0 {
+		remaining := max(0, float64(g.WallBudgetSec)-g.WallSeconds)
+		r.deadline = time.Now().Add(time.Duration(remaining * float64(time.Second)))
+		var cancel context.CancelFunc
+		r.wallCtx, cancel = context.WithDeadline(r.ctx, r.deadline)
+		defer cancel()
+	}
+	for {
+		g, err = r.Store.GetGoal(r.id)
 		if err != nil {
 			return nil, err
 		}
-		if goal.Status != store.StatusActive || goal.RunGen != runGen {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil && !errors.Is(err, store.ErrStaleGeneration) {
-				return nil, err
+		if g.RunGen != r.gen || (g.Status != store.StatusActive && g.Status != store.StatusUsageLimited) {
+			return g, nil
+		}
+		if r.ctx.Err() != nil {
+			return nil, r.pause()
+		}
+		if r.expired() {
+			return nil, r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted before next wave")
+		}
+		if g.TokenBudget > 0 && g.EffectiveTokens >= g.TokenBudget {
+			return nil, r.budget(nil, "token_budget_exceeded", "Token budget exhausted before next wave")
+		}
+		if g.Status == store.StatusUsageLimited {
+			if g.QuotaWaits > g.MaxQuotaWaits {
+				return g, nil
 			}
-			return goal, nil
-		}
-
-		// 9. FAIL-CLOSED OUTER VERIFICATION: ALWAYS execute verify.Run fresh under the single wallDeadline
-		// and record its process group in SQLite so SIGKILL during verification is cleaned up on resume.
-		verifyTimeout := time.Duration(goal.VerifyTimeoutSec) * time.Second
-		if verifyTimeout <= 0 {
-			verifyTimeout = 120 * time.Second
-		}
-		if hasWallBudget {
-			rw := remWall()
-			if rw <= 0 {
-				if _, err := s.Store.TransitionToBudgetLimited(
-					goalID, wave.WaveNum, runGen, "wall_budget_exceeded", execRes.Summary.FinishedReason,
-					"wall budget exhausted before outer verification", wallDelta,
-					"wall_budget_exceeded",
-					fmt.Sprintf("Wall budget exhausted before outer verify on wave %d", wave.WaveNum),
-				); err != nil {
+			err = r.leased(func() error { return r.backoff(g) })
+			if err == nil {
+				// An operator pause or an exhausted wait changes the ledger
+				// head without starting another wave to publish it.
+				current, readErr := r.Store.GetGoal(r.id)
+				if readErr != nil {
+					return nil, readErr
+				}
+				if current.RunGen == r.gen && current.Status != store.StatusActive {
+					_, err = r.saveHandoff(r.wallCtx, r.stateDir, r.id, nil)
+				}
+			}
+		} else {
+			count, countErr := r.Store.CountWorkWaves(r.id)
+			if countErr != nil {
+				return nil, countErr
+			}
+			if count >= g.MaxWaves {
+				if err := r.block(g.CurrentWave, "max_waves_reached", fmt.Sprintf("Reached max waves limit (%d/%d) without passing verification", count, g.MaxWaves)); err != nil {
 					return nil, err
 				}
-				return s.Store.GetGoal(goalID)
-			}
-			if rw < verifyTimeout {
-				verifyTimeout = rw
-			}
-		}
-
-		verifyRegistered := false
-		var regVerifyPID, regVerifyPGID int
-		var regVerifyTicks string
-		vres := verify.Run(wallCtx, verify.Options{
-			Cwd:          goal.Cwd,
-			VerifyCmd:    goal.VerifyCmd,
-			Deliverables: goal.Deliverables,
-			Timeout:      verifyTimeout,
-			OnProcessStart: func(regCtx context.Context, pid, pgid int) error {
-				ticks := store.ProcessStartTicks(pid)
-				if err := s.Store.SetWaveVerifyProcessContext(regCtx, goalID, wave.WaveNum, runGen, pid, pgid, ticks); err != nil {
-					return err
-				}
-				regVerifyPID = pid
-				regVerifyPGID = pgid
-				regVerifyTicks = ticks
-				verifyRegistered = true
-				return nil
-			},
-		})
-		if vres.CleanupErr != nil {
-			// NEVER clear verify process metadata or commit complete if -pgid was not confirmed gone (ESRCH)!
-			return nil, fmt.Errorf("outer verify process group cleanup unconfirmed (retaining active wave for orphan recovery): %w", vres.CleanupErr)
-		}
-		if verifyRegistered {
-			clearCtx, clearCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			clearErr := s.Store.ClearWaveVerifyProcessContext(clearCtx, goalID, wave.WaveNum, runGen, regVerifyPID, regVerifyPGID, regVerifyTicks)
-			clearCancel()
-			if clearErr != nil && !errors.Is(clearErr, store.ErrStaleGeneration) {
-				return nil, fmt.Errorf("clear outer verify process: %w", clearErr)
-			}
-		}
-		if vres.RegisterErr != nil {
-			if errors.Is(vres.RegisterErr, store.ErrStaleGeneration) {
-				return s.Store.GetGoal(goalID)
-			}
-			if ctx.Err() != nil {
-				if err := syncWallCleanup(); err != nil {
-					return nil, fmt.Errorf("persist wall seconds on verify register interrupt: %w", err)
-				}
-				if err := s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta); err != nil {
-					return nil, fmt.Errorf("persist interrupt pause on verify register: %w", err)
-				}
-				return s.Store.GetGoal(goalID)
-			}
-			// Mark budget_limited ONLY when the actual wall budget has expired — NEVER when a shorter
-			// verify_timeout expired during registration while wall budget still remains!
-			if hasWallBudget && (wallExceeded() || errors.Is(wallCtx.Err(), context.DeadlineExceeded)) {
-				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
-					"wall budget exceeded during outer verify registration", wallDelta,
-					fmt.Sprintf("Wall budget exhausted during outer verify registration on wave %d", wave.WaveNum))
-			}
-			if errors.Is(vres.RegisterErr, context.DeadlineExceeded) {
-				// Short verify_timeout expired during registration while wall budget remains:
-				// record a normal outer verify timeout failure and allow subsequent waves to proceed.
-				vres.Passed = false
-				vres.TimedOut = true
-				vres.ExitCode = 124
-				vres.Summary = fmt.Sprintf("FAIL: verify_cmd timed out after %s during process registration", verifyTimeout)
-				vres.RegisterErr = nil
-			} else {
-				if finishErr := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveFailed, "verify_register_error", execRes.Summary.FinishedReason, vres.RegisterErr.Error(), false, wallDelta); finishErr != nil && !errors.Is(finishErr, store.ErrStaleGeneration) {
-					return nil, fmt.Errorf("register outer verify process: %w (and failed to mark wave failed: %v)", vres.RegisterErr, finishErr)
-				}
-				return nil, fmt.Errorf("register outer verify process: %w", vres.RegisterErr)
-			}
-		}
-		if err := syncWallLive(); err != nil {
-			if errors.Is(err, store.ErrWallBudgetExceeded) {
-				return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
-					fmt.Sprintf("Wall budget exhausted during outer verify on wave %d", wave.WaveNum))
-			}
-			return nil, err
-		}
-
-		if ctx.Err() != nil {
-			if err := s.handleInterruptPause(goalID, wave.WaveNum, runGen, wallDelta); err != nil {
-				return nil, fmt.Errorf("persist interrupt pause after verify: %w", err)
-			}
-			return s.Store.GetGoal(goalID)
-		}
-
-		// Recheck single absolute wallDeadline RIGHT BEFORE committing complete:
-		// never commit complete if the hard wall budget was exceeded!
-		if wallExceeded() {
-			return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason, "", wallDelta,
-				fmt.Sprintf("Wall budget exhausted during outer verify on wave %d", wave.WaveNum))
-		}
-
-		if vres.Passed {
-			// Single atomic SQLite transaction committing wave completed + verify_passed=1 + goal complete + completed_at,
-			// honoring wallCtx AND re-checking wallDeadline INSIDE BEGIN IMMEDIATE after acquiring the write lock!
-			if err := s.Store.CommitWaveAndGoalCompleteContext(wallCtx, goalID, wave.WaveNum, runGen, vres.WorkspaceFP, execRes.Summary.FinishedReason, wallDelta, wallDeadline); err != nil {
-				if errors.Is(err, store.ErrWallBudgetExceeded) || (hasWallBudget && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
-					return transitionWallBudgetLimited(wave.WaveNum, execRes.Summary.FinishedReason,
-						"wall budget exceeded before atomic completion commit", wallDelta,
-						fmt.Sprintf("Wall budget exhausted before completion commit on wave %d", wave.WaveNum))
-				}
-				if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
-					// Goal was paused or canceled while outer verification was running; preserve that state!
-					latest, gErr := s.Store.GetGoal(goalID)
-					if gErr != nil {
-						return nil, gErr
-					}
-					handoff := "interrupted"
-					if latest != nil {
-						handoff = latest.Status
-					}
-					if fErr := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, handoff, execRes.Summary.FinishedReason, "", false, wallDelta); fErr != nil && !errors.Is(fErr, store.ErrStaleGeneration) {
-						return nil, fErr
-					}
-					return latest, nil
-				}
+				_, err = r.saveHandoff(r.wallCtx, r.stateDir, r.id, nil)
 				return nil, err
 			}
-			s.logf("goal %s: outer verification PASSED on wave %d; complete", goalID, wave.WaveNum)
-			return s.Store.GetGoal(goalID)
+			err = r.leased(func() error { return r.runWave(g) })
 		}
-
-		// Outer verify FAILED — re-read goal to respect any pause/cancel issued during verify.
-		goal, err = s.Store.GetGoal(goalID)
 		if err != nil {
 			return nil, err
 		}
-		if goal.Status != store.StatusActive || goal.RunGen != runGen {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveInterrupted, goal.Status, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil && !errors.Is(err, store.ErrStaleGeneration) {
-				return nil, err
-			}
-			return goal, nil
-		}
-
-		hookRotatedSameState := curWave != nil &&
-			curWave.HandoffReason == "wave_rotation" &&
-			vres.WorkspaceFP != "" &&
-			vres.WorkspaceFP == goal.LastWorkspaceFP &&
-			vres.ErrorHash == goal.LastErrorHash
-
-		newStreak := goal.NoProgressStreak
-		if !hookRotatedSameState {
-			var recErr error
-			newStreak, recErr = s.Store.RecordOuterVerifyFail(
-				goalID,
-				wave.WaveNum,
-				runGen,
-				vres.WorkspaceFP,
-				vres.ErrorHash,
-				vres.Tail,
-				vres.Summary,
-				vres.ExitCode,
-				true, // update no_progress_streak
-			)
-			if recErr != nil {
-				if errors.Is(recErr, store.ErrGoalNotActive) || errors.Is(recErr, store.ErrStaleGeneration) {
-					return s.Store.GetGoal(goalID)
-				}
-				return nil, recErr
-			}
-		}
-
-		if err := s.Store.LogEvent(goalID, wave.WaveNum, "outer_verify_fail",
-			fmt.Sprintf("Outer verification failed after wave %d: %s (streak %d/%d)", wave.WaveNum, vres.Summary, newStreak, goal.MaxNoProgress),
-			map[string]any{
-				"exit_code":  vres.ExitCode,
-				"error_hash": vres.ErrorHash,
-				"streak":     newStreak,
-			}); err != nil {
-			return nil, err
-		}
-
-		if newStreak >= goal.MaxNoProgress {
-			if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, store.WaveCompleted, "blocked", execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
-				return nil, err
-			}
-			if _, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive}, store.StatusBlocked); err != nil {
-				return nil, err
-			}
-			if err := s.Store.LogEvent(goalID, wave.WaveNum, "goal_blocked",
-				fmt.Sprintf("Outer circuit breaker tripped (%d/%d identical failures)", newStreak, goal.MaxNoProgress), nil); err != nil {
-				return nil, err
-			}
-			s.logf("goal %s: blocked after %d/%d identical failures", goalID, newStreak, goal.MaxNoProgress)
-			return s.Store.GetGoal(goalID)
-		}
-
-		waveStatus := store.WaveCompleted
-		handoffReason := "outer_verify_fail"
-		if curWave != nil && curWave.HandoffReason == "wave_rotation" {
-			waveStatus = store.WaveRotated
-			handoffReason = "wave_rotation"
-		} else if execRes.TimedOut {
-			waveStatus = store.WaveFailed
-			handoffReason = "wave_timeout"
-		} else if execRes.Summary.FinishedReason != "" && execRes.Summary.FinishedReason != "NO_TOOL_CALL" {
-			handoffReason = execRes.Summary.FinishedReason
-		} else if curWave != nil && curWave.TerminationReason != "" && curWave.TerminationReason != "NO_TOOL_CALL" {
-			handoffReason = curWave.TerminationReason
-		} else if execRes.ErrText != "" {
-			waveStatus = store.WaveFailed
-		}
-
-		if err := s.Store.FinishWave(goalID, wave.WaveNum, runGen, waveStatus, handoffReason, execRes.Summary.FinishedReason, execRes.ErrText, false, wallDelta); err != nil {
-			return nil, err
-		}
-		s.logf("goal %s: wave %d ended (%s); outer verify failed (%s) -> shifting to fresh wave %d",
-			goalID, wave.WaveNum, handoffReason, vres.Summary, wave.WaveNum+1)
 	}
 }
 
-func (s *Supervisor) handleInterruptPause(goalID string, waveNum int, runGen int64, wallDelta float64) error {
-	g, err := s.Store.GetGoal(goalID)
+func (r *goalRun) expired() bool { return !r.deadline.IsZero() && !time.Now().Before(r.deadline) }
+
+// Each wave (setup through outer verification) and each active quota wait
+// gets one lease. The live ticker, explicit checkpoints and close all report
+// elapsed time from the SAME monotonic origin. Join before reopening a lease.
+func (r *goalRun) leased(work func() error) (err error) {
+	r.leaseStart = time.Now()
+	deadline := r.deadline
+	if deadline.IsZero() {
+		// Unlimited runs still need a finite crash-accounting horizon.
+		deadline = r.leaseStart.Add(24 * time.Hour)
+	} else if !deadline.After(r.leaseStart) {
+		return r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted before lease")
+	}
+	err = r.Store.BeginWallLeaseContext(r.wallCtx, r.id, r.gen, r.leaseStart, deadline, r.bootID)
 	if err != nil {
-		return err
-	}
-	handoff := "signal_pause"
-	if g.Status == store.StatusCanceled {
-		handoff = "canceled"
-	} else if g.Status == store.StatusPaused {
-		handoff = "paused"
-	}
-	if waveNum > 0 {
-		if err := s.Store.FinishWave(goalID, waveNum, runGen, store.WaveInterrupted, handoff, "", "interrupted by signal", false, wallDelta); err != nil && !errors.Is(err, store.ErrStaleGeneration) {
+		switch {
+		case r.ctx.Err() != nil:
+			return r.pause()
+		case errors.Is(err, store.ErrWallBudgetExceeded) || r.expired():
+			return r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted opening lease")
+		case errors.Is(err, store.ErrStaleGeneration):
+			return nil
+		default:
 			return err
 		}
 	}
-	// Only transition active or usage_limited -> paused; NEVER overwrite canceled, complete, blocked, or already paused.
-	transitioned, err := s.Store.TransitionGoalStatusIf(goalID, runGen, []string{store.StatusActive, store.StatusUsageLimited}, store.StatusPaused)
+	live, stop := context.WithCancel(r.wallCtx)
+	done := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-live.Done():
+				done <- nil
+				return
+			case <-ticker.C:
+				if syncErr := r.syncWall(live); syncErr != nil && live.Err() == nil && !errors.Is(syncErr, context.DeadlineExceeded) {
+					done <- syncErr
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		stop()
+		syncErr := <-done
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		closeErr := r.Store.CloseWallLeaseContext(cleanup, r.id, r.gen, time.Since(r.leaseStart))
+		err = errors.Join(err, syncErr, closeErr)
+	}()
+	return work()
+}
+
+func (r *goalRun) syncWall(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return r.Store.SyncWallLeaseContext(ctx, r.id, r.gen, time.Since(r.leaseStart))
+}
+
+func (r *goalRun) budget(w *waveRun, reason, message string) error {
+	var num int
+	var duration float64
+	var term string
+	if w != nil {
+		num, duration, term = w.wave.WaveNum, w.duration, w.term
+		w.receipt.ResetReason = reason
+	}
+	_, err := r.Store.TransitionToBudgetLimited(r.id, num, r.gen, reason, term, message, duration, reason, message)
+	return err
+}
+
+func (r *goalRun) block(wave int, event, message string) error {
+	changed, err := r.Store.TransitionGoalStatusIf(r.id, r.gen, []string{store.StatusActive}, store.StatusBlocked)
+	if err != nil || !changed {
+		return err
+	}
+	return r.Store.LogEvent(r.id, wave, event, safety.SanitizeText(message), nil)
+}
+
+// Revoke under the same gate as the verifier's final release. Cleanup uses a
+// fresh bounded context even when the operator context has already expired.
+func (r *goalRun) revoke(status, reason string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gate, err := store.AcquireVerifyGateLockContext(ctx, r.stateDir, r.id)
 	if err != nil {
 		return err
 	}
-	if transitioned {
-		if err := s.Store.LogEvent(goalID, waveNum, "goal_paused", "Supervisor received signal; paused cleanly", nil); err != nil {
+	defer gate.Release()
+	snaps, err := r.Store.RevokeAndSnapshotVerifiers(ctx, r.id, r.gen, "", status, reason)
+	if errors.Is(err, store.ErrStaleGeneration) {
+		// A quota wait has no verifier. Never resurrect or overwrite a
+		// concurrent cancel, pause, terminal status, or newer generation.
+		_, err = r.Store.TransitionGoalStatusIf(r.id, r.gen, []string{store.StatusUsageLimited}, status)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	return r.Store.TerminateVerifiers(ctx, snaps)
+}
+
+func (r *goalRun) pause() error {
+	return r.revoke(store.StatusPaused, "Supervisor received signal; paused cleanly")
+}
+
+func (r *goalRun) backoff(g *store.Goal) error {
+	wait := time.Duration(g.QuotaBackoffMS) * time.Millisecond * time.Duration(min(g.QuotaWaits, 4))
+	if !r.deadline.IsZero() && wait >= time.Until(r.deadline) {
+		return r.budget(nil, "wall_budget_exceeded", fmt.Sprintf("Quota backoff (%s) exceeds remaining wall budget", wait))
+	}
+	r.logf("goal %s: usage_limited (%d/%d), resting %s", r.id, g.QuotaWaits, g.MaxQuotaWaits, wait)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-r.wallCtx.Done():
+			if r.ctx.Err() != nil {
+				return r.pause()
+			}
+			return r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted during quota backoff")
+		case <-poll.C:
+			current, err := r.Store.GetGoal(r.id)
+			if err != nil {
+				return err
+			}
+			if current.RunGen != r.gen || current.Status != store.StatusUsageLimited {
+				return nil
+			}
+		case <-timer.C:
+			if r.expired() {
+				return r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted after quota backoff")
+			}
+			_, err := r.Store.ResumeFromUsageLimited(r.id, g.CurrentWave, r.gen, wait)
 			return err
 		}
+	}
+}
+
+type waveRun struct {
+	*goalRun
+	wave          *store.Wave
+	receipt       store.WaveReceipt
+	artifacts     *verify.ArtifactReport
+	term, errText string
+	duration      float64 // Wave telemetry only; never added to the goal's wall clock.
+}
+
+func (r *goalRun) runWave(g *store.Goal) (err error) {
+	prompt, err := r.wavePrompt(r.wallCtx, r.stateDir, g)
+	if err != nil {
+		return err
+	}
+	if err := r.syncWall(context.Background()); err != nil {
+		return err
+	}
+	if r.ctx.Err() != nil {
+		return r.pause()
+	}
+	if r.expired() {
+		return r.budget(nil, "wall_budget_exceeded", "Wall budget exhausted during wave setup")
+	}
+	wave, err := r.Store.StartWave(r.id, r.gen)
+	if errors.Is(err, store.ErrGoalNotActive) || errors.Is(err, store.ErrStaleGeneration) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	w := &waveRun{goalRun: r, wave: wave, receipt: newWaveReceipt(g, wave, prompt)}
+	defer func() {
+		if w.receipt.ResetReason == "" {
+			w.receipt.ResetReason = w.receipt.ExecutionOutcome
+		}
+		receiptErr := r.Store.RecordWaveReceipt(w.receipt)
+		_, handoffErr := r.saveHandoff(r.wallCtx, r.stateDir, r.id, w.artifacts)
+		err = errors.Join(err, receiptErr, handoffErr)
+	}()
+	timeout := time.Duration(g.WaveTimeoutSec) * time.Second
+	capped := false
+	if !r.deadline.IsZero() {
+		remaining := time.Until(r.deadline)
+		if remaining <= 0 {
+			w.receipt.ExecutionOutcome = "timeout"
+			return r.budget(w, "wall_budget_exceeded", "Wall budget exhausted before child launch")
+		}
+		if timeout <= 0 || remaining <= timeout {
+			timeout, capped = remaining, true
+		}
+	}
+	if r.ctx.Err() != nil {
+		return w.interrupt()
+	}
+	r.emitOSC7501("working", fmt.Sprintf("wave-%d", wave.WaveNum))
+	r.logf("goal %s: starting wave %d/%d (gen=%d model=%s effort=%s)", g.ID, wave.WaveNum, g.MaxWaves, r.gen, g.Model, g.Effort)
+	started := time.Now()
+	res := r.runWaveProcess(r.ctx, g, wave, r.gen, r.token, prompt, "", timeout, capped, g.EffectiveTokens, !r.deadline.IsZero(), r.deadline)
+	w.duration = time.Since(started).Seconds()
+	return w.settle(res, g)
+}
+
+func (w *waveRun) finish(status, reason string) error {
+	w.receipt.ResetReason = safety.SanitizeText(reason)
+	return w.Store.FinishWave(w.id, w.wave.WaveNum, w.gen, status, w.receipt.ResetReason, w.term, w.errText, false, w.duration)
+}
+
+func (w *waveRun) interrupt() error {
+	w.receipt.ExecutionOutcome = "canceled"
+	if err := w.pause(); err != nil {
+		return err
+	}
+	return w.externalStop()
+}
+
+func (w *waveRun) externalStop() error {
+	g, err := w.Store.GetGoal(w.id)
+	if err != nil {
+		return err
+	}
+	if g.RunGen != w.gen || g.Status == store.StatusActive {
+		return store.ErrStaleGeneration
+	}
+	if g.Status == store.StatusPaused || g.Status == store.StatusCanceled {
+		w.receipt.ExecutionOutcome = "canceled"
+	}
+	if g.Status == store.StatusBlocked {
+		return w.finish(store.WaveCompleted, "blocked")
+	}
+	return w.finish(store.WaveInterrupted, g.Status)
+}
+
+func (w *waveRun) settle(execRes waveExecResult, initial *store.Goal) error {
+	input := ExecOutcomeInput{
+		ContextErr: w.ctx.Err(), LaunchFailed: execRes.LaunchFailed, TimedOut: execRes.TimedOut,
+		ExitCode: execRes.ExitCode, Stderr: execRes.Stderr,
+	}
+	stream := execRes.Summary
+	w.term, w.errText = safety.SanitizeText(stream.FinishedReason), safety.SanitizeText(execRes.ErrText)
+	// Keep host evidence even if the cleanup or persistence path itself fails.
+	observeExecution(&w.receipt, stream, ClassifyExecution(input, stream, initial))
+	if execRes.UnconfirmedShutdown {
+		return fmt.Errorf("wave %d child shutdown unconfirmed (retaining active wave for orphan recovery): %w", w.wave.WaveNum, execRes.PersistErr)
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cleanErr := w.Store.CleanupDeadStopVerifiers(cleanup, w.id, w.wave.WaveNum, w.gen)
+	cancel()
+	if cleanErr != nil {
+		return fmt.Errorf("wave %d orphaned stop verify cleanup failed: %w", w.wave.WaveNum, cleanErr)
+	}
+	if execRes.PersistErr != nil {
+		return errors.Join(fmt.Errorf("wave %d state persistence failed: %w", w.wave.WaveNum, execRes.PersistErr), w.finish(store.WaveFailed, "persistence_error"))
+	}
+	if err := w.syncWall(context.Background()); err != nil {
+		return err
+	}
+	g, err := w.Store.GetGoal(w.id)
+	if err != nil {
+		return err
+	}
+	if g.RunGen != w.gen || g.CurrentWave != w.wave.WaveNum {
+		return store.ErrStaleGeneration
+	}
+	w.wave, err = w.Store.GetWave(w.id, g.CurrentWave)
+	if err != nil {
+		return err
+	}
+	input.ContextErr = w.ctx.Err()
+	input.UserCanceled = g.Status == store.StatusCanceled || userCanceled(w.wave.TerminationReason)
+	classification := ClassifyExecution(input, stream, g)
+	w.receipt.ExecutionOutcome = classification.ExecutionOutcome
+	if classification.SuggestedGoalStatus == store.StatusCanceled {
+		if g.Status == store.StatusActive {
+			if err := w.revoke(store.StatusCanceled, "Child reported USER_CANCELED"); err != nil {
+				return err
+			}
+		}
+		w.receipt.ResetReason = "user_canceled"
+		_, err := w.Store.CancelGoalFromSupervisor(w.id, g.CurrentWave, w.gen, w.errText, w.duration)
+		return err
+	}
+	if classification.SuggestedGoalStatus == store.StatusPaused {
+		return w.interrupt()
+	}
+	if g.Status != store.StatusActive {
+		return w.externalStop()
+	}
+	if execRes.TokenBudgetExceeded || (g.TokenBudget > 0 && g.EffectiveTokens >= g.TokenBudget) {
+		return w.budget(w, "token_budget_exceeded", fmt.Sprintf("Token budget exhausted during wave %d (effective=%d >= %d)", g.CurrentWave, g.EffectiveTokens, g.TokenBudget))
+	}
+	if execRes.WallBudgetExceeded || w.expired() {
+		return w.budget(w, "wall_budget_exceeded", "Wall budget exhausted during wave")
+	}
+	if !classification.AllowsOuterCompletion {
+		return w.reject(g, classification)
+	}
+	return w.verifyOuter(g, stream)
+}
+
+func (w *waveRun) reject(g *store.Goal, classification ExecutionClassification) error {
+	reason := classification.ExecutionOutcome
+	if w.errText == "" {
+		w.errText = reason
+	}
+	if classification.SuggestedGoalStatus == store.StatusUsageLimited {
+		w.receipt.ResetReason = "usage_limited"
+		_, _, err := w.Store.TransitionToUsageLimited(w.id, g.CurrentWave, w.gen, w.term, truncateText(w.errText, 300), w.duration, g.MaxQuotaWaits)
+		return err
+	}
+	if err := w.finish(store.WaveFailed, reason); err != nil {
+		return err
+	}
+	changed, err := w.Store.TransitionGoalStatusIf(w.id, w.gen, []string{store.StatusActive}, classification.SuggestedGoalStatus)
+	if err != nil || !changed {
+		return err
+	}
+	if err := w.Store.LogEvent(w.id, g.CurrentWave, "wave_"+reason, w.errText, nil); err != nil {
+		return err
+	}
+	if reason == "launch_failed" {
+		return fmt.Errorf("launch wave %d failed: %s", g.CurrentWave, w.errText)
 	}
 	return nil
+}
+
+// Each plan captures one epoch. Registration precedes the gate lock; the
+// release check and actual OS release are serialized by verify.RunPlan.
+func (r *goalRun) gateHooks(ref store.StopExecutionRecord) verify.GateHooks {
+	var proc store.ProcessIdentity
+	return verify.GateHooks{
+		BeforeCommandStart: func(ctx context.Context, _ int) error { return r.Store.CheckVerifyCurrent(ctx, ref) },
+		OnProcessStart: func(ctx context.Context, _ int, id verify.ProcIdentity) error {
+			proc = store.ProcessIdentity(id)
+			return r.Store.RegisterVerifyProcess(ctx, ref, proc)
+		},
+		AcquireGateLock: func(ctx context.Context) (func(), error) {
+			gate, err := store.AcquireVerifyGateLockContext(ctx, r.stateDir, ref.GoalID)
+			if err != nil {
+				return nil, err
+			}
+			return func() { _ = gate.Release() }, nil
+		},
+		ConfirmRelease: func(ctx context.Context, _ int) error { return r.Store.ConfirmVerifyRelease(ctx, ref, proc) },
+		OnCommandFinish: func(ctx context.Context, _ int, cleanupErr error) error {
+			if cleanupErr != nil {
+				// RunPlan aborts; retain unresolved evidence.
+				return nil
+			}
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			err := r.Store.ClearVerifySlot(cleanup, ref, proc)
+			if errors.Is(err, store.ErrStaleGeneration) {
+				// A revoker can already have cleared this exact slot.
+				return nil
+			}
+			return err
+		},
+	}
+}
+
+func outerAttemptID(wave *store.Wave, streamRes StreamSummary, vres verify.Result) string {
+	// New assistant turns take unconditional priority, even on wave rotation.
+	if streamRes.NumTurns > wave.LastStopTurns || wave.LastStopAttemptID == "" {
+		return store.NewAttemptID()
+	}
+	matching := vres.PostFPComplete && vres.PostWorkspaceFP == wave.LastStopFP && vres.ErrorHash == wave.LastStopErrorHash
+	if (wave.LastStopFP == "" && wave.HandoffReason == "wave_rotation") || (wave.LastStopFP != "" && matching) {
+		return wave.LastStopAttemptID
+	}
+	return store.NewAttemptID()
+}
+
+func (w *waveRun) verifyOuter(g *store.Goal, stream StreamSummary) error {
+	ref := store.OuterVerifySlot(g)
+	timeout := time.Duration(g.VerifyTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	vres := verify.RunPlan(w.wallCtx, verify.PlanOptions{Cwd: g.Cwd, Plan: g.GatePlan(), Timeout: timeout, Hooks: w.gateHooks(ref)})
+	if vres.CleanupErr != nil {
+		return fmt.Errorf("outer verify process group cleanup unconfirmed (retaining active wave for orphan recovery): %w", vres.CleanupErr)
+	}
+	if w.ctx.Err() != nil {
+		return w.interrupt()
+	}
+	if vres.RegisterErr != nil {
+		switch {
+		case errors.Is(vres.RegisterErr, store.ErrStaleGeneration):
+			return w.externalStop()
+		case w.expired():
+			return w.budget(w, "wall_budget_exceeded", "Wall budget exhausted during outer verify registration")
+		case errors.Is(vres.RegisterErr, context.DeadlineExceeded):
+			// A shorter plan deadline is not a wall budget failure.
+			vres.Summary = fmt.Sprintf("FAIL: verify_cmd timed out after %s during process registration", timeout)
+		default:
+			w.errText = safety.SanitizeText(vres.RegisterErr.Error())
+			return errors.Join(fmt.Errorf("register outer verify process: %w", vres.RegisterErr), w.finish(store.WaveFailed, "verify_register_error"))
+		}
+	}
+	if vres.ArtifactReport.Passed || len(vres.ArtifactReport.Issues) > 0 {
+		w.artifacts = &vres.ArtifactReport
+	}
+	w.receipt.ArtifactVerdict = "fail"
+	if vres.Passed {
+		w.receipt.ArtifactVerdict = "pass"
+	}
+	if err := w.syncWall(context.Background()); err != nil {
+		return err
+	}
+	if w.ctx.Err() != nil {
+		return w.interrupt()
+	}
+	if w.expired() {
+		return w.budget(w, "wall_budget_exceeded", "Wall budget exhausted during outer verify")
+	}
+	ref.AttemptID = outerAttemptID(w.wave, stream, vres)
+	var err error
+	if vres.Passed {
+		err = w.Store.CommitOuterVerifyPass(w.wallCtx, ref, vres.PostWorkspaceFP, w.term, w.duration, w.deadline)
+		if err == nil {
+			w.receipt.ResetReason = "verified"
+			w.logf("goal %s: outer verification PASSED on wave %d; complete", w.id, g.CurrentWave)
+			return nil
+		}
+	} else {
+		err = w.recordFailure(g, ref, vres)
+		if err == nil {
+			return nil
+		}
+	}
+	switch {
+	case errors.Is(err, store.ErrGoalNotActive), errors.Is(err, store.ErrStaleGeneration):
+		return w.externalStop()
+	case errors.Is(err, store.ErrTokenBudgetExceeded):
+		return w.budget(w, "token_budget_exceeded", "Token budget exhausted at outer commit")
+	case errors.Is(err, store.ErrWallBudgetExceeded), errors.Is(err, context.DeadlineExceeded) && w.expired():
+		return w.budget(w, "wall_budget_exceeded", "Wall budget exhausted at outer commit")
+	case w.ctx.Err() != nil && errors.Is(err, w.ctx.Err()):
+		return w.interrupt()
+	default:
+		return err
+	}
+}
+
+func (w *waveRun) recordFailure(g *store.Goal, ref store.StopExecutionRecord, vres verify.Result) error {
+	streak, err := w.Store.RecordOuterVerifyAttempt(w.wallCtx, ref, store.StopFailParams{
+		WorkspaceFP: vres.PostWorkspaceFP, UnknownProgress: !vres.PostFPComplete,
+		ErrorHash: vres.ErrorHash, ErrorTail: safety.SanitizeText(vres.Tail), Summary: safety.SanitizeText(vres.Summary), ExitCode: vres.ExitCode,
+	})
+	if err != nil {
+		return err
+	}
+	current, err := w.Store.GetGoal(w.id)
+	if err != nil {
+		return err
+	}
+	if current.Status != store.StatusActive || current.RunGen != w.gen {
+		return w.externalStop()
+	}
+	if err := w.Store.LogEvent(w.id, g.CurrentWave, "outer_verify_fail", fmt.Sprintf("Outer verification failed after wave %d: %s (streak %d/%d)", g.CurrentWave, safety.SanitizeText(vres.Summary), streak, g.MaxNoProgress), map[string]any{
+		"exit_code": vres.ExitCode, "error_hash": vres.ErrorHash, "streak": streak, "unknown_progress_streak": current.UnknownProgressStreak, "failed_cmd_index": vres.FailedCmdIndex,
+	}); err != nil {
+		return err
+	}
+	if w.term == "MAX_INVOCATIONS" || w.term == "STOP_WAVE_ROTATION" {
+		w.receipt.ExecutionOutcome = "wave_rotated"
+	}
+	if streak >= g.MaxNoProgress || current.UnknownProgressStreak >= max(g.MaxNoProgress, 3) {
+		if err := w.finish(store.WaveCompleted, "blocked"); err != nil {
+			return err
+		}
+		return w.block(g.CurrentWave, "goal_blocked", fmt.Sprintf("Outer circuit breaker tripped (identical %d/%d, unknown %d/%d)", streak, g.MaxNoProgress, current.UnknownProgressStreak, max(g.MaxNoProgress, 3)))
+	}
+	status, reason := store.WaveCompleted, "outer_verify_fail"
+	if w.wave.HandoffReason == "wave_rotation" {
+		status, reason = store.WaveRotated, "wave_rotation"
+	} else if w.receipt.ExecutionOutcome == "wave_rotated" {
+		status, reason = store.WaveRotated, w.term
+	} else if w.term != "" && w.term != "NO_TOOL_CALL" {
+		reason = w.term
+	}
+	w.logf("goal %s: wave %d ended (%s); outer verify failed (%s)", w.id, g.CurrentWave, reason, vres.Summary)
+	return w.finish(status, reason)
 }
 
 func buildChildEnv(base []string, g *store.Goal, waveNum int, runGen int64, runToken, dbPath string) []string {
@@ -1081,6 +1029,10 @@ func (s *Supervisor) runWaveProcess(
 
 	if err := proc.releaseGate(); err != nil {
 		proc.forceKillNow()
+		if waveCtx.Err() == nil {
+			res.LaunchFailed = true
+			res.ErrText = fmt.Sprintf("release wave process: %v", err)
+		}
 	}
 
 	var (
@@ -1096,10 +1048,9 @@ func (s *Supervisor) runWaveProcess(
 
 		go func() {
 			defer rwg.Done()
-			limited := io.LimitReader(stderrR, maxStderrCapture)
-			b, _ := io.ReadAll(limited)
-			_, _ = io.Copy(io.Discard, stderrR)
-			stderrText = string(b)
+			buf := safety.NewSanitizingBuffer(maxStderrCapture)
+			_, _ = io.Copy(buf, stderrR)
+			stderrText = buf.String()
 		}()
 
 		go func() {
@@ -1113,7 +1064,7 @@ func (s *Supervisor) runWaveProcess(
 			}
 			summary, scanErr = ParseStreamWithObserver(stdoutR, func(sum StreamSummary) {
 				// 1. Check live effective token budget FIRST — BEFORE any blocking SQLite writes!
-				if g.TokenBudget > 0 && priorEffectiveTokens+sum.EffectiveTokens >= g.TokenBudget {
+				if g.TokenBudget > 0 && sum.EffectiveTokens >= g.TokenBudget-priorEffectiveTokens {
 					if tokenExceeded.CompareAndSwap(false, true) {
 						waveCancel()
 					}
