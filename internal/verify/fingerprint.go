@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 const (

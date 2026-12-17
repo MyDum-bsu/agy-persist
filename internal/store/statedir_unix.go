@@ -16,24 +16,24 @@ func ResolveStateDir() (string, error) {
 		if !filepath.IsAbs(xdg) {
 			return "", fmt.Errorf("%w: XDG_STATE_HOME must be an absolute path (%q)", ErrInvalidPath, xdg)
 		}
-		return filepath.Join(filepath.Clean(xdg), "agy-persist"), nil
+		return filepath.Join(filepath.Clean(xdg), "agy-persistent"), nil
 	}
 	home, err := os.UserHomeDir()
 	home = strings.TrimSpace(home)
 	if err != nil || home == "" || !filepath.IsAbs(home) {
 		return "", fmt.Errorf("%w: cannot resolve trusted absolute state directory (set absolute HOME or XDG_STATE_HOME)", ErrInvalidPath)
 	}
-	return filepath.Join(filepath.Clean(home), ".local", "state", "agy-persist"), nil
+	return filepath.Join(filepath.Clean(home), ".local", "state", "agy-persistent"), nil
 }
 
 // resolveLockDir resolves an absolute private locks directory (and optional stateDir parent).
-// Rejects relative XDG_STATE_HOME, HOME, or AGY_PERSIST_DB and fails closed if none are set.
+// Rejects relative XDG_STATE_HOME, HOME, or AGY_PERSISTENT_DB and fails closed if none are set.
 func resolveLockDir() (lockDir string, stateDir string, err error) {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
 		if !filepath.IsAbs(xdg) {
 			return "", "", fmt.Errorf("%w: XDG_STATE_HOME must be an absolute path (%q)", ErrInvalidPath, xdg)
 		}
-		sd := filepath.Join(filepath.Clean(xdg), "agy-persist")
+		sd := filepath.Join(filepath.Clean(xdg), "agy-persistent")
 		return filepath.Join(sd, "locks"), sd, nil
 	}
 	if home, hErr := os.UserHomeDir(); hErr == nil && strings.TrimSpace(home) != "" {
@@ -41,14 +41,13 @@ func resolveLockDir() (lockDir string, stateDir string, err error) {
 		if !filepath.IsAbs(home) {
 			return "", "", fmt.Errorf("%w: HOME must be an absolute path (%q)", ErrInvalidPath, home)
 		}
-		sd := filepath.Join(filepath.Clean(home), ".local", "state", "agy-persist")
+		sd := filepath.Join(filepath.Clean(home), ".local", "state", "agy-persistent")
 		return filepath.Join(sd, "locks"), sd, nil
 	}
-	if envDB := strings.TrimSpace(os.Getenv("AGY_PERSIST_DB")); envDB != "" {
-		if !filepath.IsAbs(envDB) {
-			return "", "", fmt.Errorf("%w: AGY_PERSIST_DB must be an absolute path (%q)", ErrInvalidPath, envDB)
-		}
-		return filepath.Join(filepath.Dir(filepath.Clean(envDB)), "locks"), "", nil
+	if envDB, err := configuredDBPath(); err != nil {
+		return "", "", err
+	} else if envDB != "" {
+		return filepath.Join(filepath.Dir(envDB), "locks"), "", nil
 	}
-	return "", "", fmt.Errorf("%w: cannot resolve trusted absolute locks directory (set absolute HOME, XDG_STATE_HOME, or AGY_PERSIST_DB)", ErrInvalidPath)
+	return "", "", fmt.Errorf("%w: cannot resolve trusted absolute locks directory (set absolute HOME, XDG_STATE_HOME, or AGY_PERSISTENT_DB)", ErrInvalidPath)
 }

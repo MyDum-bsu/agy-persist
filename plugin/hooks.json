@@ -1,9 +1,9 @@
 {
-  "agy-persist": {
+  "agy-persistent": {
     "SessionStart": [
       {
         "type": "command",
-        "command": "agy-persist hook session-start",
+        "command": "agy-persistent hook session-start",
         "timeout": 15
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agy-persist hook post-tool-use",
+            "command": "agy-persistent hook post-tool-use",
             "timeout": 15
           }
         ]
@@ -22,7 +22,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "agy-persist hook stop",
+        "command": "agy-persistent hook stop",
         "timeout": 180
       }
     ]

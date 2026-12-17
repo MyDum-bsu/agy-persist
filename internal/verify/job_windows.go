@@ -70,7 +70,7 @@ func newUUIDv4() string {
 
 func NewProcessJob() (*ProcessJob, error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		name := `Local\agy-persist-job-` + newUUIDv4()
+		name := `Local\agy-persistent-job-` + newUUIDv4()
 		ptr, err := syscall.UTF16PtrFromString(name)
 		if err != nil {
 			return nil, err

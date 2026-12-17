@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
 )
 
 func newWaveReceipt(g *store.Goal, w *store.Wave, prompt string) store.WaveReceipt {

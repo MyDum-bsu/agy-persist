@@ -52,7 +52,7 @@ func validateWindowsStateDirCandidate(candidate string) (string, error) {
 }
 
 // ResolveStateDir resolves a trusted absolute persistent state directory on Windows:
-// XDG_STATE_HOME (if explicitly set), else %LOCALAPPDATA%\agy-persist, falling back to
+// XDG_STATE_HOME (if explicitly set), else %LOCALAPPDATA%\agy-persistent, falling back to
 // os.UserCacheDir() or os.UserHomeDir(). Rejects relative paths, UNC shares, and any
 // shared/non-private directories whose Win32 owner/DACL check fails (fail closed).
 func ResolveStateDir() (string, error) {
@@ -60,27 +60,27 @@ func ResolveStateDir() (string, error) {
 		if !filepath.IsAbs(xdg) {
 			return "", fmt.Errorf("%w: XDG_STATE_HOME must be an absolute path (%q)", ErrInvalidPath, xdg)
 		}
-		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(xdg), "agy-persist"))
+		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(xdg), "agy-persistent"))
 	}
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
 		if !filepath.IsAbs(localAppData) {
 			return "", fmt.Errorf("%w: LOCALAPPDATA must be an absolute path (%q)", ErrInvalidPath, localAppData)
 		}
-		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(localAppData), "agy-persist"))
+		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(localAppData), "agy-persistent"))
 	}
 	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
 		cacheDir = strings.TrimSpace(cacheDir)
 		if !filepath.IsAbs(cacheDir) {
 			return "", fmt.Errorf("%w: user cache dir must be an absolute path (%q)", ErrInvalidPath, cacheDir)
 		}
-		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(cacheDir), "agy-persist"))
+		return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(cacheDir), "agy-persistent"))
 	}
 	home, err := os.UserHomeDir()
 	home = strings.TrimSpace(home)
 	if err != nil || home == "" || !filepath.IsAbs(home) {
 		return "", fmt.Errorf("%w: cannot resolve trusted absolute state directory (set absolute LOCALAPPDATA, XDG_STATE_HOME, or USERPROFILE)", ErrInvalidPath)
 	}
-	return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(home), ".local", "state", "agy-persist"))
+	return validateWindowsStateDirCandidate(filepath.Join(filepath.Clean(home), ".local", "state", "agy-persistent"))
 }
 
 // resolveLockDir resolves an absolute private locks directory (and optional stateDir parent) on Windows.
@@ -95,16 +95,15 @@ func resolveLockDir() (lockDir string, stateDir string, err error) {
 			return "", "", sErr
 		}
 	}
-	if envDB := strings.TrimSpace(os.Getenv("AGY_PERSIST_DB")); envDB != "" {
-		if !filepath.IsAbs(envDB) {
-			return "", "", fmt.Errorf("%w: AGY_PERSIST_DB must be an absolute path (%q)", ErrInvalidPath, envDB)
-		}
-		cand := filepath.Join(filepath.Dir(filepath.Clean(envDB)), "locks")
+	if envDB, err := configuredDBPath(); err != nil {
+		return "", "", err
+	} else if envDB != "" {
+		cand := filepath.Join(filepath.Dir(envDB), "locks")
 		validCand, vErr := validateWindowsStateDirCandidate(cand)
 		if vErr != nil {
 			return "", "", vErr
 		}
 		return validCand, "", nil
 	}
-	return "", "", fmt.Errorf("%w: cannot resolve trusted absolute locks directory (set absolute LOCALAPPDATA, XDG_STATE_HOME, USERPROFILE, or AGY_PERSIST_DB)", ErrInvalidPath)
+	return "", "", fmt.Errorf("%w: cannot resolve trusted absolute locks directory (set absolute LOCALAPPDATA, XDG_STATE_HOME, USERPROFILE, or AGY_PERSISTENT_DB)", ErrInvalidPath)
 }

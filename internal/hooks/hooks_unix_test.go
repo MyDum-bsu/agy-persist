@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func TestStopHookGateProvisionalPassCircuitBreakerResetAndDedup(t *testing.T) {
@@ -215,7 +215,7 @@ func TestR2StopHookRejectsReadable0644DBAndRelativeDBPath(t *testing.T) {
 		t.Fatalf("SECURITY BREACH: hook executed verify_cmd using 0644 world-readable DB!")
 	}
 
-	// Restore 0600, test relative AGY_PERSIST_DB -> hook MUST reject it!
+	// Restore 0600, test relative AGY_PERSISTENT_DB -> hook MUST reject it!
 	if err := os.Chmod(dbPath, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestR2StopHookRejectsReadable0644DBAndRelativeDBPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("SECURITY BREACH: hook accepted relative AGY_PERSIST_DB!")
+		t.Fatalf("SECURITY BREACH: hook accepted relative AGY_PERSISTENT_DB!")
 	}
 }
 

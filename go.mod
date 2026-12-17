@@ -1,4 +1,4 @@
-module agy-persist
+module agy-persistent
 
 go 1.26.0
 

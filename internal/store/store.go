@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/verify"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -77,7 +77,7 @@ var (
 	ErrTokenBudgetExceeded  = errors.New("token budget exceeded")
 )
 
-var ErrSchemaTooNew = errors.New("database schema version is newer than this agy-persist binary supports")
+var ErrSchemaTooNew = errors.New("database schema version is newer than this agy-persistent binary supports")
 
 const latestSchemaVersion = 6
 
@@ -359,17 +359,31 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
-// DefaultDBPath returns the resolved absolute default SQLite ledger path, failing closed
-// on relative or traversal AGY_PERSIST_DB/XDG_STATE_HOME/HOME or when no trusted home/state env is set.
-func DefaultDBPath() (string, error) {
-	if env := strings.TrimSpace(os.Getenv("AGY_PERSIST_DB")); env != "" {
+// EnvDBPath overrides the default ledger, not the shared state directory.
+const EnvDBPath = "AGY_PERSISTENT_DB"
+
+func configuredDBPath() (string, error) {
+	for _, key := range []string{EnvDBPath, "AGY_PERSIST_DB"} {
+		env := strings.TrimSpace(os.Getenv(key))
+		if env == "" {
+			continue
+		}
 		if !filepath.IsAbs(env) {
-			return "", fmt.Errorf("%w: AGY_PERSIST_DB must be an absolute path (%q)", ErrInvalidPath, env)
+			return "", fmt.Errorf("%w: %s must be an absolute path (%q)", ErrInvalidPath, key, env)
 		}
 		if hasDotDotSegment(env) {
-			return "", fmt.Errorf("%w: AGY_PERSIST_DB must not contain '..' segments (%q)", ErrInvalidPath, env)
+			return "", fmt.Errorf("%w: %s must not contain '..' segments (%q)", ErrInvalidPath, key, env)
 		}
 		return filepath.Clean(env), nil
+	}
+	return "", nil
+}
+
+// DefaultDBPath resolves the ledger from an explicit environment override or
+// the trusted state directory. Never probe a legacy state directory.
+func DefaultDBPath() (string, error) {
+	if path, err := configuredDBPath(); err != nil || path != "" {
+		return path, err
 	}
 	dir, err := ResolveStateDir()
 	if err != nil {
@@ -819,7 +833,7 @@ func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) er
 }
 
 func inspectExistingDBViaTempSnapshot(absDB, goalID string) error {
-	tmpDir, err := mkdirTempPrivate("agy-persist-preflight-")
+	tmpDir, err := mkdirTempPrivate("agy-persistent-preflight-")
 	if err != nil {
 		return fmt.Errorf("%w: create preflight temp dir: %w", ErrStorageIO, err)
 	}
@@ -1164,7 +1178,7 @@ func Open(dbPath string) (*Store, error) {
 // migrates only the disposable copy if schema < latestSchemaVersion, and returns a query_only Store
 // that removes tmpDir on Close().
 func openReadOnlyViaTempSnapshot(absDB, goalID string) (*Store, error) {
-	tmpDir, err := mkdirTempPrivate("agy-persist-ro-")
+	tmpDir, err := mkdirTempPrivate("agy-persistent-ro-")
 	if err != nil {
 		return nil, fmt.Errorf("%w: create read-only snapshot dir: %w", ErrStorageIO, err)
 	}
@@ -2170,7 +2184,7 @@ func finishV6(ctx context.Context, conn *sql.Conn, previous int) error {
 	for _, table := range []string{"goals", "waves", "stop_executions", "events", "wave_receipts", "schema_migrations"} {
 		for _, operation := range []string{"INSERT", "UPDATE", "DELETE"} {
 			stmt := fmt.Sprintf(`CREATE TRIGGER agy_v6_%[1]s_%[2]s BEFORE %[2]s ON %[1]s BEGIN
-				SELECT CASE WHEN agy_v6_writer_ok() = 1 THEN 1 ELSE RAISE(ABORT, 'agy-persist schema v6 requires v0.3+ binary') END;
+				SELECT CASE WHEN agy_v6_writer_ok() = 1 THEN 1 ELSE RAISE(ABORT, 'agy-persistent schema v6 requires v0.3+ binary') END;
 			END`, table, operation)
 			if _, err := conn.ExecContext(ctx, stmt); err != nil {
 				return err

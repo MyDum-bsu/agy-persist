@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 var ErrStaleHandoff = errors.New("handoff snapshot does not match current ledger head")

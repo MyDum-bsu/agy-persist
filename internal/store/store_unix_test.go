@@ -116,12 +116,43 @@ func TestP1CustomDBDoesNotChmodExistingParentAndRejectsSymlink(t *testing.T) {
 	}
 }
 
+func TestLedgerEnvPrecedenceAndLockFallback(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	primary := filepath.Join(t.TempDir(), "ledger.db")
+	legacy := filepath.Join(t.TempDir(), "ledger.db")
+	t.Setenv("AGY_PERSIST_DB", legacy)
+	for _, override := range []string{"", primary} {
+		t.Setenv("AGY_PERSISTENT_DB", override)
+		want := primary
+		if override == "" {
+			want = legacy
+		}
+		if got, err := DefaultDBPath(); err != nil || got != want {
+			t.Fatalf("ledger: got %q, %v; want %q", got, err, want)
+		}
+		if got, _, err := resolveLockDir(); err != nil || got != filepath.Join(filepath.Dir(want), "locks") {
+			t.Fatalf("lock directory does not match %q: got %q, %v", want, got, err)
+		}
+	}
+	t.Setenv("AGY_PERSISTENT_DB", "invalid.db")
+	if _, err := DefaultDBPath(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("invalid primary must not fall through to legacy DB: %v", err)
+	}
+	t.Setenv("AGY_PERSISTENT_DB", "")
+	t.Setenv("AGY_PERSIST_DB", "invalid.db")
+	if _, err := DefaultDBPath(); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("relative legacy DB accepted: %v", err)
+	}
+}
+
 func TestR2TrustBoundaryAbsoluteStateAndPrivatePermissions(t *testing.T) {
 	cwd := t.TempDir()
 
-	// 1. With HOME, XDG_STATE_HOME, and AGY_PERSIST_DB unset, fail closed and NEVER create .agy-persist-state in cwd.
+	// 1. With HOME, XDG_STATE_HOME, and AGY_PERSISTENT_DB unset, fail closed and NEVER create .agy-persistent-state in cwd.
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("AGY_PERSISTENT_DB", "")
 	t.Setenv("AGY_PERSIST_DB", "")
 	if _, err := ResolveStateDir(); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected ErrInvalidPath from ResolveStateDir when env unset, got %v", err)
@@ -135,11 +166,11 @@ func TestR2TrustBoundaryAbsoluteStateAndPrivatePermissions(t *testing.T) {
 	if _, err := AcquireWorkspaceLock(cwd); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected ErrInvalidPath from AcquireWorkspaceLock when env unset, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(cwd, ".agy-persist-state")); !os.IsNotExist(err) {
-		t.Fatalf("expected NO .agy-persist-state directory in cwd")
+	if _, err := os.Stat(filepath.Join(cwd, ".agy-persistent-state")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .agy-persistent-state directory in cwd")
 	}
 
-	// 2. Relative XDG_STATE_HOME, HOME, and AGY_PERSIST_DB MUST be rejected.
+	// 2. Relative XDG_STATE_HOME, HOME, and AGY_PERSISTENT_DB MUST be rejected.
 	t.Setenv("XDG_STATE_HOME", "relative/state")
 	if _, err := ResolveStateDir(); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected relative XDG_STATE_HOME rejected, got %v", err)
@@ -153,16 +184,16 @@ func TestR2TrustBoundaryAbsoluteStateAndPrivatePermissions(t *testing.T) {
 		t.Fatalf("expected relative HOME rejected, got %v", err)
 	}
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("AGY_PERSIST_DB", "relative/ledger.db")
+	t.Setenv("AGY_PERSISTENT_DB", "relative/ledger.db")
 	if _, err := DefaultDBPath(); !errors.Is(err, ErrInvalidPath) {
-		t.Fatalf("expected relative AGY_PERSIST_DB rejected, got %v", err)
+		t.Fatalf("expected relative AGY_PERSISTENT_DB rejected, got %v", err)
 	}
 	if _, err := ValidateDBPath("relative/ledger.db", false); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected ValidateDBPath to reject relative path, got %v", err)
 	}
 
 	// 3. Locks directory inside workspace cwd MUST be rejected.
-	t.Setenv("AGY_PERSIST_DB", "")
+	t.Setenv("AGY_PERSISTENT_DB", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(cwd, "nested-state"))
 	if _, err := AcquireWorkspaceLock(cwd); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected AcquireWorkspaceLock inside cwd to be rejected, got %v", err)
@@ -171,7 +202,7 @@ func TestR2TrustBoundaryAbsoluteStateAndPrivatePermissions(t *testing.T) {
 	// 4. Default state directory with group/world access (0755) MUST be rejected.
 	xdgRoot := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", xdgRoot)
-	defaultState := filepath.Join(xdgRoot, "agy-persist")
+	defaultState := filepath.Join(xdgRoot, "agy-persistent")
 	if err := os.MkdirAll(defaultState, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1167,7 +1198,7 @@ func TestR5Group5ImmutableReadPostLstatErrorsPropagateAsStorageIO(t *testing.T) 
 }
 
 func TestArmedSessionSymlinkPermissionsAndStaleCleanup(t *testing.T) {
-	stateDir := filepath.Join(t.TempDir(), "agy-persist")
+	stateDir := filepath.Join(t.TempDir(), "agy-persistent")
 	cwd := t.TempDir()
 	dbPath := filepath.Join(stateDir, "ledger.db")
 

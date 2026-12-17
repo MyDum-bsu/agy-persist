@@ -3,7 +3,7 @@ package supervisor
 import (
 	"strings"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 // ExecOutcomeInput is a snapshot of the host process, not the wave's timeout

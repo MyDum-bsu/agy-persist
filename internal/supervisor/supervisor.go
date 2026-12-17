@@ -9,17 +9,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/verify"
 )
 
 const (
@@ -59,7 +58,7 @@ func (s *Supervisor) logf(format string, args ...any) {
 		return
 	}
 	msg := SanitizeTerminalText(fmt.Sprintf(format, args...))
-	s.writeLine("[agy-persist] " + msg)
+	s.writeLine("[agy-persistent] " + msg)
 }
 
 func (s *Supervisor) emitOSC7501(state, phase string) {
@@ -70,9 +69,9 @@ func (s *Supervisor) emitOSC7501(state, phase string) {
 	s.logMu.Lock()
 	defer s.logMu.Unlock()
 	if phase != "" {
-		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persist:phase=%s\x1b\\", state, phase)
+		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persistent:phase=%s\x1b\\", state, phase)
 	} else {
-		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persist\x1b\\", state)
+		_, _ = fmt.Fprintf(s.Logger, "\x1b]7501;state=%s:app=agy-persistent\x1b\\", state)
 	}
 }
 
@@ -862,15 +861,7 @@ func (w *waveRun) recordFailure(g *store.Goal, ref store.StopExecutionRecord, vr
 }
 
 func buildChildEnv(base []string, g *store.Goal, waveNum int, runGen int64, runToken, dbPath string) []string {
-	filtered := make([]string, 0, len(base)+5)
-	for _, kv := range base {
-		key, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(key, "AGY_PERSIST_") || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToUpper(key), "AGY_PERSIST_")) {
-			continue
-		}
-		filtered = append(filtered, kv)
-	}
-	return append(filtered,
+	return append(safety.StripControlEnv(base),
 		hooks.EnvGoalID+"="+g.ID,
 		hooks.EnvWave+"="+strconv.Itoa(waveNum),
 		hooks.EnvGen+"="+strconv.FormatInt(runGen, 10),

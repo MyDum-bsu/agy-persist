@@ -1,8 +1,8 @@
 {
-  "name": "agy-persist",
+  "name": "agy-persistent",
   "version": "0.3.0",
   "description": "Persistent Antigravity tasks in a live chat or supervised waves, with ordered verification commands, rooted artifact checks, and native MCP tools.",
-  "repository": "https://github.com/amidrent/agy-persist",
-  "homepage": "https://github.com/amidrent/agy-persist",
+  "repository": "https://github.com/amidrent/agy-persistent",
+  "homepage": "https://github.com/amidrent/agy-persistent",
   "logo": "assets/logo.svg"
 }

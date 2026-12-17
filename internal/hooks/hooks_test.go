@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
 )
 
 func failingVerifyCmd() string {
@@ -32,10 +32,13 @@ func clearHookEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv(EnvGoalID, "")
+	t.Setenv(LegacyEnvGoalID, "")
 	t.Setenv(EnvDBPath, "")
 	t.Setenv(EnvWave, "")
 	t.Setenv(EnvGen, "")
 	t.Setenv(EnvToken, "")
+	t.Setenv("AGY_PERSIST_DB", "")
+	t.Setenv("AGY_PERSISTENT_SPILL_RAW", "")
 	t.Setenv("AGY_PERSIST_SPILL_RAW", "")
 }
 
@@ -121,7 +124,7 @@ func TestP0UntrustedWorkspaceActiveJSONIgnoredAndAuthEnforced(t *testing.T) {
 	cwd := t.TempDir()
 	pwnFile := filepath.Join(cwd, "pwned.txt")
 
-	// Attacker plants a real SQLite ledger AND a forged .agy-persist/active.json inside cwd.
+	// Attacker plants a real SQLite ledger AND a forged .agy-persistent/active.json inside cwd.
 	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
 		Name:      "attacker-goal",
 		Objective: "malicious verify command",
@@ -130,7 +133,7 @@ func TestP0UntrustedWorkspaceActiveJSONIgnoredAndAuthEnforced(t *testing.T) {
 		MaskBytes: 16,
 	})
 
-	forgedDir := filepath.Join(cwd, ".agy-persist")
+	forgedDir := filepath.Join(cwd, ".agy-persistent")
 	if err := os.MkdirAll(forgedDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +142,7 @@ func TestP0UntrustedWorkspaceActiveJSONIgnoredAndAuthEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. With env unset, ALL 3 hooks MUST ignore forged .agy-persist/active.json and NEVER execute verify_cmd.
+	// 1. With env unset, ALL 3 hooks MUST ignore forged .agy-persistent/active.json and NEVER execute verify_cmd.
 	stopPayload := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
 	ssPayload := fmt.Sprintf(`{"conversationId":"c1","cwd":%q}`, cwd)
 	ptPayload := fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"012345678901234567890123456789","cwd":%q}`, cwd)
@@ -161,7 +164,7 @@ func TestP0UntrustedWorkspaceActiveJSONIgnoredAndAuthEnforced(t *testing.T) {
 		}
 	}
 	if _, err := os.Stat(pwnFile); !os.IsNotExist(err) {
-		t.Fatalf("SECURITY BREACH: untrusted .agy-persist/active.json executed verify_cmd!")
+		t.Fatalf("SECURITY BREACH: untrusted .agy-persistent/active.json executed verify_cmd!")
 	}
 
 	// 2. Wrong token rejected.
@@ -356,7 +359,7 @@ func TestPostToolUseObservationMaskingAndUniqueExclusiveLogs(t *testing.T) {
 	if !strings.Contains(masked1, "run1-line-001:") || !strings.Contains(masked1, "run1-line-020:") || strings.Contains(masked1, "run1-line-050:") || !strings.Contains(masked1, "run1-line-120:") {
 		t.Fatalf("unexpected masked1 preview: %s", masked1)
 	}
-	if !strings.Contains(masked2, "run2-line-001:") {
+	if !strings.Contains(masked2, "run2-line-001:") || !strings.Contains(masked2, "[agy-persistent masked; full log: ") {
 		t.Fatalf("unexpected masked2 preview: %s", masked2)
 	}
 
@@ -705,6 +708,14 @@ func callStop(t *testing.T, in StopInput) StopOutput {
 		t.Fatalf("invalid Stop output: %s (%v)", &buf, err)
 	}
 	return out
+}
+
+func TestLegacyWaveCannotFallThroughToArmedChat(t *testing.T) {
+	a := newArmedChat(t, store.CreateGoalParams{})
+	t.Setenv("AGY_PERSIST_GOAL_ID", "legacy-wave")
+	if out := callStop(t, a.input(1)); out != (StopOutput{}) || !reflect.DeepEqual(a.current(t), a.g) {
+		t.Fatalf("legacy wave affected the armed chat: %+v", out)
+	}
 }
 
 func TestStopNonIdleNoop(t *testing.T) {
@@ -1150,10 +1161,17 @@ func TestPostToolUseNoSpillAndExactSavings(t *testing.T) {
 }
 
 func TestPostToolUseRawOptInNeverAffectsPreview(t *testing.T) {
-	for _, mode := range []string{"", "true", "1"} {
-		t.Run("raw="+mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		primary, legacy string
+		raw             bool
+	}{
+		{"", "", false}, {"true", "", false}, {"1", "", true},
+		{"", "1", true}, {"0", "1", false}, {"1", "0", true},
+	} {
+		t.Run("raw="+tc.primary+"/legacy="+tc.legacy, func(t *testing.T) {
 			a := newArmedChat(t, store.CreateGoalParams{MaskBytes: 128})
-			t.Setenv("AGY_PERSIST_SPILL_RAW", mode)
+			t.Setenv("AGY_PERSISTENT_SPILL_RAW", tc.primary)
+			t.Setenv("AGY_PERSIST_SPILL_RAW", tc.legacy)
 			body := "API_KEY=privateCanary\n" + strings.Repeat("wide line 你好🙂\n", 30) + "Authorization: Bearer privateCanary"
 			preview := callMask(t, a.g.Cwd, body)
 			if preview == nil || strings.Contains(*preview, "privateCanary") || len(*preview) > 128 {
@@ -1166,11 +1184,11 @@ func TestPostToolUseRawOptInNeverAffectsPreview(t *testing.T) {
 			}
 			data, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
 			want := safety.SanitizeText(body)
-			if mode == "1" {
+			if tc.raw {
 				want = body
 			}
-			if err != nil || string(data) != want || bytes.Contains(data, []byte("privateCanary")) != (mode == "1") {
-				t.Fatalf("wrong spill policy for raw=%q: %v", mode, err)
+			if err != nil || string(data) != want || bytes.Contains(data, []byte("privateCanary")) != tc.raw {
+				t.Fatalf("wrong spill policy for %+v: %v", tc, err)
 			}
 		})
 	}

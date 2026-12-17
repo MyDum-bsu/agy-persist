@@ -5,7 +5,7 @@ package hooks
 import (
 	"os"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func openExclusivePrivateFile(path string) (*os.File, error) {

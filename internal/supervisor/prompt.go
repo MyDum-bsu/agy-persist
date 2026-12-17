@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/verify"
 )
 
 // ValidateModel rejects retired models per runtime policy.

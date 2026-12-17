@@ -1,8 +1,8 @@
 ---
-name: agy-persist
+name: agy-persistent
 description: >-
-  Run long-running Antigravity tasks in persistent mode with agy-persist: activate
-  whenever the user asks to "run in persistent mode", "enable agy-persist", "loop
+  Run long-running Antigravity tasks in persistent mode with agy-persistent: activate
+  whenever the user asks to "run in persistent mode", "enable agy-persistent", "loop
   until tests pass", "keep going until verification succeeds", "arm persistent mode",
   "disarm persistent mode", "check persistent goal status", or "pause/resume/cancel
   a persistent run". Controls the two-layer persistent execution harness via native
@@ -10,9 +10,9 @@ description: >-
   persist_resume, persist_pause, persist_cancel) or CLI.
 ---
 
-# Operating `agy-persist` v0.3.0
+# Operating `agy-persistent` v0.3.0
 
-Prefer the native MCP tools. Confirm the workspace, objective and a concrete verification gate. Ask if any is ambiguous. Never weaken checks, fabricate artifacts or claim completion from prose. Do not call `persist_arm`, `persist_start` or `persist_resume` from inside a supervised wave (`AGY_PERSIST_GOAL_ID` set).
+Prefer the native MCP tools. Confirm the workspace, objective and a concrete verification gate. Ask if any is ambiguous. Never weaken checks, fabricate artifacts or claim completion from prose. Do not call `persist_arm`, `persist_start` or `persist_resume` from inside a supervised wave (`AGY_PERSISTENT_GOAL_ID` or legacy `AGY_PERSIST_GOAL_ID` set).
 
 ## Choose the owner
 
@@ -60,25 +60,25 @@ A current `USER_CANCELED` stops the goal even if the chat is not idle. A provabl
 The CLI starts **supervised** work, not an in-session binding. Repeat `--verify` in execution order:
 
 ```sh
-agy-persist run --goal "Fix the refresh race and add a regression test" \
+agy-persistent run --goal "Fix the refresh race and add a regression test" \
   --verify "go vet ./..." --verify "go test -race ./..." \
   --deliverable internal/auth/refresh_test.go --verify-timeout 4m
-agy-persist list --json
+agy-persistent list --json
 # Set goal_id to the ID returned for this run.
-agy-persist status "$goal_id" --json
-agy-persist report "$goal_id"
+agy-persistent status "$goal_id" --json
+agy-persistent report "$goal_id"
 ```
 
 Respect exact positional arity: `run`, `list`, `mcp` and `version` take none; `status` takes zero or one ID; `resume`, `pause`, `cancel` and `report` take exactly one ID; `hook` takes exactly one event. Flags may follow the ID.
 
 ## Upgrade and evidence
 
-- **Binary first:** pause work, stop old processes and update every `agy-persist` binary before using the matching plugin. The v5 → v6 upgrade automatically makes a private WAL-consistent `<dbPath>.v5.bak` before migration. Backup failure stops the upgrade. SQLite write-guard triggers block pre-v0.3 binaries from modifying v6 ledger rows.
+- **Binary first:** pause work, stop old processes and update every `agy-persistent` binary before using the matching plugin. When upgrading from v0.2, remove the old plugin and move the private state directory to `agy-persistent` or explicitly point `AGY_PERSISTENT_DB` at the old ledger. There is no automatic state migration. The v5 → v6 upgrade automatically makes a private WAL-consistent `<dbPath>.v5.bak` before migration. Backup failure stops the upgrade. SQLite write-guard triggers block pre-v0.3 binaries from modifying v6 ledger rows.
 - If a legacy goal has `unknown` mode, confirm supervised ownership before `resume <goal-id> --reconcile-mode=supervised` (MCP `reconcile_mode: "supervised"`). Reconciliation is separate from `--yolo` consent. An active v5 goal with an unverifiable wall budget becomes `budget_limited`.
 - Supervised active wall leases use a single watermark so sync, close and crash recovery do not double-charge elapsed time. Reboot or clock rollback during recovery fails closed at the lease limit. Inspect immutable `WaveReceipt` evidence; absent counters are not zero. A `HandoffSnapshot` must match the exact ledger head, including attempt and event. Recheck disk state rather than relying on a stale snapshot.
 
 ## Security boundary
 
-Verifiers run arbitrary configured shell commands **as the current OS user**, not in a sandbox. Review commands and repository scripts before launch. Verifiers and Git probes strip `AGY_PERSIST_*` and known provider/cloud credentials from the environment; that does not restrict filesystem, network or other credential access. The supervised `agy` child retains its hook authentication.
+Verifiers run arbitrary configured shell commands **as the current OS user**, not in a sandbox. Review commands and repository scripts before launch. Verifiers and Git probes strip both `AGY_PERSISTENT_*` and legacy `AGY_PERSIST_*` as well as known provider/cloud credentials from the environment; that does not restrict filesystem, network or other credential access. The supervised `agy` child retains its hook authentication.
 
-Streaming sanitization redacts recognized secrets before the 1 MiB verification capture limit; it is not a guarantee against all leaks. Keep secrets out of commands, goals and artifacts. Oversized `run_command` observations use bounded previews and private spill logs sanitized by default. `AGY_PERSIST_SPILL_RAW=1` opts into **raw logs**; do not enable it without explicit authorization. Unmasked observations can still contain sensitive data.
+Streaming sanitization redacts recognized secrets before the 1 MiB verification capture limit; it is not a guarantee against all leaks. Keep secrets out of commands, goals and artifacts. Oversized `run_command` observations use bounded previews and private spill logs sanitized by default. `AGY_PERSISTENT_SPILL_RAW=1` opts into **raw logs**; do not enable it without explicit authorization. Unmasked observations can still contain sensitive data.

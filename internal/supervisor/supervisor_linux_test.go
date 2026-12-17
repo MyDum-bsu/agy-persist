@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func TestP1RunWaveProcessBoundedWaitWhenGrandchildHoldsPipeOpen(t *testing.T) {
@@ -99,7 +99,7 @@ func TestSupervisorRepeatedSIGKILLWallLeases(t *testing.T) {
 		t.Fatalf("supervisor exited before SIGKILL: %v", err)
 	}
 	bin := writeFakeAgy(t, `
-case "$AGY_PERSIST_WAVE" in
+case "$AGY_PERSISTENT_WAVE" in
   1) exec sleep 25 ;;
   2) echo '{"event":"result","result":{"status":"429"}}'; exit 1 ;;
   4) echo done > finish ;;

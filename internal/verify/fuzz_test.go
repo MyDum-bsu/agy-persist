@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 func FuzzValidateDeliverables(f *testing.F) {

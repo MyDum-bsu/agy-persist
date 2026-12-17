@@ -3,6 +3,23 @@ package safety
 
 import "strings"
 
+func controlName(key string) bool {
+	return strings.HasPrefix(key, "AGY_PERSISTENT_") || strings.HasPrefix(key, "AGY_PERSIST_")
+}
+
+// StripControlEnv removes inherited wave capabilities before launching a new
+// supervisor or agy child, without removing its provider credentials.
+func StripControlEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, entry := range base {
+		name, _, _ := strings.Cut(entry, "=")
+		if !controlName(strings.ToUpper(name)) {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 // SanitizeVerifierEnv preserves the host build environment, but never forwards
 // supervisor control variables. extraAllowed names individual credentials, not
 // prefixes; it cannot grant access to the supervisor's capabilities.
@@ -18,7 +35,7 @@ func SanitizeVerifierEnv(baseEnv, extraAllowed []string) []string {
 			continue
 		}
 		key := strings.ToUpper(name)
-		if strings.HasPrefix(key, "AGY_PERSIST_") {
+		if controlName(key) {
 			continue
 		}
 		if !allowed[key] && credentialName(key) {

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/mcp"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/mcp"
+	"agy-persistent/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -296,7 +296,7 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-cli-1","stat
 	if code := runCLI(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("version failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "agy-persist") {
+	if !strings.Contains(out.String(), "agy-persistent") {
 		t.Fatalf("unexpected version output: %s", out.String())
 	}
 
@@ -386,7 +386,7 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-cli-1","stat
 	if code != 0 {
 		t.Fatalf("report failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	for _, want := range []string{"# `agy-persist` Telemetry Report:", "| Cache Read Tokens | 800 (44.4%) |", "## Waves", "| 1 | completed |"} {
+	for _, want := range []string{"# `agy-persistent` Telemetry Report:", "| Cache Read Tokens | 800 (44.4%) |", "## Waves", "| 1 | completed |"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q in markdown report:\n%s", want, out.String())
 		}
@@ -483,10 +483,10 @@ func TestTwoLayerHookAndSupervisorWaveRotationAndProvisionalStop(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 run_hook() {
-  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+  AGY_PERSISTENT_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
 }
 
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 printf '{"event":"init","conversation_id":"conv-2l-%%s","init":{"model":"gemini-4-neon","cwd":"."}}\n' "$wave"
 
 # Invoke SessionStart hook
@@ -587,9 +587,9 @@ func TestTwoLayerUserCanceledInStopHookStopsWithoutNextWave(t *testing.T) {
 	fakeAgy := filepath.Join(t.TempDir(), "fake-agy-user-cancel")
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
-echo "$AGY_PERSIST_WAVE" >> %q
+echo "$AGY_PERSISTENT_WAVE" >> %q
 run_hook() {
-  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+  AGY_PERSISTENT_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
 }
 s=$(printf '{"executionNum":1,"terminationReason":"USER_CANCELED","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
 [ "$s" = "{}" ]
@@ -640,9 +640,9 @@ func TestTwoLayerOuterVerifyFailAfterProvisionalStopPassKeepsGoalActive(t *testi
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 run_hook() {
-  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+  AGY_PERSISTENT_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
 }
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 if [ "$wave" = "1" ]; then
   echo "OK" > target.txt
   s=$(printf '{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
@@ -778,20 +778,21 @@ func TestCLICancelSignalsRunningChildPromptly(t *testing.T) {
 }
 
 func TestR2CLITrustBoundaryWallPrecisionLegacyResumeCancelDedupAndHookExitCode(t *testing.T) {
-	// 1. Unset HOME, XDG_STATE_HOME, AGY_PERSIST_DB -> CLI run MUST fail closed without creating .agy-persist-state in cwd!
+	// 1. Unset HOME, XDG_STATE_HOME, AGY_PERSISTENT_DB -> CLI run MUST fail closed without creating .agy-persistent-state in cwd!
 	t.Run("fail_closed_without_env_and_reject_relative_env", func(t *testing.T) {
 		cwd := t.TempDir()
 		t.Setenv("HOME", "")
 		t.Setenv("XDG_STATE_HOME", "")
+		t.Setenv("AGY_PERSISTENT_DB", "")
 		t.Setenv("AGY_PERSIST_DB", "")
 		var out, errBuf bytes.Buffer
 		if code := runCLI(context.Background(), []string{
 			"run", "--goal", "should fail", "--verify", "true", "--cwd", cwd, "--agy-bin", "/bin/true",
 		}, strings.NewReader(""), &out, &errBuf); code == 0 {
-			t.Fatalf("expected non-zero exit when HOME/XDG_STATE_HOME/AGY_PERSIST_DB unset")
+			t.Fatalf("expected non-zero exit when HOME/XDG_STATE_HOME/AGY_PERSISTENT_DB unset")
 		}
-		if _, err := os.Stat(filepath.Join(cwd, ".agy-persist-state")); !os.IsNotExist(err) {
-			t.Fatalf("CLI created relative .agy-persist-state inside cwd!")
+		if _, err := os.Stat(filepath.Join(cwd, ".agy-persistent-state")); !os.IsNotExist(err) {
+			t.Fatalf("CLI created relative .agy-persistent-state inside cwd!")
 		}
 
 		// Relative XDG_STATE_HOME rejected.
@@ -804,16 +805,16 @@ func TestR2CLITrustBoundaryWallPrecisionLegacyResumeCancelDedupAndHookExitCode(t
 			t.Fatalf("expected non-zero exit for relative XDG_STATE_HOME")
 		}
 
-		// Relative AGY_PERSIST_DB rejected.
+		// Relative AGY_PERSISTENT_DB rejected.
 		t.Setenv("XDG_STATE_HOME", "")
 		t.Setenv("HOME", t.TempDir())
-		t.Setenv("AGY_PERSIST_DB", "rel/ledger.db")
+		t.Setenv("AGY_PERSISTENT_DB", "rel/ledger.db")
 		out.Reset()
 		errBuf.Reset()
 		if code := runCLI(context.Background(), []string{
 			"run", "--goal", "rel db", "--verify", "true", "--cwd", cwd, "--agy-bin", "/bin/true",
 		}, strings.NewReader(""), &out, &errBuf); code == 0 {
-			t.Fatalf("expected non-zero exit for relative AGY_PERSIST_DB")
+			t.Fatalf("expected non-zero exit for relative AGY_PERSISTENT_DB")
 		}
 	})
 
@@ -971,7 +972,7 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-leg","status":"
 		script := fmt.Sprintf(`#!/bin/sh
 set -eu
 run_hook() {
-  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+  AGY_PERSISTENT_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
 }
 s1=$(printf '{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
 s2=$(printf '{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":"%%s"}' "$PWD" | run_hook stop)
@@ -1002,7 +1003,7 @@ printf '{"event":"result","result":{"conversation_id":"c-dup","status":"SUCCESS"
 		cScript := fmt.Sprintf(`#!/bin/sh
 set -eu
 run_hook() {
-  AGY_PERSIST_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
+  AGY_PERSISTENT_TEST_HELPER=1 %q -test.run=^TestHelperHookProcess$ -- hook "$1"
 }
 s=$(printf '{"executionNum":1,"terminationReason":"USER_CANCELED","fullyIdle":false,"cwd":"%%s"}' "$PWD" | run_hook stop)
 [ "$s" = "{}" ]
@@ -1150,7 +1151,7 @@ func TestR3Group1CLIRunResumeAndOpenExistingTrustBoundary(t *testing.T) {
 		fakeAgy := filepath.Join(t.TempDir(), "fake-agy-r3")
 		script := fmt.Sprintf(`#!/bin/sh
 set -eu
-if [ "${AGY_PERSIST_WAVE:-1}" != "1" ]; then
+if [ "${AGY_PERSISTENT_WAVE:-1}" != "1" ]; then
   touch %q
 fi
 printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-r3","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
@@ -1367,7 +1368,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-prog","status
 	if code != 0 {
 		t.Fatalf("--quiet plain run failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if strings.Contains(out.String(), "[W1") || strings.Contains(out.String(), "[agy-persist]") || strings.TrimSpace(errBuf.String()) != "" {
+	if strings.Contains(out.String(), "[W1") || strings.Contains(out.String(), "[agy-persistent]") || strings.TrimSpace(errBuf.String()) != "" {
 		t.Fatalf("expected --quiet to suppress live progress lines, got stdout=%q stderr=%q", out.String(), errBuf.String())
 	}
 }

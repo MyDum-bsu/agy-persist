@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
 )
 
 // These are output allowlists shared by the CLI and MCP. Never embed a store

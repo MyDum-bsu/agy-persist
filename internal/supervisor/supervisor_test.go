@@ -9,14 +9,24 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"agy-persist/internal/store"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/verify"
 )
+
+func TestBuildChildEnvReplacesBothControlPrefixes(t *testing.T) {
+	base := []string{"PATH=/bin", "AGY_PERSISTENT_TOKEN=stale", "AGY_PERSIST_GOAL_ID=old", "aGy_PeRsIsT_GEN=1", "agy_persistent_wave=0"}
+	got := buildChildEnv(base, &store.Goal{ID: "current"}, 2, 3, "fresh", "ledger.db")
+	want := []string{"PATH=/bin", "AGY_PERSISTENT_GOAL_ID=current", "AGY_PERSISTENT_WAVE=2", "AGY_PERSISTENT_GEN=3", "AGY_PERSISTENT_TOKEN=fresh", "AGY_PERSISTENT_DB=ledger.db"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected child environment: %q", got)
+	}
+}
 
 func TestBuildAgyArgsAndModelValidation(t *testing.T) {
 	for _, bad := range []string{"gemini-4-argon", "gpt-6.2-astra", "claude-sonnet-4", "claude-sonnet-3-7", "gpt-6.2-sol"} {
@@ -619,10 +629,10 @@ func TestSupervisorLiveProgressAndSanitization(t *testing.T) {
 	supOSC.emitOSC7501(osc7501StateForGoal(&store.Goal{Status: store.StatusFailed}, nil), "")
 	oscStr := oscBuf.String()
 	for _, want := range []string{
-		"\x1b]7501;state=working:app=agy-persist:phase=wave-1\x1b\\",
-		"\x1b]7501;state=done:app=agy-persist\x1b\\",
-		"\x1b]7501;state=blocked:app=agy-persist\x1b\\",
-		"\x1b]7501;state=error:app=agy-persist\x1b\\",
+		"\x1b]7501;state=working:app=agy-persistent:phase=wave-1\x1b\\",
+		"\x1b]7501;state=done:app=agy-persistent\x1b\\",
+		"\x1b]7501;state=blocked:app=agy-persistent\x1b\\",
+		"\x1b]7501;state=error:app=agy-persistent\x1b\\",
 	} {
 		if !strings.Contains(oscStr, want) {
 			t.Fatalf("missing OSC 7501 sequence %q in %q", want, oscStr)

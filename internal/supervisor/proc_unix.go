@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func currentProcessGroupID() int {

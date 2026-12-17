@@ -95,7 +95,7 @@ var mutants = [...]mutant{
 	},
 	{
 		"M-P0-07", "internal/safety/env.go", "TestVerifierEnvStripsControlAndProviderSecrets",
-		`if strings.HasPrefix(key, "AGY_PERSIST_") {
+		`if controlName(key) {
 			continue
 		}`, ``,
 		"verifier environment leaked control/provider secrets or lost build variables",
@@ -182,7 +182,7 @@ func (m mutant) verdict(out string, err error) string {
 }
 
 func run() error {
-	scratch, err := os.MkdirTemp("", "agy-persist-mutants-*")
+	scratch, err := os.MkdirTemp("", "agy-persistent-mutants-*")
 	if err != nil {
 		return err
 	}

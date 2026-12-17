@@ -1,49 +1,55 @@
-# `agy-persist`
+# Antigravity Persistent (`agy-persistent`)
 
-[![CI](https://github.com/amidrent/agy-persist/actions/workflows/ci.yml/badge.svg)](https://github.com/amidrent/agy-persist/actions/workflows/ci.yml)
+[![CI](https://github.com/amidrent/agy-persistent/actions/workflows/ci.yml/badge.svg)](https://github.com/amidrent/agy-persistent/actions/workflows/ci.yml)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-blue)
 ![Go](https://img.shields.io/badge/Go-1.26%2B%20(CGO__ENABLED%3D0)-00ADD8)
 ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 
-`agy-persist` v0.3.0 is a Go binary and native Antigravity plugin for tasks with a testable finish line. Keep working in the current chat, or run a supervisor that starts fresh conversations in waves. **A model saying “done” is not a pass.** Every goal needs a verification command, a required artifact, or both.
+`agy-persistent` v0.3.0 is a Go binary and native Antigravity plugin for tasks with a testable finish line. Keep working in the current chat, or run a supervisor that starts fresh conversations in waves. **A model saying “done” is not a pass.** Every goal needs a verification command, a required artifact, or both.
 
 | Mode | Start | Who can mark the goal `complete`? |
 | :--- | :--- | :--- |
 | `in_session` | `persist_arm` in the current chat | The authenticated `Stop` hook, after a passing check. It then disarms the chat. No background worker, automatic wave rotation or supervisor budgets. |
-| `supervised` | `agy-persist run` in the foreground or `persist_start` detached | The supervisor, after a clean `agy` result, a **fresh** outer check and a budget check at commit. A hook pass is provisional. |
+| `supervised` | `agy-persistent run` in the foreground or `persist_start` detached | The supervisor, after a clean `agy` result, a **fresh** outer check and a budget check at commit. A hook pass is provisional. |
 
 ## Install and upgrade
 
-Install the Antigravity CLI (`agy`) and put `agy-persist` on the `PATH` used by Antigravity. The installers fetch the latest **published release**, check SHA-256 for the binary and plugin bundle, and install the binary first. A published release may be older than this checkout.
+Install the Antigravity CLI (`agy`) and put `agy-persistent` on the `PATH` used by Antigravity. The installers fetch the latest **published release**, check SHA-256 for the binary and plugin bundle, and install the binary first. A published release may be older than this checkout.
 
 **Linux and macOS** (amd64 or arm64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persistent/main/install.sh | sh
 ```
 
 **Windows** (amd64, PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/amidrent/agy-persist/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/amidrent/agy-persistent/main/install.ps1 | iex
 ```
 
-To pin a published tag, use `--version <tag>` or `-Version <tag>` with the downloaded script. To build this checkout instead, run `sh install.sh --from-source` or `./install.ps1 -FromSource` with Go 1.26+ and no version override. Check `agy-persist version` and restart Antigravity so it loads the matching plugin and MCP server.
+To pin a published tag, use `--version v0.3.0` or `-Version v0.3.0` with the downloaded script. Both installers accept `AGY_PERSISTENT_VERSION` and `AGY_PERSISTENT_BIN_DIR` (legacy fallbacks: `AGY_PERSIST_VERSION` and `AGY_PERSIST_BIN_DIR`). To build this checkout instead, run `sh install.sh --from-source` or `./install.ps1 -FromSource` with Go 1.26+ and no version override.
+
+The installers also provide `agy-persist` as a compatibility alias: a relative symlink on Linux/macOS, or a copy of `agy-persistent.exe` on Windows. Check `agy-persistent version` and restart Antigravity so it loads the matching plugin and MCP server.
+
+### Upgrading from `agy-persist` v0.2 to `agy-persistent` v0.3
+
+1. Pause work, disarm live chats and stop old supervisors and MCP servers. Back up your state. Upgrade every binary that uses the ledger, including the one on the hooks' `PATH`.
+2. **State does not move automatically.** On Linux/macOS, move `~/.local/state/agy-persist` to `~/.local/state/agy-persistent` while stopped, including SQLite WAL sidecars, only if the destination does not exist. The same directory rename applies under `XDG_STATE_HOME` or `%LOCALAPPDATA%`. Never merge two state directories. Alternatively, keep the ledger in place and pass `--db /absolute/path/to/ledger.db` or set `AGY_PERSISTENT_DB` for both the CLI and Antigravity. Locks and new bindings still use the new state directory.
+3. **Uninstall the old `agy-persist` plugin** before manually installing `agy-persistent`. The installers remove the old bundle from `~/.gemini/config/plugins` before installing the new one. Do not load both sets of hooks and MCP servers. The eight `persist_*` tool names have not changed.
 
 ### Upgrading a v5 ledger to v6
 
-**Upgrade the binary first.** Pause existing work and stop old supervisors and MCP servers before opening the ledger with v0.3. Update all copies that use the same ledger, including the one on the hooks' `PATH`.
-
-- Before migrating a file-backed v5 database, `agy-persist` automatically creates a private, WAL-consistent `<dbPath>.v5.bak` via `VACUUM INTO`. A backup error stops migration; an existing backup is not overwritten. Protect it like the ledger.
+- Before migrating a file-backed v5 database, `agy-persistent` automatically creates a private, WAL-consistent `<dbPath>.v5.bak` via `VACUUM INTO`. A backup error stops migration; an existing backup is not overwritten. Protect it like the ledger.
 - The atomic v6 migration installs SQLite write-guard triggers. Pre-v0.3 binaries lack `agy_v6_writer_ok()` and cannot insert, update or delete ledger rows. Reinstalling an old binary does **not** downgrade the database. A newer-than-supported schema is refused.
-- An active v5 goal with a wall budget but no verifiable lease becomes `budget_limited`. Review it before resuming. Ambiguous legacy ownership becomes `unknown`: only after confirming it was supervised, use `agy-persist resume <goal-id> --reconcile-mode=supervised` or `persist_resume` with `reconcile_mode: "supervised"`. This is **not** permission to bypass prompts; legacy permission settings can require separate `--yolo=false` or explicit consent.
+- An active v5 goal with a wall budget but no verifiable lease becomes `budget_limited`. Review it before resuming. Ambiguous legacy ownership becomes `unknown`: only after confirming it was supervised, use `agy-persistent resume <goal-id> --reconcile-mode=supervised` or `persist_resume` with `reconcile_mode: "supervised"`. This is **not** permission to bypass prompts; legacy permission settings can require separate `--yolo=false` or explicit consent.
 
 ## Define what must pass
 
 For example, run a supervised goal from a Go workspace:
 
 ```sh
-agy-persist run --goal "Fix the refresh race and add a regression test" \
+agy-persistent run --goal "Fix the refresh race and add a regression test" \
   --verify "go vet ./..." \
   --verify "go test -race ./..." \
   --deliverable internal/auth/refresh_test.go \
@@ -70,7 +76,7 @@ For a live chat, pass arguments like these to `persist_arm`, using the actual co
 
 ## Operate from Antigravity
 
-The plugin runs `agy-persist mcp` over stdio and registers eight tools:
+The plugin runs `agy-persistent mcp` over stdio and registers eight tools:
 
 | Tool | Use |
 | :--- | :--- |
@@ -105,29 +111,31 @@ To **rearm** a paused chat, call `persist_arm` with `{"conversation_id":"<same-c
 
 **Verification is not a sandbox.** Configured commands run as the current OS user via `sh -c` on Linux/macOS or `%COMSPEC% /D /S /C` on Windows. They can read files, use available network access and change state outside the workspace. Review commands and repository scripts first. Use a separate restricted account or isolated environment for untrusted work. `--yolo` affects `agy` permission prompts, not verifier privileges.
 
-- Verifier shells and Git probes strip `AGY_PERSIST_*` case-insensitively and filter known provider/cloud credential variables while retaining the build environment. The supervised `agy` child needs its own environment and hook authentication. Filtering does not hide every secret, credential file or agent socket.
+- Verifier shells and Git probes strip both `AGY_PERSISTENT_*` and legacy `AGY_PERSIST_*` case-insensitively and filter known provider/cloud credential variables while retaining the build environment. The supervisor injects `AGY_PERSISTENT_GOAL_ID`, `AGY_PERSISTENT_TOKEN`, `AGY_PERSISTENT_GEN`, `AGY_PERSISTENT_WAVE` and `AGY_PERSISTENT_DB` into the `agy` child for hook authentication. Either `AGY_PERSISTENT_GOAL_ID` or legacy `AGY_PERSIST_GOAL_ID` blocks nested `persist_arm`, `persist_start` and `persist_resume`. Filtering does not hide every secret, credential file or agent socket.
 - Verifier output is sanitized **before** the 1 MiB capture limit. Streaming redaction tracks recognized secret assignments and private-key blocks across chunks. CLI/MCP summaries, reports and missions use sanitized views, not the executable command list. Redaction is best effort; never embed secrets in objectives, command lines or artifacts. The private ledger stores executable commands.
-- `PostToolUse` masks oversized `run_command` results with a bounded UTF-8 preview and, when available, a private spill log (default `<stateDir>/tool-logs`, quota 50 MiB / 200 files). Logs are sanitized by default. `AGY_PERSIST_SPILL_RAW=1` explicitly enables **unredacted spill files**; previews remain sanitized. Small or unmasked results pass through unchanged.
+- `PostToolUse` masks oversized `run_command` results with a bounded UTF-8 preview and, when available, a private spill log (default `<stateDir>/tool-logs`, quota 50 MiB / 200 files). Logs are sanitized by default. `AGY_PERSISTENT_SPILL_RAW=1` explicitly enables **unredacted spill files**; previews remain sanitized. Small or unmasked results pass through unchanged.
 - Verifiers are registered before release and tracked by process identity in a Unix process group or a unique Windows Job Object. Cancellation serializes against release. Unconfirmed cleanup prevents another verifier launch. This is lifecycle control, not isolation from hostile code.
 
-State defaults to `$HOME/.local/state/agy-persist` on Linux/macOS and `%LOCALAPPDATA%\agy-persist` on Windows. An absolute `XDG_STATE_HOME` selects `<XDG_STATE_HOME>/agy-persist`. Keep the private SQLite WAL ledger (`<stateDir>/ledger.db`, overridden by `--db` or `AGY_PERSIST_DB`) and state outside the workspace. Use absolute ledger paths. Private files use Unix owner/mode checks or Windows owner/DACL checks.
+State defaults to `$HOME/.local/state/agy-persistent` on Linux/macOS and `%LOCALAPPDATA%\agy-persistent` on Windows. An absolute `XDG_STATE_HOME` selects `<XDG_STATE_HOME>/agy-persistent`. Keep the private SQLite WAL ledger (`<stateDir>/ledger.db`, overridden by `--db` or `AGY_PERSISTENT_DB`) and state outside the workspace. Use absolute ledger paths. Private files use Unix owner/mode checks or Windows owner/DACL checks.
+
+If `AGY_PERSISTENT_DB` or `AGY_PERSISTENT_SPILL_RAW` is unset or empty, its legacy counterpart (`AGY_PERSIST_DB` or `AGY_PERSIST_SPILL_RAW`) is used. Set `AGY_PERSISTENT_SPILL_RAW=0` to override a legacy raw-log opt-in.
 
 ## CLI reference
 
-Positional arity is strict. Flags may follow a goal ID, e.g. `agy-persist status <goal-id> --json`. Surplus arguments are rejected before work begins.
+Positional arity is strict. Flags may follow a goal ID, e.g. `agy-persistent status <goal-id> --json`. Surplus arguments are rejected before work begins.
 
 | Command | Positional arguments | Purpose |
 | :--- | :---: | :--- |
-| `agy-persist run [flags]` | 0 | Create and run a supervised goal. |
-| `agy-persist resume <goal-id> [flags]` | 1 | Recover paused, crashed, blocked or limited supervised work. |
-| `agy-persist status [goal-id] [--cwd ...] [--json]` | 0–1 | Inspect a goal or look up the latest one. |
-| `agy-persist list [--limit N] [--json]` | 0 | List recent goals. |
-| `agy-persist pause <goal-id> [--json]` | 1 | Pause owned work. |
-| `agy-persist cancel <goal-id> [--json]` | 1 | Cancel owned work. |
-| `agy-persist report <goal-id>` | 1 | Print a Markdown summary, waves and events. |
-| `agy-persist hook <session-start\|post-tool-use\|stop>` | 1 | Handle a plugin lifecycle event. |
-| `agy-persist mcp [--db ...]` | 0 | Serve JSON-RPC over stdio. |
-| `agy-persist version` | 0 | Print version and build information. |
+| `agy-persistent run [flags]` | 0 | Create and run a supervised goal. |
+| `agy-persistent resume <goal-id> [flags]` | 1 | Recover paused, crashed, blocked or limited supervised work. |
+| `agy-persistent status [goal-id] [--cwd ...] [--json]` | 0–1 | Inspect a goal or look up the latest one. |
+| `agy-persistent list [--limit N] [--json]` | 0 | List recent goals. |
+| `agy-persistent pause <goal-id> [--json]` | 1 | Pause owned work. |
+| `agy-persistent cancel <goal-id> [--json]` | 1 | Cancel owned work. |
+| `agy-persistent report <goal-id>` | 1 | Print a Markdown summary, waves and events. |
+| `agy-persistent hook <session-start\|post-tool-use\|stop>` | 1 | Handle a plugin lifecycle event. |
+| `agy-persistent mcp [--db ...]` | 0 | Serve JSON-RPC over stdio. |
+| `agy-persistent version` | 0 | Print version and build information. |
 
 ### `run` flags
 
@@ -157,12 +165,12 @@ Positional arity is strict. Flags may follow a goal ID, e.g. `agy-persist status
 
 ## Build and verify from source
 
-From a checkout of [github.com/amidrent/agy-persist](https://github.com/amidrent/agy-persist) with Go 1.26+ and `agy` installed:
+From a checkout of [github.com/amidrent/agy-persistent](https://github.com/amidrent/agy-persistent) with Go 1.26+ and `agy` installed:
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -o bin/agy-persist ./cmd/agy-persist
+CGO_ENABLED=0 go build -trimpath -o bin/agy-persistent ./cmd/agy-persistent
 export PATH="$PWD/bin:$PATH"
-agy-persist version
+agy-persistent version
 agy plugin validate ./plugin --strict --json
 # Optional after putting the binary on your persistent PATH:
 # agy plugin install ./plugin

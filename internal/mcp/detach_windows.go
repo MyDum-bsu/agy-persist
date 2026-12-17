@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"syscall"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 	"golang.org/x/sys/windows"
 )
 

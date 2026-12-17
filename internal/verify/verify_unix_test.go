@@ -243,11 +243,12 @@ func TestVerifierAndGitEnvironmentAndGitByteLimit(t *testing.T) {
 	if out, err := exec.Command(realGit, "-C", cwd, "init").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	t.Setenv("AGY_PERSIST_TOKEN", "control-canary")
+	t.Setenv("AGY_PERSISTENT_TOKEN", "control-canary")
+	t.Setenv("AGY_PERSIST_TOKEN", "legacy-canary")
 	t.Setenv("OpenAI_custom", "provider-canary")
 	t.Setenv("FOO_PRIVATE_KEY", "key-canary")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	guard := `test -z "${AGY_PERSIST_TOKEN+x}${OpenAI_custom+x}${FOO_PRIVATE_KEY+x}" || exit 78`
+	guard := `test -z "${AGY_PERSISTENT_TOKEN+x}${AGY_PERSIST_TOKEN+x}${OpenAI_custom+x}${FOO_PRIVATE_KEY+x}" || exit 78`
 	script := "#!/bin/sh\n" + guard + "\nexec " + realGit + " \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -256,7 +257,7 @@ func TestVerifierAndGitEnvironmentAndGitByteLimit(t *testing.T) {
 	if !res.Passed || !res.PreFPComplete || !res.PostFPComplete {
 		t.Fatalf("verifier or git inherited a control credential: %+v", res)
 	}
-	if os.Getenv("AGY_PERSIST_TOKEN") != "control-canary" {
+	if os.Getenv("AGY_PERSISTENT_TOKEN") != "control-canary" || os.Getenv("AGY_PERSIST_TOKEN") != "legacy-canary" {
 		t.Fatal("host environment mutated")
 	}
 	script = "#!/bin/sh\n" + guard + "\ncase \"$3\" in diff) exec head -c 4194305 /dev/zero;; esac\nexec " + realGit + " \"$@\"\n"

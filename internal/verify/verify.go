@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 const (

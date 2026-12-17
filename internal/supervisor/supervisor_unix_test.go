@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func writeFakeAgy(t *testing.T, scriptBody string) string {
@@ -38,12 +38,12 @@ func TestMultiWaveRecoveryAndExactTokenAggregation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
-# Verify trusted env vars are injected and NO .agy-persist/active.json exists in cwd.
-[ -n "${AGY_PERSIST_GOAL_ID:-}" ]
-[ -n "${AGY_PERSIST_TOKEN:-}" ]
-[ -n "${AGY_PERSIST_GEN:-}" ]
-[ ! -e ".agy-persist/active.json" ]
+wave="${AGY_PERSISTENT_WAVE:-1}"
+# Verify trusted env vars are injected and NO .agy-persistent/active.json exists in cwd.
+[ -n "${AGY_PERSISTENT_GOAL_ID:-}" ]
+[ -n "${AGY_PERSISTENT_TOKEN:-}" ]
+[ -n "${AGY_PERSISTENT_GEN:-}" ]
+[ ! -e ".agy-persistent/active.json" ]
 
 if [ "$wave" = "1" ]; then
   echo 'partial' > work.txt
@@ -108,9 +108,9 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-w2","status":
 	if !waves[1].VerifyPassed || waves[1].ConversationID != "conv-w2" {
 		t.Fatalf("unexpected wave 2 metadata: %+v", waves[1])
 	}
-	// Zero .agy-persist files written to workspace!
-	if _, err := os.Stat(filepath.Join(cwd, ".agy-persist")); !os.IsNotExist(err) {
-		t.Fatalf("expected NO .agy-persist directory created inside workspace")
+	// Zero .agy-persistent files written to workspace!
+	if _, err := os.Stat(filepath.Join(cwd, ".agy-persistent")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .agy-persistent directory created inside workspace")
 	}
 }
 
@@ -120,7 +120,7 @@ func TestFailClosedOuterVerificationWithoutStopHook(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 if [ "$wave" = "1" ]; then
   echo 'broken' > status.txt
   printf '%s\n' '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"I am done!","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}'
@@ -166,7 +166,7 @@ func TestUsageLimitedBackoffZeroTokensAndRecovery(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 if [ "$wave" = "1" ]; then
   printf '%s\n' '{"event":"result","result":{"conversation_id":"c-429","status":"ERROR","error":"HTTP 429 RESOURCE_EXHAUSTED: quota exceeded","num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}'
   exit 1
@@ -226,7 +226,7 @@ func TestP1ResumeTerminatesSurvivingOrphanChildGroupBeforeNextWave(t *testing.T)
 	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
 	fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 echo "wave-$wave" > artifact.txt
 printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-resumed","status":"SUCCESS","response":"recovered","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":500,"output_tokens":100,"cache_read_tokens":400,"total_tokens":600}}}'
 `)
@@ -384,7 +384,7 @@ func TestP1PauseAndCancelDuringQuotaBackoffNeverReactivate(t *testing.T) {
 
 			waveLog := filepath.Join(t.TempDir(), "waves.log")
 			fakeAgy := writeFakeAgy(t, fmt.Sprintf(`
-echo "wave-${AGY_PERSIST_WAVE}" >> %q
+echo "wave-${AGY_PERSISTENT_WAVE}" >> %q
 printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-429","status":"ERROR","error":"HTTP 429 RESOURCE_EXHAUSTED","num_turns":0}}'
 exit 1
 `, waveLog))
@@ -786,7 +786,7 @@ func TestR2CumulativeEffectiveTokenBudgetAcrossWavesAndMixedPartialSteps(t *test
 		// Two waves reporting 70 input tokens each and NO total_tokens. FL-5
 		// requires observed zero output (input alone now blocks on wave 1).
 		fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 if [ "$wave" = "1" ]; then
   printf '%s\n' '{"event":"result","result":{"conversation_id":"c-w1","status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL","usage":{"input_tokens":70,"output_tokens":0}}}'
   exit 0
@@ -1294,7 +1294,7 @@ func TestR4Group6ShortVerifyTimeoutDuringRegistrationNotBudgetLimited(t *testing
 		w1VerifyRan := filepath.Join(t.TempDir(), "w1_verify_ran.log")
 
 		fakeAgy := writeFakeAgy(t, `
-wave="${AGY_PERSIST_WAVE:-1}"
+wave="${AGY_PERSISTENT_WAVE:-1}"
 if [ "$wave" = "1" ]; then
   sleep 0.12
 fi
@@ -1542,7 +1542,7 @@ func TestGitSnapshotAndProgressStripControlAndProviderSecrets(t *testing.T) {
 	bin := t.TempDir()
 	git := `#!/bin/sh
 set -eu
-if env | grep -Ei '^(AGY_PERSIST_|OPENAI_|GEMINI_|GOOGLE_API_KEY=)' >/dev/null; then
+if env | grep -Ei '^(AGY_PERSISTENT_|AGY_PERSIST_|OPENAI_|GEMINI_|GOOGLE_API_KEY=)' >/dev/null; then
   echo capability-leaked
   exit 1
 fi
@@ -1552,7 +1552,7 @@ printf '?? visible\n?? API_KEY=outputCanary\n\033]7501;state=evil\007'
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for _, k := range []string{"AGY_PERSIST_TOKEN", "aGy_PeRsIsT_DB", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+	for _, k := range []string{"AGY_PERSISTENT_TOKEN", "aGy_PeRsIsTeNt_DB", "AGY_PERSIST_TOKEN", "aGy_PeRsIsT_DB", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} {
 		t.Setenv(k, "envCanary")
 	}
 	cwd := t.TempDir()
@@ -1581,7 +1581,7 @@ func TestSupervisorThreeWaveHandoffAndOrderedPlan(t *testing.T) {
 		t.Fatalf("git init: %s %v", out, err)
 	}
 	bin := writeFakeAgy(t, fmt.Sprintf(`
-wave="$AGY_PERSIST_WAVE"
+wave="$AGY_PERSISTENT_WAVE"
 printf '%%s' "$2" > %q/"$wave"
 echo "$wave" > work
 printf '%%s\n' '{"event":"init","init":{"model":"actual","cli_version":"1.5.30"}}'
@@ -1699,7 +1699,7 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'`, path))
 
 func TestSupervisorCleanLeaseCoversBackoffAndOuterWithoutDoubleCharge(t *testing.T) {
 	bin := writeFakeAgy(t, `
-if [ "$AGY_PERSIST_WAVE" = 1 ]; then
+if [ "$AGY_PERSISTENT_WAVE" = 1 ]; then
   echo '{"event":"result","result":{"status":"ERROR","error":"HTTP 429"}}'
   exit 1
 fi

@@ -19,7 +19,7 @@ import (
 func TestConcurrentWindowsJobsSameGoalID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	t.Setenv("AGY_PERSIST_GOAL_ID", "same")
+	t.Setenv("AGY_PERSISTENT_GOAL_ID", "same")
 	type run struct {
 		cwd     string
 		started chan ProcIdentity
@@ -45,7 +45,7 @@ func TestConcurrentWindowsJobsSameGoalID(t *testing.T) {
 			}})
 		}()
 	}
-	valid := regexp.MustCompile(`^Local\\agy-persist-job-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	valid := regexp.MustCompile(`^Local\\agy-persistent-job-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	for i, r := range runs {
 		select {
 		case id := <-r.started:

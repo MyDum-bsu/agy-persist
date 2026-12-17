@@ -1,15 +1,15 @@
 #!/usr/bin/env sh
 set -eu
 
-# agy-persist one-line installer for Linux and macOS (no Go required).
+# agy-persistent one-line installer for Linux and macOS (no Go required).
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
-#   AGY_PERSIST_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persist/main/install.sh | sh
-#   ./install.sh [--from-source] [--version v0.2.0] [--bin-dir ~/.local/bin]
+#   curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persistent/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/amidrent/agy-persistent/main/install.sh | AGY_PERSISTENT_VERSION=v0.3.0 sh
+#   ./install.sh [--from-source] [--version v0.3.0] [--bin-dir ~/.local/bin]
 
-REPO="amidrent/agy-persist"
-VERSION="${AGY_PERSIST_VERSION:-}"
-BIN_DIR="${AGY_PERSIST_BIN_DIR:-$HOME/.local/bin}"
+REPO="amidrent/agy-persistent"
+VERSION="${AGY_PERSISTENT_VERSION:-${AGY_PERSIST_VERSION:-}}"
+BIN_DIR="${AGY_PERSISTENT_BIN_DIR:-${AGY_PERSIST_BIN_DIR:-$HOME/.local/bin}}"
 FROM_SOURCE=0
 
 while [ "$#" -gt 0 ]; do
@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --version)
       if [ "$#" -lt 2 ]; then
-        echo "error: --version requires a value (e.g. v0.2.0)" >&2
+        echo "error: --version requires a value (e.g. v0.3.0)" >&2
         exit 1
       fi
       VERSION="$2"
@@ -36,7 +36,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Install agy-persist binary and native Antigravity plugin (Linux & macOS).
+Install agy-persistent binary and native Antigravity plugin (Linux & macOS).
 
 Options:
   --version <tag>   Install a specific release tag (default: latest release)
@@ -44,8 +44,9 @@ Options:
   --from-source     Build locally from Go source instead of downloading release binaries
 
 Environment variables:
-  AGY_PERSIST_VERSION   Release tag override (e.g. v0.2.0)
-  AGY_PERSIST_BIN_DIR   Binary install directory override
+  AGY_PERSISTENT_VERSION   Release tag override (e.g. v0.3.0)
+  AGY_PERSISTENT_BIN_DIR   Binary install directory override
+  AGY_PERSIST_VERSION and AGY_PERSIST_BIN_DIR are legacy fallbacks.
 EOF
       exit 0
       ;;
@@ -122,18 +123,25 @@ verify_checksum() {
     echo "  actual:   $actual" >&2
     return 1
   fi
-  echo "[agy-persist] verified SHA-256 for $artifact_name"
+  echo "[agy-persistent] verified SHA-256 for $artifact_name"
 }
 
-install_binary() {
-  src_bin="$1"
+install_binary() (
   mkdir -p "$BIN_DIR"
-  tmp_target="${BIN_DIR}/.agy-persist.tmp.$$"
-  cp "$src_bin" "$tmp_target"
-  chmod 0755 "$tmp_target"
-  mv -f "$tmp_target" "${BIN_DIR}/agy-persist"
-  echo "[agy-persist] installed binary to ${BIN_DIR}/agy-persist"
-}
+  if [ -d "${BIN_DIR}/agy-persistent" ] || [ -d "${BIN_DIR}/agy-persist" ]; then
+    echo "error: binary or compatibility alias points to a directory in ${BIN_DIR}" >&2
+    exit 1
+  fi
+  # Stage both entries on the destination filesystem for atomic replacement.
+  stage="$(mktemp -d "${BIN_DIR}/.agy-persistent.XXXXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  cp "$1" "${stage}/agy-persistent"
+  chmod 0755 "${stage}/agy-persistent"
+  ln -s agy-persistent "${stage}/agy-persist"
+  mv -f "${stage}/agy-persistent" "${BIN_DIR}/agy-persistent"
+  mv -f "${stage}/agy-persist" "${BIN_DIR}/agy-persist"
+  echo "[agy-persistent] installed binary to ${BIN_DIR}/agy-persistent"
+)
 
 install_plugin_dir() {
   plugin_dir="$1"
@@ -142,21 +150,29 @@ install_plugin_dir() {
     exit 1
   fi
 
-  if command -v agy >/dev/null 2>&1; then
-    echo "[agy-persist] installing Antigravity plugin via 'agy plugin install'..."
-    if agy plugin install "$plugin_dir"; then
-      echo "[agy-persist] plugin installed via agy CLI"
-      return 0
-    fi
-    echo "[agy-persist] warning: 'agy plugin install' returned non-zero; falling back to direct copy" >&2
+  # Retire old hooks and MCP registration before either installation path.
+  plugins_dir="${HOME:?HOME is required}/.gemini/config/plugins"
+  legacy_dir="${plugins_dir}/agy-persist"
+  if [ -d "$legacy_dir" ] || [ -L "$legacy_dir" ]; then
+    echo "[agy-persistent] removing legacy plugin ${legacy_dir}"
+    rm -rf "$legacy_dir"
   fi
 
-  fallback_dir="${HOME}/.gemini/config/plugins/agy-persist"
-  mkdir -p "$(dirname "$fallback_dir")"
+  if command -v agy >/dev/null 2>&1; then
+    echo "[agy-persistent] installing Antigravity plugin via 'agy plugin install'..."
+    if agy plugin install "$plugin_dir"; then
+      echo "[agy-persistent] plugin installed via agy CLI"
+      return 0
+    fi
+    echo "[agy-persistent] warning: 'agy plugin install' returned non-zero; falling back to direct copy" >&2
+  fi
+
+  fallback_dir="${plugins_dir}/agy-persistent"
+  mkdir -p "$plugins_dir"
   rm -rf "$fallback_dir"
   cp -R "$plugin_dir" "$fallback_dir"
-  echo "[agy-persist] copied plugin bundle to ${fallback_dir}"
-  echo "[agy-persist] note: once 'agy' is on PATH, you can verify with: agy plugin validate \"${fallback_dir}\" --strict --json"
+  echo "[agy-persistent] copied plugin bundle to ${fallback_dir}"
+  echo "[agy-persistent] note: once 'agy' is on PATH, you can verify with: agy plugin validate \"${fallback_dir}\" --strict --json"
 }
 
 build_from_source() {
@@ -167,16 +183,16 @@ build_from_source() {
   fi
 
   src_dir=""
-  if [ -z "$VERSION" ] && [ -f "./go.mod" ] && [ -f "./cmd/agy-persist/main.go" ] && [ -f "./plugin/plugin.json" ]; then
+  if [ -z "$VERSION" ] && [ -f "./go.mod" ] && [ -f "./cmd/agy-persistent/main.go" ] && [ -f "./plugin/plugin.json" ]; then
     src_dir="$(pwd)"
-    echo "[agy-persist] building from local checkout: ${src_dir}"
+    echo "[agy-persistent] building from local checkout: ${src_dir}"
   else
     if ! command -v git >/dev/null 2>&1; then
       echo "error: git is required to clone ${REPO} for --from-source build" >&2
       exit 1
     fi
     src_dir="${tmp_dir}/src"
-    echo "[agy-persist] cloning https://github.com/${REPO}.git..."
+    echo "[agy-persistent] cloning https://github.com/${REPO}.git..."
     if [ -n "$VERSION" ]; then
       git clone --depth 1 --branch "$VERSION" "https://github.com/${REPO}.git" "$src_dir"
     else
@@ -184,10 +200,10 @@ build_from_source() {
     fi
   fi
 
-  built_bin="${tmp_dir}/agy-persist"
+  built_bin="${tmp_dir}/agy-persistent"
   (
     cd "$src_dir"
-    CGO_ENABLED=0 go build -trimpath -o "$built_bin" ./cmd/agy-persist
+    CGO_ENABLED=0 go build -trimpath -o "$built_bin" ./cmd/agy-persistent
   )
   install_binary "$built_bin"
   install_plugin_dir "${src_dir}/plugin"
@@ -195,8 +211,8 @@ build_from_source() {
 
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
-BIN_ASSET="agy-persist-${OS}-${ARCH}"
-PLUGIN_ASSET="agy-persist-plugin.tar.gz"
+BIN_ASSET="agy-persistent-${OS}-${ARCH}"
+PLUGIN_ASSET="agy-persistent-plugin.tar.gz"
 CHECKSUMS_ASSET="checksums.txt"
 
 TMP_DIR="$(mktemp -d)"
@@ -213,7 +229,7 @@ else
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
   fi
 
-  echo "[agy-persist] downloading ${BIN_ASSET} and ${PLUGIN_ASSET} from ${BASE_URL}..."
+  echo "[agy-persistent] downloading ${BIN_ASSET} and ${PLUGIN_ASSET} from ${BASE_URL}..."
   if download_file "${BASE_URL}/${CHECKSUMS_ASSET}" "${TMP_DIR}/${CHECKSUMS_ASSET}" \
     && download_file "${BASE_URL}/${BIN_ASSET}" "${TMP_DIR}/${BIN_ASSET}" \
     && download_file "${BASE_URL}/${PLUGIN_ASSET}" "${TMP_DIR}/${PLUGIN_ASSET}"; then
@@ -241,16 +257,16 @@ else
 fi
 
 echo ""
-"${BIN_DIR}/agy-persist" version
+"${BIN_DIR}/agy-persistent" version
 
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
     echo ""
-    echo "[agy-persist] PATH hint: ${BIN_DIR} is not currently on your PATH."
+    echo "[agy-persistent] PATH hint: ${BIN_DIR} is not currently on your PATH."
     echo "Add it to your shell profile (~/.bashrc, ~/.zshrc, or ~/.profile):"
     echo "  export PATH=\"${BIN_DIR}:\$PATH\""
     ;;
 esac
 
-echo "[agy-persist] installation complete! Restart Antigravity or start a new session to use the native MCP tools."
+echo "[agy-persistent] installation complete! Restart Antigravity or start a new session to use the native MCP tools."

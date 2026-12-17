@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 const (
@@ -117,7 +117,7 @@ func makeSpillRoom(root *os.Root, size int64) error {
 }
 
 // WritePrivateSpill never derives a path component from a tool name or payload.
-// The caller explicitly gates raw mode on AGY_PERSIST_SPILL_RAW=1. All content
+// The caller explicitly gates raw mode on AGY_PERSISTENT_SPILL_RAW=1. All content
 // and pruning I/O happens through a pinned, identity-checked os.Root.
 func WritePrivateSpill(stateDir, customDir, activeWorkspaceCwd, filenameHint string, content []byte, raw bool) (string, error) {
 	if err := validateStatePath(stateDir); err != nil {

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
 )
 
 const (

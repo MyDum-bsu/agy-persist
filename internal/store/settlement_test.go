@@ -96,7 +96,7 @@ func TestSettlementRegistrationRevocationAndJobIdentity(t *testing.T) {
 	s, g, state := newTestChat(t)
 	ctx := context.Background()
 	first := reserve(t, s, delivery(g, 15, "none")).Record
-	proc := ProcessIdentity{PID: 400, StartTicks: "ticks", JobName: `Local\agy-persist-job-` + newUUIDv4()}
+	proc := ProcessIdentity{PID: 400, StartTicks: "ticks", JobName: `Local\agy-persistent-job-` + newUUIDv4()}
 	if err := s.CheckVerifyCurrent(ctx, first); err != nil {
 		t.Fatal(err)
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 // ErrWorkspaceLocked indicates another active supervisor already holds the exclusive workspace lock.
-var ErrWorkspaceLocked = errors.New("workspace is locked by another active agy-persist supervisor")
+var ErrWorkspaceLocked = errors.New("workspace is locked by another active agy-persistent supervisor")
 
 // WorkspaceLock holds an OS-level exclusive lock for a normalized workspace path.
 type WorkspaceLock struct {

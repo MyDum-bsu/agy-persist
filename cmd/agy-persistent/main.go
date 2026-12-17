@@ -16,12 +16,12 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/mcp"
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
-	"agy-persist/internal/supervisor"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/mcp"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/supervisor"
+	"agy-persistent/internal/verify"
 )
 
 var (
@@ -86,10 +86,10 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return cmdMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		if len(args) != 1 {
-			fmt.Fprintln(stderr, "usage: agy-persist version")
+			fmt.Fprintln(stderr, "usage: agy-persistent version")
 			return 1
 		}
-		fmt.Fprintf(stdout, "agy-persist %s (%s, %s %s/%s)\n", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "agy-persistent %s (%s, %s %s/%s)\n", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "help", "--help", "-h":
 		printUsage(stdout)
@@ -102,10 +102,10 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `agy-persist — Two-layer persistent execution harness for Antigravity
+	fmt.Fprintln(w, `agy-persistent — Two-layer persistent execution harness for Antigravity
 
 Usage:
-  agy-persist <command> [flags]
+  agy-persistent <command> [flags]
 
 Commands:
   run       Start a new persistent goal and execute the supervisor wave loop
@@ -633,7 +633,7 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 1
 	}
 	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) || !admission.valid(fs) || (reconcileMode != "" && reconcileMode != store.ModeSupervised) {
-		fmt.Fprintln(stderr, "usage: agy-persist resume <goal-id> [--reconcile-mode=supervised] [flags]")
+		fmt.Fprintln(stderr, "usage: agy-persistent resume <goal-id> [--reconcile-mode=supervised] [flags]")
 		return 1
 	}
 	goalID := fs.Arg(0)
@@ -721,7 +721,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if fs.NArg() > 1 || fs.NArg() == 1 && !isValidGoalID(fs.Arg(0)) {
-		fmt.Fprintln(stderr, "usage: agy-persist status [goal-id] [flags]")
+		fmt.Fprintln(stderr, "usage: agy-persistent status [goal-id] [flags]")
 		return 1
 	}
 	goalID := ""
@@ -819,7 +819,7 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: agy-persist list [flags]")
+		fmt.Fprintln(stderr, "usage: agy-persistent list [flags]")
 		return 1
 	}
 	resolvedDB, err := store.ResolveDBPath(dbPath)
@@ -886,7 +886,7 @@ func cmdStop(ctx context.Context, command string, args []string, stdout, stderr 
 		return 1
 	}
 	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) {
-		fmt.Fprintf(stderr, "usage: agy-persist %s <goal-id> [--db ...]\n", command)
+		fmt.Fprintf(stderr, "usage: agy-persistent %s <goal-id> [--db ...]\n", command)
 		return 1
 	}
 	st, _, err := openExistingValidatedCLIStore(*dbPath, fs.Arg(0), "", true, false)
@@ -924,7 +924,7 @@ func cmdReport(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) {
-		fmt.Fprintln(stderr, "usage: agy-persist report <goal-id> [--db ...]")
+		fmt.Fprintln(stderr, "usage: agy-persistent report <goal-id> [--db ...]")
 		return 1
 	}
 	goalID := fs.Arg(0)
@@ -956,7 +956,7 @@ func writeMarkdownReport(w io.Writer, g mcp.SafeGoalDTO, history mcp.History) {
 	if g.Name != "" {
 		title = fmt.Sprintf("%s (%s)", g.Name, g.ID)
 	}
-	fmt.Fprintf(w, "# `agy-persist` Telemetry Report: %s\n\n", title)
+	fmt.Fprintf(w, "# `agy-persistent` Telemetry Report: %s\n\n", title)
 	fmt.Fprintln(w, "## Summary")
 	fmt.Fprintln(w, "| Metric | Value |")
 	fmt.Fprintln(w, "| :--- | :--- |")
@@ -1025,7 +1025,7 @@ func writeMarkdownReport(w io.Writer, g mcp.SafeGoalDTO, history mcp.History) {
 
 func cmdHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) != 1 {
-		fmt.Fprintln(stderr, "usage: agy-persist hook <session-start|post-tool-use|stop>")
+		fmt.Fprintln(stderr, "usage: agy-persistent hook <session-start|post-tool-use|stop>")
 		_, _ = io.WriteString(stdout, "{}\n")
 		return 1
 	}
@@ -1048,7 +1048,7 @@ func cmdMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	}
 
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: agy-persist mcp [--db ...]")
+		fmt.Fprintln(stderr, "usage: agy-persistent mcp [--db ...]")
 		return 1
 	}
 	srv := mcp.NewServer(version, stderr)

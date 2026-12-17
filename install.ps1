@@ -1,7 +1,7 @@
-# agy-persist one-line installer for Windows PowerShell 5.1+ / pwsh (no Go required).
+# agy-persistent one-line installer for Windows PowerShell 5.1+ / pwsh (no Go required).
 # Usage:
-#   irm https://raw.githubusercontent.com/amidrent/agy-persist/main/install.ps1 | iex
-#   .\install.ps1 [-Version v0.2.0] [-BinDir "$env:LOCALAPPDATA\agy-persist\bin"] [-FromSource]
+#   irm https://raw.githubusercontent.com/amidrent/agy-persistent/main/install.ps1 | iex
+#   .\install.ps1 [-Version v0.3.0] [-BinDir "$env:LOCALAPPDATA\agy-persistent\bin"] [-FromSource]
 
 [CmdletBinding()]
 param(
@@ -17,22 +17,28 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$Repo = "amidrent/agy-persist"
-if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($env:AGY_PERSIST_VERSION)) {
-    $Version = $env:AGY_PERSIST_VERSION.Trim()
+$Repo = "amidrent/agy-persistent"
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_PERSISTENT_VERSION)) {
+        $Version = $env:AGY_PERSISTENT_VERSION.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_PERSIST_VERSION)) {
+        $Version = $env:AGY_PERSIST_VERSION.Trim()
+    }
 }
 if ([string]::IsNullOrWhiteSpace($BinDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:AGY_PERSIST_BIN_DIR)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_PERSISTENT_BIN_DIR)) {
+        $BinDir = $env:AGY_PERSISTENT_BIN_DIR.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGY_PERSIST_BIN_DIR)) {
         $BinDir = $env:AGY_PERSIST_BIN_DIR.Trim()
     } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $BinDir = Join-Path $env:LOCALAPPDATA "agy-persist\bin"
+        $BinDir = Join-Path $env:LOCALAPPDATA "agy-persistent\bin"
     } else {
-        $BinDir = Join-Path $env:USERPROFILE "AppData\Local\agy-persist\bin"
+        $BinDir = Join-Path $env:USERPROFILE "AppData\Local\agy-persistent\bin"
     }
 }
 
-$BinAsset = "agy-persist-windows-amd64.exe"
-$PluginAsset = "agy-persist-plugin.zip"
+$BinAsset = "agy-persistent-windows-amd64.exe"
+$PluginAsset = "agy-persistent-plugin.zip"
 $ChecksumsAsset = "checksums.txt"
 
 function Verify-Sha256 {
@@ -61,7 +67,7 @@ function Verify-Sha256 {
     if ($actual -ne $expected) {
         throw "SHA-256 mismatch for '$AssetName'! Expected: $expected, Actual: $actual"
     }
-    Write-Host "[agy-persist] verified SHA-256 for $AssetName"
+    Write-Host "[agy-persistent] verified SHA-256 for $AssetName"
 }
 
 function Add-ToUserPathIdempotent {
@@ -80,9 +86,10 @@ function Add-ToUserPathIdempotent {
         }
     }
     if (-not $alreadyPresent) {
-        $newPath = if ($entries.Count -gt 0) { ($entries -join ';') + ';' + $normDir } else { $normDir }
+        # Put the compatibility copy ahead of any v0.2 installation on the User PATH.
+        $newPath = if ($entries.Count -gt 0) { $normDir + ';' + ($entries -join ';') } else { $normDir }
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-        Write-Host "[agy-persist] added '$normDir' to User PATH"
+        Write-Host "[agy-persistent] added '$normDir' to User PATH"
     }
     $sessionEntries = ($env:Path -split ';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     $inSession = $false
@@ -97,6 +104,29 @@ function Add-ToUserPathIdempotent {
     }
 }
 
+function Install-Binary {
+    param([string]$Source)
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    $targetExe = Join-Path $BinDir "agy-persistent.exe"
+    $aliasExe = Join-Path $BinDir "agy-persist.exe"
+    Copy-Item -Force -LiteralPath $Source -Destination $targetExe
+    Copy-Item -Force -LiteralPath $targetExe -Destination $aliasExe
+    Write-Host "[agy-persistent] installed binary to $targetExe"
+    Add-ToUserPathIdempotent -Dir $BinDir
+}
+
+function Remove-PluginDirectory {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+    Write-Host "[agy-persistent] removing previous plugin $Dir"
+    if ((Get-Item -Force -LiteralPath $Dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        # Do not recurse into a junction or directory symlink on PowerShell 5.1.
+        [IO.Directory]::Delete($Dir)
+    } else {
+        Remove-Item -LiteralPath $Dir -Recurse -Force
+    }
+}
+
 function Install-PluginBundle {
     param([string]$PluginDir)
     $manifest = Join-Path $PluginDir "plugin.json"
@@ -104,26 +134,27 @@ function Install-PluginBundle {
         throw "plugin.json not found in '$PluginDir'"
     }
 
+    # Remove the old registration before the CLI or fallback can add new hooks.
+    $parentDir = Join-Path $env:USERPROFILE ".gemini\config\plugins"
+    Remove-PluginDirectory -Dir (Join-Path $parentDir "agy-persist")
+
     $agyCmd = Get-Command agy -ErrorAction SilentlyContinue
     if ($null -ne $agyCmd) {
-        Write-Host "[agy-persist] installing Antigravity plugin via 'agy plugin install'..."
+        Write-Host "[agy-persistent] installing Antigravity plugin via 'agy plugin install'..."
         & $agyCmd.Source plugin install $PluginDir
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "[agy-persist] plugin installed via agy CLI"
+            Write-Host "[agy-persistent] plugin installed via agy CLI"
             return
         }
         Write-Warning "'agy plugin install' exited with code $LASTEXITCODE; falling back to direct copy"
     }
 
-    $fallbackDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-persist"
-    $parentDir = Split-Path -Path $fallbackDir -Parent
+    $fallbackDir = Join-Path $parentDir "agy-persistent"
     New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
-    if (Test-Path -Path $fallbackDir) {
-        Remove-Item -Recurse -Force -Path $fallbackDir
-    }
+    Remove-PluginDirectory -Dir $fallbackDir
     Copy-Item -Recurse -Force -Path $PluginDir -Destination $fallbackDir
-    Write-Host "[agy-persist] copied plugin bundle to $fallbackDir"
-    Write-Host "[agy-persist] note: once 'agy' is on PATH, validate with: agy plugin validate `"$fallbackDir`" --strict --json"
+    Write-Host "[agy-persistent] copied plugin bundle to $fallbackDir"
+    Write-Host "[agy-persistent] note: once 'agy' is on PATH, validate with: agy plugin validate `"$fallbackDir`" --strict --json"
 }
 
 function Install-FromSource {
@@ -134,16 +165,16 @@ function Install-FromSource {
     }
 
     $srcDir = ""
-    if ([string]::IsNullOrWhiteSpace($Version) -and (Test-Path -Path ".\go.mod" -PathType Leaf) -and (Test-Path -Path ".\cmd\agy-persist\main.go" -PathType Leaf) -and (Test-Path -Path ".\plugin\plugin.json" -PathType Leaf)) {
+    if ([string]::IsNullOrWhiteSpace($Version) -and (Test-Path -Path ".\go.mod" -PathType Leaf) -and (Test-Path -Path ".\cmd\agy-persistent\main.go" -PathType Leaf) -and (Test-Path -Path ".\plugin\plugin.json" -PathType Leaf)) {
         $srcDir = (Get-Location).Path
-        Write-Host "[agy-persist] building from local checkout: $srcDir"
+        Write-Host "[agy-persistent] building from local checkout: $srcDir"
     } else {
         $gitCmd = Get-Command git -ErrorAction SilentlyContinue
         if ($null -eq $gitCmd) {
             throw "git is required to clone $Repo for -FromSource build."
         }
         $srcDir = Join-Path $TempDir "src"
-        Write-Host "[agy-persist] cloning https://github.com/$Repo.git..."
+        Write-Host "[agy-persistent] cloning https://github.com/$Repo.git..."
         if (-not [string]::IsNullOrWhiteSpace($Version)) {
             & $gitCmd.Source clone --depth 1 --branch $Version "https://github.com/$Repo.git" $srcDir
         } else {
@@ -154,13 +185,13 @@ function Install-FromSource {
         }
     }
 
-    $builtExe = Join-Path $TempDir "agy-persist.exe"
+    $builtExe = Join-Path $TempDir "agy-persistent.exe"
     Push-Location $srcDir
     try {
         $prevCgo = $env:CGO_ENABLED
         $env:CGO_ENABLED = "0"
         try {
-            & $goCmd.Source build -trimpath -o $builtExe ./cmd/agy-persist
+            & $goCmd.Source build -trimpath -o $builtExe ./cmd/agy-persistent
             if ($LASTEXITCODE -ne 0) {
                 throw "go build failed with exit code $LASTEXITCODE"
             }
@@ -171,15 +202,11 @@ function Install-FromSource {
         Pop-Location
     }
 
-    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    $targetExe = Join-Path $BinDir "agy-persist.exe"
-    Copy-Item -Force -Path $builtExe -Destination $targetExe
-    Write-Host "[agy-persist] installed binary to $targetExe"
-    Add-ToUserPathIdempotent -Dir $BinDir
+    Install-Binary -Source $builtExe
     Install-PluginBundle -PluginDir (Join-Path $srcDir "plugin")
 }
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-persist-install-" + [System.Guid]::NewGuid().ToString("N"))
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-persistent-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
@@ -197,7 +224,7 @@ try {
         $pluginZipPath = Join-Path $TempDir $PluginAsset
 
         try {
-            Write-Host "[agy-persist] downloading $BinAsset and $PluginAsset from $BaseUrl..."
+            Write-Host "[agy-persistent] downloading $BinAsset and $PluginAsset from $BaseUrl..."
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$ChecksumsAsset" -OutFile $checksumsPath
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$BinAsset" -OutFile $binPath
             Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$PluginAsset" -OutFile $pluginZipPath
@@ -208,11 +235,7 @@ try {
         Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $BinAsset -FilePath $binPath
         Verify-Sha256 -ChecksumsPath $checksumsPath -AssetName $PluginAsset -FilePath $pluginZipPath
 
-        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-        $targetExe = Join-Path $BinDir "agy-persist.exe"
-        Copy-Item -Force -Path $binPath -Destination $targetExe
-        Write-Host "[agy-persist] installed binary to $targetExe"
-        Add-ToUserPathIdempotent -Dir $BinDir
+        Install-Binary -Source $binPath
 
         $extractDir = Join-Path $TempDir "plugin-extract"
         Expand-Archive -Path $pluginZipPath -DestinationPath $extractDir -Force
@@ -226,10 +249,10 @@ try {
         }
     }
 
-    $FinalExe = Join-Path $BinDir "agy-persist.exe"
+    $FinalExe = Join-Path $BinDir "agy-persistent.exe"
     Write-Host ""
     & $FinalExe version
-    Write-Host "[agy-persist] installation complete! Open a new terminal/Antigravity session to use the native MCP tools."
+    Write-Host "[agy-persistent] installation complete! Open a new terminal/Antigravity session to use the native MCP tools."
 } finally {
     if (Test-Path -Path $TempDir) {
         Remove-Item -Recurse -Force -Path $TempDir -ErrorAction SilentlyContinue

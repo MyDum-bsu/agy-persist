@@ -13,17 +13,21 @@ import (
 	"strings"
 	"time"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/verify"
 )
 
 const (
-	EnvGoalID = "AGY_PERSIST_GOAL_ID"
-	EnvWave   = "AGY_PERSIST_WAVE"
-	EnvGen    = "AGY_PERSIST_GEN"
-	EnvToken  = "AGY_PERSIST_TOKEN"
-	EnvDBPath = "AGY_PERSIST_DB"
+	EnvGoalID   = "AGY_PERSISTENT_GOAL_ID"
+	EnvWave     = "AGY_PERSISTENT_WAVE"
+	EnvGen      = "AGY_PERSISTENT_GEN"
+	EnvToken    = "AGY_PERSISTENT_TOKEN"
+	EnvDBPath   = store.EnvDBPath
+	EnvSpillRaw = "AGY_PERSISTENT_SPILL_RAW"
+
+	// A legacy wave blocks nesting but cannot authenticate a v0.3 hook.
+	LegacyEnvGoalID = "AGY_PERSIST_GOAL_ID"
 
 	maxHookStdinBytes = 64 << 20
 	hostEnvelope      = 165 * time.Second // Leave 15s under the host's 180s Stop timeout.
@@ -143,10 +147,7 @@ func checkEnvAuth() (envAuth, bool) {
 	if err != nil || runGen <= 0 {
 		return envAuth{}, false
 	}
-	dbPath := strings.TrimSpace(os.Getenv(EnvDBPath))
-	if dbPath == "" {
-		dbPath, err = store.DefaultDBPath()
-	}
+	dbPath, err := store.DefaultDBPath()
 	if err != nil || !filepath.IsAbs(dbPath) {
 		return envAuth{}, false
 	}
@@ -166,7 +167,7 @@ func readHookInput(ctx context.Context, r io.Reader, dst any) *hookSource {
 		return nil
 	}
 	src := &hookSource{stateDir: stateDir}
-	if strings.TrimSpace(os.Getenv(EnvGoalID)) != "" {
+	if os.Getenv(EnvGoalID) != "" || os.Getenv(LegacyEnvGoalID) != "" {
 		var ok bool
 		if src.env, ok = checkEnvAuth(); !ok {
 			return nil
@@ -779,7 +780,7 @@ func (hc *authenticatedHookCtx) verifyStop(ctx context.Context, ref store.StopEx
 
 func buildStopContinueReason(g *store.Goal, res verify.Result, streak, contNum int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[agy-persist Stop gate: verification failed | continuation %d/%d", contNum, g.MaxContinuationsPerWave)
+	fmt.Fprintf(&b, "[agy-persistent Stop gate: verification failed | continuation %d/%d", contNum, g.MaxContinuationsPerWave)
 	if res.PostFPComplete {
 		fmt.Fprintf(&b, " | no-progress streak %d/%d]\n", streak, g.MaxNoProgress)
 	} else {

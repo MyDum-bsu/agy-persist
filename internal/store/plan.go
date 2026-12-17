@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/verify"
 )
 
 // GatePlan returns a detached copy of the executable contract, not a display DTO.

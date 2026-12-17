@@ -12,16 +12,16 @@ import (
 	"strings"
 	"testing"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/mcp"
-	"agy-persist/internal/store"
-	"agy-persist/internal/supervisor"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/mcp"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/supervisor"
 )
 
 // TestHelperHookProcess lets integration tests invoke the real CLI hook commands
 // as a subprocess from a fake `agy` script without relying on a prebuilt binary.
 func TestHelperHookProcess(t *testing.T) {
-	if os.Getenv("AGY_PERSIST_TEST_HELPER") != "1" && os.Getenv("MCP_CLI_TEST_HELPER") != "1" {
+	if os.Getenv("AGY_PERSISTENT_TEST_HELPER") != "1" && os.Getenv("MCP_CLI_TEST_HELPER") != "1" {
 		return
 	}
 	var hookArgs []string
@@ -38,6 +38,8 @@ func TestHelperHookProcess(t *testing.T) {
 func clearTestEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv(hooks.LegacyEnvGoalID, "")
+	t.Setenv("AGY_PERSIST_DB", "")
 	t.Setenv(hooks.EnvGoalID, "")
 	t.Setenv(hooks.EnvDBPath, "")
 	t.Setenv(hooks.EnvWave, "")
@@ -236,7 +238,7 @@ func TestCLICrossPlatformCoreCommands(t *testing.T) {
 	if code := runCLI(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("version failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "agy-persist 0.3.0") {
+	if !strings.Contains(out.String(), "agy-persistent 0.3.0") {
 		t.Fatalf("unexpected version output: %s", out.String())
 	}
 
@@ -293,7 +295,7 @@ func TestCLICrossPlatformCoreCommands(t *testing.T) {
 	if code := runCLI(context.Background(), []string{"report", g.ID, "--db", dbPath}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("report failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "# `agy-persist` Telemetry Report:") {
+	if !strings.Contains(out.String(), "# `agy-persistent` Telemetry Report:") {
 		t.Fatalf("unexpected report output: %s", out.String())
 	}
 
@@ -350,13 +352,14 @@ func TestCLICrossPlatformCoreCommands(t *testing.T) {
 }
 
 func TestListStatusFromHomeDirAllowedWhileGoalCwdStillConfined(t *testing.T) {
-	// Simulate default ledger under $HOME/.local/state/agy-persist/ledger.db while shell cwd IS $HOME.
+	// Simulate default ledger under $HOME/.local/state/agy-persistent/ledger.db while shell cwd IS $HOME.
 	fakeHome := t.TempDir()
 	xdgState := filepath.Join(fakeHome, ".local", "state")
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("LOCALAPPDATA", xdgState)
 	t.Setenv("XDG_STATE_HOME", xdgState)
+	t.Setenv("AGY_PERSIST_DB", "")
 	t.Setenv(hooks.EnvGoalID, "")
 	t.Setenv(hooks.EnvDBPath, "")
 	t.Setenv(hooks.EnvWave, "")
@@ -500,7 +503,7 @@ func TestListStatusFromHomeDirAllowedWhileGoalCwdStillConfined(t *testing.T) {
 	}
 	// 4c. DB path containing '..' MUST BE REJECTED!
 	sep := string(filepath.Separator)
-	dotDotDB := filepath.Join(xdgState, "agy-persist") + sep + ".." + sep + "agy-persist" + sep + "ledger.db"
+	dotDotDB := filepath.Join(xdgState, "agy-persistent") + sep + ".." + sep + "agy-persistent" + sep + "ledger.db"
 	out.Reset()
 	errBuf.Reset()
 	if code := runCLI(context.Background(), []string{
@@ -551,6 +554,7 @@ func TestV02R2CLIReadOnlyInspectionKeepsZeroByteDBUntouched(t *testing.T) {
 	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("LOCALAPPDATA", stateRoot)
 	t.Setenv("XDG_STATE_HOME", stateRoot)
+	t.Setenv("AGY_PERSIST_DB", "")
 	t.Setenv(hooks.EnvGoalID, "")
 	t.Setenv(hooks.EnvDBPath, "")
 

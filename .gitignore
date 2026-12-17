@@ -1,6 +1,10 @@
 bin/
+bin/agy-persistent
+bin/agy-persistent.exe
+bin/agy-persist
+bin/agy-persist.exe
 *.db
 *.db-wal
 *.db-shm
-.agy-persist/
+.agy-persistent/
 coverage.out

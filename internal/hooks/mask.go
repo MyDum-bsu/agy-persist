@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
 )
 
 const (
@@ -45,8 +45,11 @@ func HandlePostToolUse(ctx context.Context, r io.Reader, w io.Writer) error {
 	if dir := hc.store.StateDir(); dir != hc.stateDir {
 		customSpillDir = filepath.Join(dir, "tool-logs")
 	}
-	raw := os.Getenv("AGY_PERSIST_SPILL_RAW") == "1"
-	logPath, err := store.WritePrivateSpill(hc.stateDir, customSpillDir, g.Cwd, in.ToolCall.Name, []byte(result), raw)
+	raw := os.Getenv(EnvSpillRaw)
+	if raw == "" {
+		raw = os.Getenv("AGY_PERSIST_SPILL_RAW")
+	}
+	logPath, err := store.WritePrivateSpill(hc.stateDir, customSpillDir, g.Cwd, in.ToolCall.Name, []byte(result), raw == "1")
 	if err != nil {
 		logPath = ""
 	}
@@ -69,7 +72,7 @@ func maskToolOutput(result string, maskBytes int, logPath string) string {
 
 func boundedPreview(text string, limit int, path string) string {
 	const unavailable = "log unavailable"
-	marker := "\n... [agy-persist masked; full log: " + path + "] ...\n"
+	marker := "\n... [agy-persistent masked; full log: " + path + "] ...\n"
 	if path == "" {
 		marker = "\n" + unavailable + "\n"
 		if len(marker) >= limit && limit >= len(unavailable) {

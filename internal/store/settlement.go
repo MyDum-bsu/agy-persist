@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"time"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 // DeterministicDeliveryKey uses an unambiguous tuple, not concatenation. The

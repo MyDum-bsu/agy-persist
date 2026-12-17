@@ -11,17 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/safety"
-	"agy-persist/internal/store"
-	"agy-persist/internal/supervisor"
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/safety"
+	"agy-persistent/internal/store"
+	"agy-persistent/internal/supervisor"
+	"agy-persistent/internal/verify"
 )
 
 const (
@@ -34,7 +33,7 @@ var supportedProtocolVersions = map[string]bool{
 	"2025-03-26": true,
 }
 
-// Server implements a zero-dependency JSON-RPC 2.0 stdio MCP server for agy-persist.
+// Server implements a zero-dependency JSON-RPC 2.0 stdio MCP server for agy-persistent.
 type Server struct {
 	Version        string
 	SelfBin        string   // Optional override for os.Executable() (used by tests).
@@ -65,11 +64,15 @@ func (s *Server) getenv(key string) string {
 	return os.Getenv(key)
 }
 
+func (s *Server) inSupervisedWave() bool {
+	return s.getenv(hooks.EnvGoalID) != "" || s.getenv(hooks.LegacyEnvGoalID) != ""
+}
+
 func (s *Server) logf(format string, args ...any) {
 	if s.Logger == nil {
 		return
 	}
-	_, _ = fmt.Fprintln(s.Logger, "[agy-persist mcp]", safety.SanitizeText(fmt.Sprintf(format, args...)))
+	_, _ = fmt.Fprintln(s.Logger, "[agy-persistent mcp]", safety.SanitizeText(fmt.Sprintf(format, args...)))
 }
 
 type rpcRequest struct {
@@ -352,10 +355,10 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 					},
 				},
 				"serverInfo": map[string]any{
-					"name":    "agy-persist",
+					"name":    "agy-persistent",
 					"version": ver,
 				},
-				"instructions": "Use persist_arm (passing your current Conversation ID) to enable in-session persistent mode directly inside the live Antigravity chat with mechanical verification gates, observation masking, and auto-disarm on verified completion (and persist_disarm to stop it). Use persist_start to launch detached multi-wave persistent goals across fresh context windows, persist_status/persist_list to inspect live telemetry, persist_resume to recover paused/blocked/crashed goals, and persist_pause/persist_cancel to stop active runs. Never call persist_arm, persist_start, or persist_resume inside an active agy-persist wave.",
+				"instructions": "Use persist_arm (passing your current Conversation ID) to enable in-session persistent mode directly inside the live Antigravity chat with mechanical verification gates, observation masking, and auto-disarm on verified completion (and persist_disarm to stop it). Use persist_start to launch detached multi-wave persistent goals across fresh context windows, persist_status/persist_list to inspect live telemetry, persist_resume to recover paused/blocked/crashed goals, and persist_pause/persist_cancel to stop active runs. Never call persist_arm, persist_start, or persist_resume inside an active agy-persistent wave.",
 			},
 		}, !isNotification
 
@@ -428,7 +431,7 @@ func toolDefinitions() []toolDefinition {
 	tools := []toolDefinition{
 		{
 			Name:        "persist_arm",
-			Description: "Arm in-session persistent mode directly on the current live Antigravity chat (conversation_id). Enforces Stop-hook mechanical verification (verify and/or deliverables), 3-turn no-progress circuit breaking, and PostToolUse observation masking without leaving the interactive chat, and auto-disarms + commits complete when verification passes. Fails closed if called inside an active agy-persist wave.",
+			Description: "Arm in-session persistent mode directly on the current live Antigravity chat (conversation_id). Enforces Stop-hook mechanical verification (verify and/or deliverables), 3-turn no-progress circuit breaking, and PostToolUse observation masking without leaving the interactive chat, and auto-disarms + commits complete when verification passes. Fails closed if called inside an active agy-persistent wave.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -509,7 +512,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "persist_start",
-			Description: "Start a detached agy-persist supervisor goal with mechanical verification (--verify and/or deliverables). Fails closed if called inside an active agy-persist wave. Defaults to yolo=false.",
+			Description: "Start a detached agy-persistent supervisor goal with mechanical verification (--verify and/or deliverables). Fails closed if called inside an active agy-persistent wave. Defaults to yolo=false.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -634,7 +637,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "persist_resume",
-			Description: "Launch a detached agy-persist resume supervisor for a paused, crashed, usage_limited, budget_limited, or blocked goal. Blocked inside an active agy-persist wave.",
+			Description: "Launch a detached agy-persistent resume supervisor for a paused, crashed, usage_limited, budget_limited, or blocked goal. Blocked inside an active agy-persistent wave.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -937,16 +940,7 @@ func sanitizeLogComponent(id string) string {
 }
 
 func cleanDetachedEnv() []string {
-	base := os.Environ()
-	out := make([]string, 0, len(base))
-	for _, kv := range base {
-		key, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(key, "AGY_PERSIST_") || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToUpper(key), "AGY_PERSIST_")) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
+	return safety.StripControlEnv(os.Environ())
 }
 
 type armToolArgs struct {
@@ -967,8 +961,8 @@ type armToolArgs struct {
 
 func (s *Server) toolArm(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	// CRITICAL anti-recursion guardrail: never arm in-session mode inside an active supervised wave!
-	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
-		return nil, errors.New("cannot arm an in-session agy-persist goal from inside an active agy-persist wave")
+	if s.inSupervisedWave() {
+		return nil, errors.New("cannot arm an in-session agy-persistent goal from inside an active agy-persistent wave")
 	}
 
 	var args armToolArgs
@@ -1261,8 +1255,8 @@ type startToolArgs struct {
 
 func (s *Server) toolStart(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	// CRITICAL anti-recursion guardrail: never launch nested persistent goals from inside an active wave!
-	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
-		return nil, errors.New("cannot start a nested agy-persist goal from inside an active agy-persist wave")
+	if s.inSupervisedWave() {
+		return nil, errors.New("cannot start a nested agy-persistent goal from inside an active agy-persistent wave")
 	}
 
 	var args startToolArgs
@@ -1487,8 +1481,8 @@ func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
 
 func (s *Server) toolResume(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	// CRITICAL anti-recursion guardrail: never resume persistent goals from inside an active wave!
-	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
-		return nil, errors.New("cannot resume an agy-persist goal from inside an active agy-persist wave")
+	if s.inSupervisedWave() {
+		return nil, errors.New("cannot resume an agy-persistent goal from inside an active agy-persistent wave")
 	}
 
 	var args struct {

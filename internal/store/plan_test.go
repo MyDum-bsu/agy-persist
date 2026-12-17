@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/verify"
 )
 
 func TestGoalOrderedPlanAndNoCommandJSON(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 const successLine = `{"event":"result","result":{"status":"SUCCESS"}}` + "\n"

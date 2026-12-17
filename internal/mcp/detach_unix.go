@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"syscall"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func configureDetached(cmd *exec.Cmd) {

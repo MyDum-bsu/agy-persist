@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/hooks"
-	"agy-persist/internal/store"
+	"agy-persistent/internal/hooks"
+	"agy-persistent/internal/store"
 )
 
-// TestHelperDetachedSupervisor acts as a cross-platform stand-in for `agy-persist run|resume`
+// TestHelperDetachedSupervisor acts as a cross-platform stand-in for `agy-persistent run|resume`
 // when launched detached by persist_start / persist_resume during unit tests (works on Linux,
 // macOS, and Windows without relying on POSIX shell scripts).
 func TestHelperDetachedSupervisor(t *testing.T) {
@@ -498,7 +498,7 @@ func TestInitializeFramingAndToolsList(t *testing.T) {
 		t.Fatalf("expected negotiated protocolVersion 2025-03-26, got %v", r2["protocolVersion"])
 	}
 	info := r2["serverInfo"].(map[string]any)
-	if info["name"] != "agy-persist" || info["version"] != "0.2.0" {
+	if info["name"] != "agy-persistent" || info["version"] != "0.2.0" {
 		t.Fatalf("unexpected serverInfo: %+v", info)
 	}
 
@@ -540,12 +540,25 @@ func TestInitializeFramingAndToolsList(t *testing.T) {
 	}
 }
 
+func TestLegacyGoalBlocksAllNestedLaunches(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AGY_PERSISTENT_GOAL_ID", "")
+	t.Setenv("AGY_PERSIST_GOAL_ID", "legacy-wave")
+	srv := NewServer("", nil)
+	for _, tool := range []string{"persist_arm", "persist_start", "persist_resume"} {
+		res, failed := callToolJSON(t, srv, tool, map[string]any{})
+		if !failed || !strings.Contains(fmt.Sprint(res["error"]), "active agy-persistent wave") {
+			t.Errorf("%s must reject legacy nesting before argument validation: %v", tool, res)
+		}
+	}
+}
+
 func TestPersistStartValidationAndAntiRecursion(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cwd := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "state", "ledger.db")
 
-	// 1. Anti-recursion guardrail MUST block persist_start and persist_resume when AGY_PERSIST_GOAL_ID is set!
+	// 1. Anti-recursion guardrail MUST block persist_start and persist_resume when AGY_PERSISTENT_GOAL_ID is set!
 	nestedSrv := NewServer("0.2.0", nil)
 	nestedSrv.Getenv = func(k string) string {
 		if k == hooks.EnvGoalID {
@@ -560,7 +573,7 @@ func TestPersistStartValidationAndAntiRecursion(t *testing.T) {
 		"verify": "exit 0",
 		"db":     dbPath,
 	})
-	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "cannot start a nested agy-persist goal") {
+	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "cannot start a nested agy-persistent goal") {
 		t.Fatalf("expected anti-recursion error from persist_start, got isErr=%v res=%+v", isErr, res)
 	}
 
@@ -568,7 +581,7 @@ func TestPersistStartValidationAndAntiRecursion(t *testing.T) {
 		"goal_id": "g-other",
 		"db":      dbPath,
 	})
-	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "active agy-persist wave") {
+	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "active agy-persistent wave") {
 		t.Fatalf("expected anti-recursion error from persist_resume, got isErr=%v res=%+v", isErr, res)
 	}
 
@@ -856,7 +869,7 @@ func TestPersistArmDisarmInSessionLifecycle(t *testing.T) {
 		t.Fatalf("unarmed fast path MUST NOT create/open SQLite ledger")
 	}
 
-	// 2. Anti-recursion guardrail MUST block persist_arm when AGY_PERSIST_GOAL_ID is set!
+	// 2. Anti-recursion guardrail MUST block persist_arm when AGY_PERSISTENT_GOAL_ID is set!
 	nestedSrv := NewServer("0.2.0", nil)
 	nestedSrv.Getenv = func(k string) string {
 		if k == hooks.EnvGoalID {
@@ -871,7 +884,7 @@ func TestPersistArmDisarmInSessionLifecycle(t *testing.T) {
 		"verify":          platformPassCmd(),
 		"db":              dbPath,
 	})
-	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "active agy-persist wave") {
+	if !isErr || !strings.Contains(fmt.Sprint(res["error"]), "active agy-persistent wave") {
 		t.Fatalf("expected anti-recursion error from persist_arm, got isErr=%v res=%+v", isErr, res)
 	}
 

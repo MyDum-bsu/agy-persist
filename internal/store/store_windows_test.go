@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"agy-persist/internal/verify"
+	"agy-persistent/internal/verify"
 	"golang.org/x/sys/windows"
 )
 

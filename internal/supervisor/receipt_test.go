@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"agy-persist/internal/store"
+	"agy-persistent/internal/store"
 )
 
 func TestImmutableWaveReceiptPreservesObservations(t *testing.T) {

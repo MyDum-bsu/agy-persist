@@ -17,7 +17,7 @@ import (
 	"time"
 	"unsafe"
 
-	"agy-persist/internal/safety"
+	"agy-persistent/internal/safety"
 )
 
 func configureDetachedGroup(cmd *exec.Cmd) {
