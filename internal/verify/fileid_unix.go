@@ -13,12 +13,15 @@ type fileID struct {
 	ino uint64
 }
 
-func rootedFileID(_ *os.Root, _ string, info os.FileInfo) (fileID, bool) {
+// A concurrent replacement with a FIFO must not block the rooted open.
+const rootedReadFlags = os.O_RDONLY | syscall.O_NONBLOCK
+
+func rootedFileID(_ *os.File, info os.FileInfo) (fileID, error) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st == nil {
-		return fileID{}, false
+		return fileID{}, errors.New("directory identity unavailable")
 	}
-	return fileID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+	return fileID{dev: uint64(st.Dev), ino: uint64(st.Ino)}, nil
 }
 
 func isSymlinkLoopError(err error) bool {

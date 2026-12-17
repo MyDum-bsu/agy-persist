@@ -6,8 +6,6 @@ import (
 	"errors"
 	"os"
 	"syscall"
-
-	"golang.org/x/sys/windows"
 )
 
 type fileID struct {
@@ -16,27 +14,17 @@ type fileID struct {
 	idxLow    uint32
 }
 
-func rootedFileID(root *os.Root, rel string, _ os.FileInfo) (fileID, bool) {
-	if root == nil {
-		return fileID{}, false
-	}
-	f, err := root.Open(rel)
-	if err != nil {
-		return fileID{}, false
-	}
-	defer f.Close()
+const rootedReadFlags = os.O_RDONLY
 
-	var bhfi windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &bhfi); err != nil {
-		return fileID{}, false
+func rootedFileID(f *os.File, _ os.FileInfo) (fileID, error) {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return fileID{}, err
 	}
-	return fileID{
-		volSerial: bhfi.VolumeSerialNumber,
-		idxHigh:   bhfi.FileIndexHigh,
-		idxLow:    bhfi.FileIndexLow,
-	}, true
+	return fileID{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
 }
 
 func isSymlinkLoopError(err error) bool {
-	return errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME) || errors.Is(err, syscall.ELOOP)
+	const errorCantResolveFilename syscall.Errno = 1921
+	return errors.Is(err, errorCantResolveFilename) || errors.Is(err, syscall.ELOOP)
 }

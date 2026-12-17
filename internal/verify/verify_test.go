@@ -2,6 +2,9 @@ package verify
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +26,294 @@ func testDeleteFileCmd(name string) string {
 		return "del /f /q " + name
 	}
 	return "rm -f " + name
+}
+
+func TestGatePlanValidationAndDigest(t *testing.T) {
+	for _, plan := range []GatePlan{
+		{}, {VerifyCmds: []string{"ok", " \t"}}, {VerifyCmds: []string{""}, Deliverables: []string{"out"}},
+		{VerifyCmds: []string{"ok"}, Deliverables: []string{"../out"}}, {Deliverables: []string{`a\..\out`}},
+	} {
+		if err := plan.Validate(); err == nil {
+			t.Fatalf("invalid gate accepted: %+v", plan)
+		}
+	}
+	plan := GatePlan{Deliverables: []string{"out"}}
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(`{"verify_cmds":[],"deliverables":["out"]}`)))
+	if plan.Validate() != nil || plan.ContractDigest() != want {
+		t.Fatalf("deliverables-only contract: %s, want %s", plan.ContractDigest(), want)
+	}
+	plan.VerifyCmds = []string{"first", "second"}
+	one := plan.ContractDigest()
+	plan.VerifyCmds[0], plan.VerifyCmds[1] = plan.VerifyCmds[1], plan.VerifyCmds[0]
+	if one == plan.ContractDigest() || plan.ContractDigest() == want {
+		t.Fatal("contract digest lost command order")
+	}
+}
+
+func TestVerifyMissingDeliverable(t *testing.T) {
+	res := Run(context.Background(), Options{Cwd: t.TempDir(), VerifyCmd: testTrueCmd(), Deliverables: []string{"missing.txt"}})
+	if res.Passed || res.ArtifactReport.Passed || len(res.MissingDeliverables) != 1 || res.MissingDeliverables[0] != "missing.txt" || res.FailedCmdIndex != -1 || res.ExitCode == 0 {
+		t.Fatalf("missing deliverable must fail verification after a successful command: %+v", res)
+	}
+}
+
+func TestOrderedVerifyStopsOnFirstFailure(t *testing.T) {
+	fail := "exit 17"
+	if runtime.GOOS == "windows" {
+		fail = "exit /b 17"
+	}
+	for _, index := range []int{0, 1} {
+		cwd := t.TempDir()
+		cmds := []string{fail, "echo should-not-run > late.marker"}
+		if index == 1 {
+			cmds = append([]string{"echo first"}, cmds...)
+		}
+		res := Run(context.Background(), Options{Cwd: cwd, VerifyCmds: cmds})
+		if res.Passed || res.FailedCmdIndex != index || res.ExitCode != 17 || len(res.CommandOutputs) != index+1 {
+			t.Fatalf("first failing command must stop ordered verification: %+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(cwd, "late.marker")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("first failing command must stop ordered verification: late marker, err=%v", err)
+		}
+	}
+}
+
+func TestPlanOrderHooksAndFinalArtifact(t *testing.T) {
+	cwd := t.TempDir()
+	var events []string
+	var deadline time.Time
+	record := func(ctx context.Context, name string, index int) {
+		d, ok := ctx.Deadline()
+		if !ok || !deadline.IsZero() && !d.Equal(deadline) {
+			t.Fatalf("per-command deadline reset: %s vs %s", d, deadline)
+		}
+		deadline = d
+		events = append(events, fmt.Sprintf("%s%d", name, index))
+	}
+	locked := false
+	plan := GatePlan{VerifyCmds: []string{"echo built > out", "echo again >> out"}, Deliverables: []string{"out"}}
+	res := RunPlan(context.Background(), PlanOptions{Cwd: cwd, Plan: plan, Hooks: GateHooks{
+		BeforeCommandStart: func(ctx context.Context, i int) error { record(ctx, "before", i); return nil },
+		OnProcessStart: func(ctx context.Context, i int, proc ProcIdentity) error {
+			if locked || proc.PID <= 1 || proc.StartTicks == "" {
+				t.Fatalf("invalid registration %+v", proc)
+			}
+			if ticks, err := processStartTicks(proc.PID); err != nil || ticks != proc.StartTicks {
+				t.Fatalf("process identity mismatch: %s, %v", ticks, err)
+			}
+			record(ctx, "start", i)
+			return nil
+		},
+		AcquireGateLock: func(ctx context.Context) (func(), error) {
+			if locked {
+				t.Fatal("gate already held")
+			}
+			locked = true
+			events = append(events, "lock")
+			return func() { locked = false; events = append(events, "unlock") }, nil
+		},
+		ConfirmRelease: func(ctx context.Context, i int) error {
+			if !locked {
+				t.Fatal("confirm outside gate")
+			}
+			record(ctx, "confirm", i)
+			return nil
+		},
+		OnCommandFinish: func(ctx context.Context, i int, cleanupErr error) error {
+			if locked || cleanupErr != nil {
+				t.Fatalf("finish before clean unlock: %v", cleanupErr)
+			}
+			record(ctx, "finish", i)
+			return nil
+		},
+	}})
+	want := "before0 start0 lock confirm0 unlock finish0 before1 start1 lock confirm1 unlock finish1"
+	if !res.Passed || res.FailedCmdIndex != -1 || !res.PreFPComplete || !res.PostFPComplete || res.PreWorkspaceFP == res.PostWorkspaceFP || strings.Join(events, " ") != want {
+		t.Fatalf("ordered gate protocol: events=%v, result=%+v", events, res)
+	}
+	content, err := os.ReadFile(filepath.Join(cwd, "out"))
+	if err != nil || !strings.Contains(string(content), "built") || !strings.Contains(string(content), "again") || res.ArtifactReport.ArtifactDigests["out"] != fmt.Sprintf("%x", sha256.Sum256(content)) {
+		t.Fatalf("artifact digest does not cover final bytes: %v %+v", err, res.ArtifactReport)
+	}
+	only := RunPlan(context.Background(), PlanOptions{Cwd: cwd, Plan: GatePlan{Deliverables: plan.Deliverables}})
+	if !only.Passed || only.ArtifactReport.ArtifactDigests["out"] != res.ArtifactReport.ArtifactDigests["out"] || len(only.CommandOutputs) != 0 {
+		t.Fatalf("deliverables-only gate failed: %+v", only)
+	}
+}
+
+func TestGateErrorsStopSubsequentCommands(t *testing.T) {
+	failure := errors.New("synthetic hook failure")
+	for _, tc := range []struct {
+		name  string
+		hooks GateHooks
+		ran   bool
+	}{
+		{"before", GateHooks{BeforeCommandStart: func(context.Context, int) error { return failure }}, false},
+		{"start", GateHooks{OnProcessStart: func(context.Context, int, ProcIdentity) error { return failure }}, false},
+		{"lock", GateHooks{AcquireGateLock: func(context.Context) (func(), error) { return nil, failure }}, false},
+		{"confirm", GateHooks{ConfirmRelease: func(context.Context, int) error { return failure }}, false},
+		{"finish", GateHooks{OnCommandFinish: func(context.Context, int, error) error { return failure }}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd := t.TempDir()
+			res := RunPlan(context.Background(), PlanOptions{Cwd: cwd, Plan: GatePlan{VerifyCmds: []string{"echo first > first", "echo second > second"}}, Hooks: tc.hooks})
+			if res.Passed || res.FailedCmdIndex != 0 || !errors.Is(errors.Join(res.RegisterErr, res.CleanupErr), failure) {
+				t.Fatalf("hook error ignored: %+v", res)
+			}
+			if _, err := os.Stat(filepath.Join(cwd, "first")); (err == nil) != tc.ran {
+				t.Fatalf("first command ran=%t, want %t", err == nil, tc.ran)
+			}
+			if _, err := os.Stat(filepath.Join(cwd, "second")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("ran after hook error: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeliverableDirGoodSiblingPlusEscapingLink(t *testing.T) {
+	cwd := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("not an artifact"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cwd, "out")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a-good"), []byte("valid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "z-escape")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	res := Run(context.Background(), Options{Cwd: cwd, VerifyCmd: testTrueCmd(), Deliverables: []string{"out"}})
+	if res.Passed || res.ArtifactReport.Passed || len(res.ArtifactReport.Issues) != 1 || res.ArtifactReport.Issues[0].Kind != "escape" {
+		t.Fatalf("escaping sibling after a good file must fail the artifact audit: %+v", res)
+	}
+}
+
+func TestArtifactEntryAndNonemptyBoundaries(t *testing.T) {
+	cwd := t.TempDir()
+	dir := filepath.Join(cwd, "out")
+	if err := os.MkdirAll(filepath.Join(dir, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 257; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-%03d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	empty := InspectDeliverables(ctx, cwd, []string{"out"})
+	if empty.Passed || len(empty.EmptyDeliverables) != 1 || empty.Entries != 259 {
+		t.Fatalf("zero-byte-only directory: %+v", empty)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nested", "value"), []byte("present"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := InspectDeliverables(ctx, cwd, []string{"out"})
+	if !good.Passed || good.Entries != 260 {
+		t.Fatalf("nonempty nested artifact: %+v", good)
+	}
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	w := newTreeReader(ctx, root, maxArtifactEntries)
+	w.entries = maxArtifactEntries - 257
+	if _, _, err := w.digest("out"); !errors.Is(err, errEntryLimit) {
+		t.Fatalf("artifact budget did not fail closed: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if report := InspectDeliverables(canceled, cwd, []string{"out"}); report.Passed || !errors.Is(report.Err, context.Canceled) {
+		t.Fatalf("canceled audit: %+v", report)
+	}
+}
+
+func TestFingerprintEntryLimitDoesNotFailArtifact(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "artifact"), []byte("valid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 19_999; i++ {
+		if err := os.WriteFile(filepath.Join(cwd, fmt.Sprintf("item-%05d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fp := ComputeFingerprint(context.Background(), cwd, []string{"artifact"}); !fp.Complete {
+		t.Fatalf("20,000 entries should still have a complete fingerprint: %+v", fp)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "one-too-many"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := RunPlan(context.Background(), PlanOptions{Cwd: cwd, Plan: GatePlan{Deliverables: []string{"artifact"}}})
+	if !res.Passed || !res.ArtifactReport.Passed || res.PreFPComplete || res.PostFPComplete || res.PreWorkspaceFP != "" || res.PostWorkspaceFP != "" {
+		t.Fatalf("20,001 entries must invalidate only the auxiliary fingerprint: %+v", res)
+	}
+}
+
+func TestFingerprintFileLimitAndNestedRepo(t *testing.T) {
+	cwd := t.TempDir()
+	ctx := context.Background()
+	large := filepath.Join(cwd, "large")
+	if err := os.WriteFile(large, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, maxFingerprintFileBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	fp := ComputeFingerprint(ctx, cwd, nil)
+	if fp.Complete || !errors.Is(fp.Err, errFileLimit) {
+		t.Fatalf("oversize file: %+v", fp)
+	}
+	if report := InspectDeliverables(ctx, cwd, []string{"large"}); !report.Passed {
+		t.Fatalf("fingerprint file cap leaked into audit: %+v", report)
+	}
+	if err := os.Truncate(large, 1); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", cwd, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Join(cwd, "nested", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".gitignore"), []byte("nested/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := RunPlan(ctx, PlanOptions{Cwd: cwd, Plan: GatePlan{Deliverables: []string{"large"}}})
+	if !res.Passed || !res.HasNestedRepo || res.PreFPComplete || res.PostFPComplete {
+		t.Fatalf("nested .git not detected: %+v", res)
+	}
+}
+
+func TestRunPlanLargeMultilineSecret(t *testing.T) {
+	cwd := t.TempDir()
+	data := "safe-before\nAPI_KEY=\"first-canary\n" + strings.Repeat("secret-canary\n", 82_000) + "last-canary\"\nsafe-after\n"
+	if len(data) <= maxCapturedBytes {
+		t.Fatal("fixture must exceed the capture ceiling")
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "output"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := "cat output; exit 3"
+	if runtime.GOOS == "windows" {
+		command = "type output & exit /b 3"
+	}
+	res := RunPlan(context.Background(), PlanOptions{Cwd: cwd, Plan: GatePlan{VerifyCmds: []string{command}}})
+	if res.Passed || res.ExitCode != 3 || len(res.CommandOutputs) != 1 {
+		t.Fatalf("unexpected command result: %s", res.Summary)
+	}
+	for _, s := range []string{res.Output, res.CommandOutputs[0], res.Tail, res.NormalizedTail} {
+		if strings.Contains(s, "canary") || !strings.Contains(s, "safe-after") || !strings.Contains(s, "safe-before") || !strings.Contains(s, "[REDACTED_TRUNCATED]") || len(s) > maxCapturedBytes {
+			t.Fatalf("unsafe or incomplete verifier output: %q", s[max(0, len(s)-120):])
+		}
+	}
 }
 
 func TestWorkspaceFingerprintGitAndNonGit(t *testing.T) {

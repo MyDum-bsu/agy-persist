@@ -1,36 +1,33 @@
+// Package verify executes ordered mechanical gates and audits their artifacts.
 package verify
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
-	"io"
-	"io/fs"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
+
+	"agy-persist/internal/safety"
 )
 
 const (
 	defaultTimeout   = 120 * time.Second
-	maxCapturedBytes = 1 << 20 // 1 MiB bounded capture
+	maxCapturedBytes = 1 << 20
 	maxTailLines     = 40
 	maxTailBytes     = 3072
 )
 
-// Options configures a mechanical verification check.
+// Options preserves the single-command API. Use RunPlan for per-command hooks.
 type Options struct {
 	Cwd            string
 	VerifyCmd      string
+	VerifyCmds     []string
 	Deliverables   []string
 	Timeout        time.Duration
 	WorkspaceFP    string // Optional precomputed fingerprint.
@@ -39,24 +36,33 @@ type Options struct {
 
 // Result captures the deterministic outcome of mechanical verification.
 type Result struct {
-	Passed              bool          `json:"passed"`
-	ExitCode            int           `json:"exit_code"`
-	TimedOut            bool          `json:"timed_out"`
-	MissingDeliverables []string      `json:"missing_deliverables,omitempty"`
-	EmptyDeliverables   []string      `json:"empty_deliverables,omitempty"`
-	Output              string        `json:"-"`
-	Tail                string        `json:"tail"`
-	NormalizedTail      string        `json:"normalized_tail"`
-	ErrorHash           string        `json:"error_hash"`
-	WorkspaceFP         string        `json:"workspace_fp"`
-	Summary             string        `json:"summary"`
-	Duration            time.Duration `json:"duration"`
-	Cached              bool          `json:"cached,omitempty"`
-	RegisterErr         error         `json:"-"`
-	CleanupErr          error         `json:"-"`
+	Passed              bool           `json:"passed"`
+	ExitCode            int            `json:"exit_code"`
+	TimedOut            bool           `json:"timed_out"`
+	FailedCmdIndex      int            `json:"failed_cmd_index"`
+	MissingDeliverables []string       `json:"missing_deliverables,omitempty"`
+	EmptyDeliverables   []string       `json:"empty_deliverables,omitempty"`
+	Output              string         `json:"-"`
+	CommandOutputs      []string       `json:"-"`
+	Tail                string         `json:"tail"`
+	NormalizedTail      string         `json:"normalized_tail"`
+	ErrorHash           string         `json:"error_hash"`
+	WorkspaceFP         string         `json:"workspace_fp"` // Legacy pre-command observation.
+	PreWorkspaceFP      string         `json:"pre_workspace_fp"`
+	PreFPComplete       bool           `json:"pre_fp_complete"`
+	PostWorkspaceFP     string         `json:"post_workspace_fp"`
+	PostFPComplete      bool           `json:"post_fp_complete"`
+	HasNestedRepo       bool           `json:"has_nested_repo"`
+	ArtifactReport      ArtifactReport `json:"artifact_report"`
+	Summary             string         `json:"summary"`
+	Duration            time.Duration  `json:"duration"`
+	Cached              bool           `json:"cached,omitempty"`
+	RegisterErr         error          `json:"-"`
+	CleanupErr          error          `json:"-"`
 }
 
-// ValidateDeliverables rejects empty/whitespace, absolute, NUL-containing, or lexically escaping paths.
+// ValidateDeliverables rejects absolute paths, parent traversal and malformed
+// names before any command is allowed to start.
 func ValidateDeliverables(deliverables []string) error {
 	for _, raw := range deliverables {
 		if strings.TrimSpace(raw) == "" {
@@ -65,18 +71,17 @@ func ValidateDeliverables(deliverables []string) error {
 		if raw != strings.TrimSpace(raw) {
 			return fmt.Errorf("deliverable path %q has leading or trailing whitespace", raw)
 		}
-		if strings.ContainsRune(raw, '\x00') {
-			return fmt.Errorf("deliverable path %q contains NUL byte", raw)
+		if strings.ContainsRune(raw, '\x00') || !utf8.ValidString(raw) {
+			return fmt.Errorf("deliverable path %q contains NUL or invalid UTF-8", raw)
 		}
-		if filepath.IsAbs(raw) || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) {
+		portable := strings.ReplaceAll(raw, `\`, "/")
+		if !filepath.IsLocal(raw) || strings.HasPrefix(portable, "/") || len(portable) >= 2 && portable[1] == ':' {
 			return fmt.Errorf("deliverable path %q must be relative to workspace", raw)
 		}
-		clean := filepath.Clean(raw)
-		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("deliverable path %q escapes workspace", raw)
+		if filepath.Clean(filepath.FromSlash(portable)) == "." {
+			return fmt.Errorf("deliverable path %q names the workspace", raw)
 		}
-		// Reject any embedded ".." segments even if normalized inside cwd.
-		for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+		for _, seg := range strings.Split(portable, "/") {
 			if seg == ".." {
 				return fmt.Errorf("deliverable path %q must not contain '..' segments", raw)
 			}
@@ -85,691 +90,79 @@ func ValidateDeliverables(deliverables []string) error {
 	return nil
 }
 
-// WorkspaceFingerprint computes a deterministic SHA-256 fingerprint of cwd.
-// In git repositories it hashes HEAD, NUL-separated git status, binary staged/unstaged diffs,
-// and full content SHA-256 of modified/untracked files.
-// Outside git repositories it walks all files deterministically and streams SHA-256 hashes.
-func WorkspaceFingerprint(cwd string) (string, error) {
-	return WorkspaceFingerprintWithDeliverablesContext(context.Background(), cwd, nil)
-}
-
-// WorkspaceFingerprintWithDeliverables computes WorkspaceFingerprint plus rooted metadata and
-// recursive content hashes of configured deliverables (catching changes to gitignored deliverable artifacts).
-func WorkspaceFingerprintWithDeliverables(cwd string, deliverables []string) (string, error) {
-	return WorkspaceFingerprintWithDeliverablesContext(context.Background(), cwd, deliverables)
-}
-
-// WorkspaceFingerprintWithDeliverablesContext computes WorkspaceFingerprintWithDeliverables
-// while honoring ctx cancellation and deadlines across git probes and directory walks.
-func WorkspaceFingerprintWithDeliverablesContext(ctx context.Context, cwd string, deliverables []string) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	absCwd, err := filepath.Abs(cwd)
-	if err != nil {
-		return "", fmt.Errorf("abs cwd: %w", err)
-	}
-	var baseFP string
-	gitRepo, err := isGitRepo(ctx, absCwd)
-	if err != nil {
-		return "", err
-	}
-	if gitRepo {
-		baseFP, err = gitFingerprint(ctx, absCwd)
-	} else {
-		baseFP, err = nonGitFingerprint(ctx, absCwd)
-	}
-	if err != nil {
-		return "", err
-	}
-
-	if len(deliverables) == 0 {
-		return baseFP, nil
-	}
-
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "==BASE==\n%s\n==DELIVERABLES==\n", baseFP)
-
-	sorted := make([]string, len(deliverables))
-	copy(sorted, deliverables)
-	sort.Strings(sorted)
-
-	root, err := os.OpenRoot(absCwd)
-	if err != nil {
-		return "", fmt.Errorf("open root for deliverable fingerprint: %w", err)
-	}
-	defer root.Close()
-
-	for _, rel := range sorted {
-		if err := hashRootedDeliverable(ctx, h, root, rel); err != nil {
-			return "", err
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func isGitRepo(parentCtx context.Context, cwd string) (bool, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--is-inside-work-tree")
-	configureDetachedGroup(cmd)
-	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.Output()
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
-			// Standard git exit code when not inside a git work tree.
-			return false, nil
-		}
-		if errors.Is(err, exec.ErrNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("git rev-parse --is-inside-work-tree: %w", err)
-	}
-	return strings.TrimSpace(string(out)) == "true", nil
-}
-
-func runGitQuiet(parentCtx context.Context, cwd string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-	defer cancel()
-	full := append([]string{"-C", cwd}, args...)
-	cmd := exec.CommandContext(ctx, "git", full...)
-	configureDetachedGroup(cmd)
-	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.Output()
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return out, err
-}
-
-type statusPath struct {
-	rel          string
-	allowMissing bool
-}
-
-// parsePorcelainZ parses `git status --porcelain=v1 -uall -z` NUL-separated output
-// without C-quoting corruption.
-func parsePorcelainZ(data []byte) []statusPath {
-	seen := make(map[string]statusPath)
-	i := 0
-	for i < len(data) {
-		end := bytes.IndexByte(data[i:], 0)
-		if end < 0 {
-			break
-		}
-		entry := data[i : i+end]
-		i += end + 1
-		if len(entry) < 4 {
-			continue
-		}
-		x := entry[0]
-		y := entry[1]
-		path1 := string(entry[3:])
-		allowDel := x == 'D' || y == 'D'
-		if path1 != "" {
-			prev, ok := seen[path1]
-			seen[path1] = statusPath{rel: path1, allowMissing: allowDel || (ok && prev.allowMissing)}
-		}
-		// Rename/Copy records emit an additional NUL-terminated original path.
-		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-			end2 := bytes.IndexByte(data[i:], 0)
-			if end2 < 0 {
-				break
-			}
-			path2 := string(data[i : i+end2])
-			i += end2 + 1
-			if path2 != "" {
-				seen[path2] = statusPath{rel: path2, allowMissing: true}
-			}
-		}
-	}
-	out := make([]statusPath, 0, len(seen))
-	for _, sp := range seen {
-		out = append(out, sp)
-	}
-	sort.Slice(out, func(a, b int) bool { return out[a].rel < out[b].rel })
-	return out
-}
-
-func gitFingerprint(ctx context.Context, cwd string) (string, error) {
-	h := sha256.New()
-	writeSection := func(name string, data []byte) {
-		_, _ = fmt.Fprintf(h, "==%s==\n", name)
-		_, _ = h.Write(data)
-		_, _ = h.Write([]byte("\n"))
-	}
-
-	head, headErr := runGitQuiet(ctx, cwd, "rev-parse", "--verify", "-q", "HEAD")
-	if headErr != nil {
-		var exitErr *exec.ExitError
-		if ctx.Err() == nil && errors.As(headErr, &exitErr) && exitErr.ExitCode() == 1 {
-			head = []byte("UNBORN")
-		} else {
-			return "", fmt.Errorf("git rev-parse HEAD: %w", headErr)
-		}
-	}
-	writeSection("HEAD", bytes.TrimSpace(head))
-
-	statusRaw, err := runGitQuiet(ctx, cwd, "status", "--porcelain=v1", "-uall", "-z")
-	if err != nil {
-		return "", fmt.Errorf("git status: %w", err)
-	}
-	writeSection("STATUS_Z", statusRaw)
-
-	diffUnstaged, err := runGitQuiet(ctx, cwd, "diff", "--binary")
-	if err != nil {
-		return "", fmt.Errorf("git diff --binary: %w", err)
-	}
-	writeSection("DIFF_BIN", diffUnstaged)
-
-	diffCached, err := runGitQuiet(ctx, cwd, "diff", "--cached", "--binary")
-	if err != nil {
-		return "", fmt.Errorf("git diff --cached --binary: %w", err)
-	}
-	writeSection("DIFF_CACHED_BIN", diffCached)
-
-	dirtyPaths := parsePorcelainZ(statusRaw)
-	_, _ = fmt.Fprintln(h, "==DIRTY_CONTENT==")
-	for _, sp := range dirtyPaths {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if err := hashFileEntry(h, cwd, sp.rel, sp.allowMissing); err != nil {
-			return "", fmt.Errorf("hash dirty path %q: %w", sp.rel, err)
-		}
-	}
-
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func nonGitFingerprint(ctx context.Context, cwd string) (string, error) {
-	var paths []string
-	err := filepath.WalkDir(cwd, func(path string, d fs.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(cwd, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		paths = append(paths, filepath.ToSlash(rel))
-		return nil
-	})
-	if err != nil {
-		return "", fmt.Errorf("walk non-git dir: %w", err)
-	}
-	sort.Strings(paths)
-
-	h := sha256.New()
-	_, _ = fmt.Fprintln(h, "==NONGIT==")
-	for _, rel := range paths {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if err := hashFileEntry(h, cwd, rel, false); err != nil {
-			return "", fmt.Errorf("hash non-git path %q: %w", rel, err)
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func hashFileEntry(h hash.Hash, cwd, rel string, allowMissing bool) error {
-	full := filepath.Join(cwd, filepath.FromSlash(rel))
-	info, err := os.Lstat(full)
-	if err != nil {
-		if os.IsNotExist(err) && allowMissing {
-			_, _ = fmt.Fprintf(h, "%s|MISSING\n", rel)
-			return nil
-		}
-		return err
-	}
-	_, _ = fmt.Fprintf(h, "%s|%s|%d\n", rel, info.Mode().String(), info.Size())
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(full)
-		if err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(h, "  symlink=%s\n", target)
-		return nil
-	}
-	if info.Mode().IsRegular() {
-		f, err := os.Open(full)
-		if err != nil {
-			return err
-		}
-		fh := sha256.New()
-		_, copyErr := io.Copy(fh, f)
-		closeErr := f.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		_, _ = fmt.Fprintf(h, "  sha256=%x\n", fh.Sum(nil))
-	}
-	return nil
-}
-
-func hashRootedRegularFile(h hash.Hash, root *os.Root, rel string) error {
-	f, err := root.Open(rel)
-	if err != nil {
-		return err
-	}
-	fh := sha256.New()
-	_, copyErr := io.Copy(fh, f)
-	closeErr := f.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	_, _ = fmt.Fprintf(h, "  sha256=%x\n", fh.Sum(nil))
-	return nil
-}
-
-func hashRootedDirRecursive(ctx context.Context, h hash.Hash, root *os.Root, dirRel string, visited map[fileID]string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Use Stat (rooted via os.OpenRoot) so internal directory symlinks resolve inside root and
-	// expose their target directory's OS file identity for deterministic cycle detection.
-	info, err := root.Stat(dirRel)
-	if err != nil {
-		return err
-	}
-	slashDir := filepath.ToSlash(dirRel)
-	if id, ok := rootedFileID(root, dirRel, info); ok {
-		if prev, seen := visited[id]; seen {
-			_, _ = fmt.Fprintf(h, "D_SEEN|%s|first=%s\n", slashDir, prev)
-			return nil
-		}
-		visited[id] = slashDir
-	}
-	_, _ = fmt.Fprintf(h, "D|%s|%s\n", slashDir, info.Mode().String())
-
-	f, err := root.Open(dirRel)
-	if err != nil {
-		return err
-	}
-	entries, readErr := f.ReadDir(-1)
-	_ = f.Close()
-	if readErr != nil {
-		return readErr
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
-	for _, e := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		childRel := filepath.Join(dirRel, e.Name())
-		cinfo, lerr := root.Lstat(childRel)
-		if lerr != nil {
-			return lerr
-		}
-		if cinfo.Mode()&os.ModeSymlink != 0 {
-			target, rerr := root.Readlink(childRel)
-			if rerr != nil {
-				return rerr
-			}
-			_, _ = fmt.Fprintf(h, "L|%s|%s\n", filepath.ToSlash(childRel), target)
-			sinfo, serr := root.Stat(childRel)
-			if serr != nil {
-				if errors.Is(serr, os.ErrNotExist) {
-					_, _ = fmt.Fprintln(h, "  dangling")
-					continue
-				}
-				if isSymlinkLoopError(serr) {
-					_, _ = fmt.Fprintln(h, "  symlink_loop")
-					continue
-				}
-				// Escaping symlink (outside root) or unreadable target: fail fingerprinting so
-				// callers disable cache reuse rather than hashing an incomplete tree.
-				return fmt.Errorf("rooted symlink %q rejected: %w", filepath.ToSlash(childRel), serr)
-			}
-			if sinfo.IsDir() {
-				if err := hashRootedDirRecursive(ctx, h, root, childRel, visited); err != nil {
-					return err
-				}
-				continue
-			}
-			if sinfo.Mode().IsRegular() {
-				_, _ = fmt.Fprintf(h, "  target|%s|%d\n", sinfo.Mode().String(), sinfo.Size())
-				if err := hashRootedRegularFile(h, root, childRel); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if cinfo.IsDir() {
-			if err := hashRootedDirRecursive(ctx, h, root, childRel, visited); err != nil {
-				return err
-			}
-			continue
-		}
-		_, _ = fmt.Fprintf(h, "F|%s|%s|%d\n", filepath.ToSlash(childRel), cinfo.Mode().String(), cinfo.Size())
-		if cinfo.Mode().IsRegular() {
-			if err := hashRootedRegularFile(h, root, childRel); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func hashRootedDeliverable(ctx context.Context, h hash.Hash, root *os.Root, rel string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := ValidateDeliverables([]string{rel}); err != nil {
-		_, _ = fmt.Fprintf(h, "%s|INVALID|%s\n", rel, err.Error())
-		return nil
-	}
-	cleanRel := filepath.Clean(rel)
-	if linfo, lerr := root.Lstat(cleanRel); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-		if target, rerr := root.Readlink(cleanRel); rerr == nil {
-			_, _ = fmt.Fprintf(h, "L|%s|%s\n", filepath.ToSlash(cleanRel), target)
-		}
-	}
-	info, err := root.Stat(cleanRel)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			_, _ = fmt.Fprintf(h, "%s|MISSING\n", filepath.ToSlash(cleanRel))
-			return nil
-		}
-		return fmt.Errorf("stat rooted deliverable %q: %w", filepath.ToSlash(cleanRel), err)
-	}
-	if info.IsDir() {
-		return hashRootedDirRecursive(ctx, h, root, cleanRel, make(map[fileID]string))
-	}
-	_, _ = fmt.Fprintf(h, "%s|%s|%d\n", filepath.ToSlash(cleanRel), info.Mode().String(), info.Size())
-	if info.Mode().IsRegular() {
-		return hashRootedRegularFile(h, root, cleanRel)
-	}
-	return nil
-}
-
-// CheckDeliverables checks via os.OpenRoot(cwd) that every required deliverable path stays strictly
-// inside cwd, exists, and is non-empty. Empty/whitespace, absolute, ../, and escaping symlink paths
-// are rejected with an error.
-func CheckDeliverables(cwd string, deliverables []string) (missing []string, empty []string, err error) {
-	if err := ValidateDeliverables(deliverables); err != nil {
-		return nil, nil, err
-	}
-	if len(deliverables) == 0 {
-		return nil, nil, nil
-	}
-	root, err := os.OpenRoot(cwd)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open workspace root %q: %w", cwd, err)
-	}
-	defer root.Close()
-
-	for _, d := range deliverables {
-		info, statErr := root.Stat(d)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				missing = append(missing, d)
-				continue
-			}
-			return nil, nil, fmt.Errorf("deliverable %q rejected: %w", d, statErr)
-		}
-		if info.IsDir() {
-			f, openErr := root.Open(d)
-			if openErr != nil {
-				return nil, nil, fmt.Errorf("open deliverable dir %q: %w", d, openErr)
-			}
-			entries, readErr := f.ReadDir(1)
-			_ = f.Close()
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return nil, nil, fmt.Errorf("readdir deliverable %q: %w", d, readErr)
-			}
-			if len(entries) == 0 {
-				empty = append(empty, d)
-			}
-		} else if info.Size() == 0 {
-			empty = append(empty, d)
-		}
-	}
-	sort.Strings(missing)
-	sort.Strings(empty)
-	return missing, empty, nil
-}
-
-// Run executes opts.VerifyCmd and then checks post-command deliverables via os.OpenRoot,
-// enforcing ONE single deadline covering workspace fingerprinting, verify_cmd, and deliverable checks.
-// Fails closed if neither a verification command nor deliverables are configured.
+// Run adapts legacy callbacks without weakening the gated launch protocol.
 func Run(ctx context.Context, opts Options) Result {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	start := time.Now()
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = defaultTimeout
-	}
-
-	hasVerifyCmd := strings.TrimSpace(opts.VerifyCmd) != ""
-	hasDeliverables := len(opts.Deliverables) > 0
-	if !hasVerifyCmd && !hasDeliverables {
-		res := Result{
-			Passed:   false,
-			ExitCode: 1,
-			Output:   "no verification command or deliverables configured",
-			Summary:  "FAIL: no verification command or deliverables configured",
-			Duration: time.Since(start),
+	cmds := opts.VerifyCmds
+	if opts.VerifyCmd != "" {
+		if len(cmds) != 0 {
+			res := Result{FailedCmdIndex: -1, ExitCode: 1}
+			res.fail("cannot mix VerifyCmd and VerifyCmds")
+			return res
 		}
-		res.Tail = extractTail(res.Output)
-		res.NormalizedTail = NormalizeErrorTail(res.Tail)
-		res.ErrorHash = ErrorHash("", res.ExitCode, res.NormalizedTail)
-		return res
+		cmds = []string{opts.VerifyCmd}
 	}
-
-	// Single unified deadline covering git/workspace fingerprinting, verify_cmd, and deliverable checks.
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	// Reject syntactically invalid deliverable entries before running fingerprinting or verify_cmd.
-	if err := ValidateDeliverables(opts.Deliverables); err != nil {
-		res := Result{
-			ExitCode: 1,
-			Output:   err.Error(),
-			Summary:  fmt.Sprintf("FAIL: deliverable check error: %v", err),
-			Duration: time.Since(start),
-		}
-		res.Tail = extractTail(res.Output)
-		res.NormalizedTail = NormalizeErrorTail(res.Tail)
-		res.ErrorHash = ErrorHash("", res.ExitCode, res.NormalizedTail)
-		return res
-	}
-
-	fp := opts.WorkspaceFP
-	if fp == "" {
-		if computed, err := WorkspaceFingerprintWithDeliverablesContext(runCtx, opts.Cwd, opts.Deliverables); err == nil {
-			fp = computed
-		}
-	}
-
-	res := Result{
-		WorkspaceFP: fp,
-	}
-
-	if runCtx.Err() != nil {
-		res.Duration = time.Since(start)
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			res.TimedOut = true
-			res.ExitCode = 124
-			res.Summary = fmt.Sprintf("FAIL: verification timed out after %s during workspace fingerprinting", timeout)
-		} else {
-			res.ExitCode = 130
-			res.Summary = "FAIL: verification canceled"
-		}
-		res.Output = res.Summary
-		res.Tail = extractTail(res.Output)
-		res.NormalizedTail = NormalizeErrorTail(res.Tail)
-		res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
-		return res
-	}
-
-	// Run verification command FIRST so deliverables are validated against the FINAL post-verify workspace state.
-	cmdOutput := ""
-	if hasVerifyCmd {
-		exitCode, timedOut, out, regErr, cleanupErr := runShellWithContext(runCtx, ctx, opts.Cwd, opts.VerifyCmd, opts.OnProcessStart)
-		res.ExitCode = exitCode
-		res.TimedOut = timedOut
-		res.RegisterErr = regErr
-		res.CleanupErr = cleanupErr
-		cmdOutput = out
-		if cleanupErr != nil {
-			res.Duration = time.Since(start)
-			if res.ExitCode == 0 {
-				res.ExitCode = 1
+	var hooks GateHooks
+	if opts.OnProcessStart != nil {
+		hooks.OnProcessStart = func(ctx context.Context, _ int, id ProcIdentity) error {
+			pgid := id.PGID
+			if pgid == 0 {
+				pgid = id.PID // Historical Windows registration convention.
 			}
-			res.Output = cmdOutput
-			res.Summary = fmt.Sprintf("FAIL: verify process group cleanup unconfirmed: %v", cleanupErr)
-			res.Tail = extractTail(res.Output)
-			res.NormalizedTail = NormalizeErrorTail(res.Tail)
-			res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
-			return res
-		}
-		if regErr != nil {
-			res.Duration = time.Since(start)
-			res.Output = cmdOutput
-			res.Summary = fmt.Sprintf("FAIL: verify process registration error: %v", regErr)
-			res.Tail = extractTail(res.Output)
-			res.NormalizedTail = NormalizeErrorTail(res.Tail)
-			res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
-			return res
+			return opts.OnProcessStart(ctx, id.PID, pgid)
 		}
 	}
-
-	// Check deliverables AFTER verify_cmd completes using os.OpenRoot.
-	missing, empty, delivErr := CheckDeliverables(opts.Cwd, opts.Deliverables)
-	res.Duration = time.Since(start)
-
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !res.TimedOut {
-		res.TimedOut = true
-		res.ExitCode = 124
-	}
-
-	if delivErr != nil {
-		if res.ExitCode == 0 {
-			res.ExitCode = 1
-		}
-		var combined strings.Builder
-		if cmdOutput != "" {
-			combined.WriteString(strings.TrimRight(cmdOutput, "\n"))
-			combined.WriteString("\n")
-		}
-		combined.WriteString("[verify] deliverable check error: ")
-		combined.WriteString(delivErr.Error())
-		res.Output = combined.String()
-		res.Summary = fmt.Sprintf("FAIL: deliverable check error: %v", delivErr)
-		res.Tail = extractTail(res.Output)
-		res.NormalizedTail = NormalizeErrorTail(res.Tail)
-		res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
-		return res
-	}
-	res.MissingDeliverables = missing
-	res.EmptyDeliverables = empty
-
-	var failureParts []string
-	if res.TimedOut {
-		failureParts = append(failureParts, fmt.Sprintf("verify_cmd timed out after %s", timeout))
-	} else if res.ExitCode != 0 {
-		failureParts = append(failureParts, fmt.Sprintf("verify_cmd exited with code %d", res.ExitCode))
-	}
-	if len(missing) > 0 {
-		failureParts = append(failureParts, "Missing deliverables: "+strings.Join(missing, ", "))
-	}
-	if len(empty) > 0 {
-		failureParts = append(failureParts, "Empty deliverables: "+strings.Join(empty, ", "))
-	}
-
-	if len(failureParts) == 0 {
-		res.Passed = true
-		res.Output = cmdOutput
-		res.Summary = "PASS"
-		return res
-	}
-
-	res.Passed = false
-	res.Summary = "FAIL: " + strings.Join(failureParts, "; ")
-
-	var combined strings.Builder
-	if cmdOutput != "" {
-		combined.WriteString(strings.TrimRight(cmdOutput, "\n"))
-	}
-	if len(missing) > 0 || len(empty) > 0 || res.TimedOut {
-		if combined.Len() > 0 {
-			combined.WriteString("\n")
-		}
-		for _, p := range failureParts {
-			combined.WriteString("[verify] ")
-			combined.WriteString(p)
-			combined.WriteString("\n")
-		}
-	}
-	res.Output = combined.String()
-	res.Tail = extractTail(res.Output)
-	res.NormalizedTail = NormalizeErrorTail(res.Tail)
-	res.ErrorHash = ErrorHash(fp, res.ExitCode, res.NormalizedTail)
-	return res
+	return RunPlan(ctx, PlanOptions{
+		Cwd: opts.Cwd, Timeout: opts.Timeout, Hooks: hooks, precomputed: opts.WorkspaceFP,
+		Plan: GatePlan{VerifyCmds: cmds, Deliverables: opts.Deliverables},
+	})
 }
 
-type boundedBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func newBoundedBuffer(max int) *boundedBuffer {
-	return &boundedBuffer{max: max}
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := len(p)
-	if n >= b.max {
-		b.buf = append(b.buf[:0], p[n-b.max:]...)
-		return n, nil
+// audit checks the final workspace only after every command passed.
+func (r *Result) audit(ctx context.Context, absCwd string, deliverables []string) {
+	r.ArtifactReport = InspectDeliverables(ctx, absCwd, deliverables)
+	r.MissingDeliverables = r.ArtifactReport.MissingDeliverables
+	r.EmptyDeliverables = r.ArtifactReport.EmptyDeliverables
+	if r.ArtifactReport.Passed {
+		return
 	}
-	b.buf = append(b.buf, p...)
-	if len(b.buf) > b.max {
-		excess := len(b.buf) - b.max
-		copy(b.buf, b.buf[excess:])
-		b.buf = b.buf[:b.max]
+	var problems []string
+	if len(r.MissingDeliverables) > 0 {
+		problems = append(problems, "Missing deliverables: "+strings.Join(r.MissingDeliverables, ", "))
 	}
-	return n, nil
+	if len(r.EmptyDeliverables) > 0 {
+		problems = append(problems, "Empty deliverables: "+strings.Join(r.EmptyDeliverables, ", "))
+	}
+	if err := r.ArtifactReport.Err; err != nil {
+		problems = append(problems, "deliverable check error: "+err.Error())
+	}
+	r.fail(strings.Join(problems, "; "))
 }
 
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return string(b.buf)
+func (r *Result) fail(reason string) {
+	r.Passed = false
+	if r.ExitCode == 0 {
+		r.ExitCode = 1
+	}
+	reason = safety.SanitizeText(reason)
+	r.Summary = "FAIL: " + reason
+	r.Output = suffixUTF8(strings.TrimRight(r.Output, "\n")+"\n[verify] "+reason, maxCapturedBytes)
+	r.Tail = extractTail(r.Output)
+	r.NormalizedTail = NormalizeErrorTail(r.Tail)
+	r.ErrorHash = ErrorHash(r.WorkspaceFP, r.ExitCode, r.NormalizedTail)
+}
+
+func suffixUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	s = s[len(s)-limit:]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
 }
 
 var (
-	ansiRE      = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 	isoTimeRE   = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
 	durationRE  = regexp.MustCompile(`\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b`)
 	hexAddrRE   = regexp.MustCompile(`\b0x[0-9a-fA-F]{6,}\b`)
@@ -777,30 +170,21 @@ var (
 )
 
 func extractTail(output string) string {
-	trimmed := strings.TrimSpace(output)
-	if trimmed == "" {
-		return ""
-	}
+	trimmed := suffixUTF8(strings.TrimSpace(output), maxTailBytes)
 	lines := strings.Split(trimmed, "\n")
 	if len(lines) > maxTailLines {
 		lines = lines[len(lines)-maxTailLines:]
 	}
-	joined := strings.Join(lines, "\n")
-	if len(joined) > maxTailBytes {
-		joined = joined[len(joined)-maxTailBytes:]
-	}
-	return joined
+	return strings.Join(lines, "\n")
 }
 
-// NormalizeErrorTail strips volatile noise (ANSI codes, timestamps, durations, addresses)
-// so identical failures hash identically across turns.
+// NormalizeErrorTail strips volatile noise so repeated failures hash identically.
 func NormalizeErrorTail(tail string) string {
-	s := ansiRE.ReplaceAllString(tail, "")
+	s := safety.SanitizeText(tail)
 	s = isoTimeRE.ReplaceAllString(s, "<TIME>")
 	s = clockTimeRE.ReplaceAllString(s, "<TIME>")
 	s = durationRE.ReplaceAllString(s, "<DUR>")
 	s = hexAddrRE.ReplaceAllString(s, "<HEX>")
-
 	rawLines := strings.Split(s, "\n")
 	out := make([]string, 0, len(rawLines))
 	for _, line := range rawLines {
@@ -816,8 +200,7 @@ func NormalizeErrorTail(tail string) string {
 	return strings.Join(out, "\n")
 }
 
-// ErrorHash computes SHA-256(workspaceFP + "\nexit=<exitCode>\n" + normalizedTail)
-// so silent failures with distinct exit codes never collide.
+// ErrorHash includes the exit code even for an otherwise silent failure.
 func ErrorHash(workspaceFP string, exitCode int, normalizedTail string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\nexit=%d\n%s", workspaceFP, exitCode, normalizedTail)))
 	return hex.EncodeToString(sum[:])
