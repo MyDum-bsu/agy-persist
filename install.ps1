@@ -144,7 +144,7 @@ function Install-Binary {
     } catch {
         if ($replacedTarget) {
             if ($targetExisted -and (Test-Path -LiteralPath $backupTarget -PathType Leaf)) {
-                try { [System.IO.File]::Replace($backupTarget, $targetExe, $null) } catch {}
+                try { [System.IO.File]::Replace($backupTarget, $targetExe, [NullString]::Value) } catch {}
             } elseif (-not $targetExisted) {
                 Remove-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue
             }
