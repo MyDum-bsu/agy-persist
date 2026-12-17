@@ -7,4 +7,5 @@ bin/agy-persist.exe
 *.db-wal
 *.db-shm
 .agy-persistent/
+.agy-persist/
 coverage.out

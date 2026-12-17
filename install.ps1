@@ -109,8 +109,61 @@ function Install-Binary {
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     $targetExe = Join-Path $BinDir "agy-persistent.exe"
     $aliasExe = Join-Path $BinDir "agy-persist.exe"
-    Copy-Item -Force -LiteralPath $Source -Destination $targetExe
-    Copy-Item -Force -LiteralPath $targetExe -Destination $aliasExe
+    if ((Test-Path -LiteralPath $targetExe -PathType Container) -or (Test-Path -LiteralPath $aliasExe -PathType Container)) {
+        throw "binary or compatibility alias points to a directory in '$BinDir'"
+    }
+
+    # Stage both files on the destination volume, swap atomically, and roll back on failure.
+    $stamp = [System.Guid]::NewGuid().ToString("N")
+    $stageTarget = Join-Path $BinDir ".agy-persistent.$stamp.tmp"
+    $stageAlias = Join-Path $BinDir ".agy-persist.$stamp.tmp"
+    $backupTarget = Join-Path $BinDir ".agy-persistent.$stamp.bak"
+    $backupAlias = Join-Path $BinDir ".agy-persist.$stamp.bak"
+    $movedTargetBackup = $false
+    $movedAliasBackup = $false
+    $placedTarget = $false
+    $placedAlias = $false
+
+    try {
+        Copy-Item -Force -LiteralPath $Source -Destination $stageTarget
+        Copy-Item -Force -LiteralPath $stageTarget -Destination $stageAlias
+
+        if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
+            Move-Item -LiteralPath $targetExe -Destination $backupTarget -Force
+            $movedTargetBackup = $true
+        }
+        if (Test-Path -LiteralPath $aliasExe -PathType Leaf) {
+            Move-Item -LiteralPath $aliasExe -Destination $backupAlias -Force
+            $movedAliasBackup = $true
+        }
+
+        Move-Item -LiteralPath $stageTarget -Destination $targetExe -Force
+        $placedTarget = $true
+        Move-Item -LiteralPath $stageAlias -Destination $aliasExe -Force
+        $placedAlias = $true
+    } catch {
+        if ($placedAlias -and (Test-Path -LiteralPath $aliasExe -PathType Leaf)) {
+            Remove-Item -LiteralPath $aliasExe -Force -ErrorAction SilentlyContinue
+        }
+        if ($placedTarget -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+            Remove-Item -LiteralPath $targetExe -Force -ErrorAction SilentlyContinue
+        }
+        if ($movedAliasBackup -and (Test-Path -LiteralPath $backupAlias -PathType Leaf)) {
+            Move-Item -LiteralPath $backupAlias -Destination $aliasExe -Force -ErrorAction SilentlyContinue
+        }
+        if ($movedTargetBackup -and (Test-Path -LiteralPath $backupTarget -PathType Leaf)) {
+            Move-Item -LiteralPath $backupTarget -Destination $targetExe -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    } finally {
+        Remove-Item -LiteralPath $stageTarget -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stageAlias -Force -ErrorAction SilentlyContinue
+        if ($placedTarget -and $placedAlias) {
+            Remove-Item -LiteralPath $backupTarget -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $backupAlias -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Write-Host "[agy-persistent] installed binary to $targetExe"
     Add-ToUserPathIdempotent -Dir $BinDir
 }
