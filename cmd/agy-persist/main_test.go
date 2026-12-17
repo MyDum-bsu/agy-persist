@@ -15,12 +15,13 @@ import (
 	"agy-persist/internal/hooks"
 	"agy-persist/internal/mcp"
 	"agy-persist/internal/store"
+	"agy-persist/internal/supervisor"
 )
 
 // TestHelperHookProcess lets integration tests invoke the real CLI hook commands
 // as a subprocess from a fake `agy` script without relying on a prebuilt binary.
 func TestHelperHookProcess(t *testing.T) {
-	if os.Getenv("AGY_PERSIST_TEST_HELPER") != "1" {
+	if os.Getenv("AGY_PERSIST_TEST_HELPER") != "1" && os.Getenv("MCP_CLI_TEST_HELPER") != "1" {
 		return
 	}
 	var hookArgs []string
@@ -44,6 +45,189 @@ func clearTestEnv(t *testing.T) {
 	t.Setenv(hooks.EnvToken, "")
 }
 
+func TestRunAdmittedUsesAttachedGeneration(t *testing.T) {
+	clearTestEnv(t)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	ctx := context.Background()
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootID, err := store.CurrentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(stateDir, "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pending, err := st.BeginAdmission(ctx, store.CreateGoalParams{Objective: "admitted owner", Cwd: t.TempDir(), VerifyCmd: "exit 0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.AcquireWorkspaceLockContext(ctx, stateDir, pending.Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	g, err := st.PromoteAdmission(ctx, lock, pending.ID, pending.AdmissionIntentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AttachSupervisor(ctx, g.ID, g.AdmissionIntentID, g.RunGen, os.Getpid(), 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	sup := supervisor.New(st, nil)
+	// Cancellation at the attach boundary must reach the existing drive loop
+	// without launching a wave, reacquiring the lock or bumping run_gen.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := sup.RunAdmitted(canceled, g.ID, stateDir, bootID, "wrong-token", g.RunGen); !errors.Is(err, store.ErrAdmissionLost) {
+		t.Fatalf("foreign token accepted: %v", err)
+	}
+	if _, err := sup.RunAdmitted(canceled, g.ID, stateDir, bootID, g.RunToken, g.RunGen+1); !errors.Is(err, store.ErrAdmissionLost) {
+		t.Fatalf("foreign generation accepted: %v", err)
+	}
+	final, err := sup.RunAdmitted(canceled, g.ID, stateDir, bootID, g.RunToken, g.RunGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != store.StatusPaused || final.CurrentWave != 0 || final.RunGen != g.RunGen || final.AdmissionIntentID != g.AdmissionIntentID || final.SupervisorPID != 0 {
+		t.Fatalf("incorrect cleanup: status=%s wave=%d gen=%d pid=%d", final.Status, final.CurrentWave, final.RunGen, final.SupervisorPID)
+	}
+	if err := st.ReleaseClaim(lock, g.ID, g.AdmissionIntentID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStrictCLIArityAndGateAdmissionHaveNoSideEffects(t *testing.T) {
+	clearTestEnv(t)
+	root, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	db := filepath.Join(root, "db", "ledger.db")
+	t.Setenv(hooks.EnvDBPath, db)
+	cases := [][]string{
+		{"run", "--db", db, "--goal", "extra", "--cwd", cwd, "--verify", "true", "stray"},
+		{"run", "--db", db, "--goal", "blank", "--cwd", cwd, "--verify", "true", "--verify", " \t "},
+		{"run", "--goal-file", "must-not-read", "--verify", "", "--deliverable", "a"},
+		{"run", "--goal-file", "must-not-read", "--verify", "true", "extra"},
+		{"run", "--goal", "gate", "--verify", "true", "--expected-prev-gen", "0"},
+		{"list", "--json", "extra"}, {"hook"}, {"hook", "stop", "extra"}, {"mcp", "extra"}, {"version", "extra"},
+		{"status", "one", "--json", "two"}, {"status", "--", "one", "--json"},
+	}
+	for _, command := range []string{"resume", "pause", "cancel", "report"} {
+		cases = append(cases, []string{command, "--db", db}, []string{command, "id", "--db", db, "extra"})
+	}
+	for _, args := range cases {
+		var out, diag bytes.Buffer
+		code := runCLI(context.Background(), args, strings.NewReader(""), &out, &diag)
+		if code != 1 || strings.Contains(diag.String(), "opening ledger") || strings.Contains(diag.String(), "reading --goal-file") || strings.Contains(diag.String(), "no goal found") {
+			t.Fatalf("not rejected at parsing boundary: %v: code=%d stderr=%s", args, code, diag.String())
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("%v had side effects: %v %v", args, entries, err)
+		}
+	}
+}
+
+func TestCLISanitizesLegacyRowsAndReportsReadErrors(t *testing.T) {
+	clearTestEnv(t)
+	db := filepath.Join(t.TempDir(), "state", "ledger.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const secret = "API_KEY=LegacyCliCanary"
+	g, err := st.CreateGoal(store.CreateGoalParams{Cwd: t.TempDir(), Objective: secret, Name: secret, Model: secret, Effort: secret, VerifyCmds: []string{"echo privateCommandCanary", "echo ignored"}, Deliverables: []string{secret}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, tok, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE goals SET last_verify_summary=?,last_error_tail=?,last_verify_status=? WHERE id=?`, secret, tok, secret, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE waves SET conversation_id=?,handoff_reason=?,error=? WHERE id=?`, secret, secret, tok, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.LogEvent(g.ID, w.WaveNum, secret, "old check: echo privateCommandCanary; "+secret, map[string]any{"verify_cmd": "privateCommandCanary"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordWaveReceipt(store.WaveReceipt{GoalID: g.ID, RunGen: gen, WaveNum: w.WaveNum, ExecutionOutcome: secret, ResetReason: secret}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"status", g.ID, "--json"}, {"list", "--json"}, {"status", g.ID}, {"list"}, {"report", g.ID}, {"pause", g.ID, "--json"}, {"cancel", g.ID, "--json"}} {
+		var out, diag bytes.Buffer
+		code := runCLI(context.Background(), append(args, "--db", db), strings.NewReader(""), &out, &diag)
+		if code != 0 || !strings.Contains(out.String(), "[REDACTED]") {
+			t.Fatalf("%v: code=%d no sanitized output; %s", args, code, diag.String())
+		}
+		for _, bad := range []string{"LegacyCliCanary", "privateCommandCanary", "verify_cmd", "run_token", tok} {
+			if strings.Contains(out.String()+diag.String(), bad) {
+				t.Fatalf("%v leaked protected data", args)
+			}
+		}
+	}
+	for _, table := range []string{"wave_receipts", "events", "waves"} {
+		if _, err := st.DB().Exec(`ALTER TABLE ` + table + ` RENAME TO missing_` + table); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := runCLI(context.Background(), []string{"report", g.ID, "--db", db}, strings.NewReader(""), &out, &diag)
+		if code == 0 || out.Len() != 0 || !strings.Contains(diag.String(), table) {
+			t.Fatalf("read fault hidden: %s code=%d stderr=%s", table, code, diag.String())
+		}
+	}
+}
+
+func TestCLIIntentFenceAndWorkspaceContention(t *testing.T) {
+	clearTestEnv(t)
+	ctx := context.Background()
+	cwd := t.TempDir()
+	db := filepath.Join(t.TempDir(), "state", "ledger.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.BeginAdmission(ctx, store.CreateGoalParams{Objective: "intent owner", Cwd: cwd, VerifyCmd: "exit 0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mismatch := range [][2]string{{store.NewAttemptID(), "0"}, {g.AdmissionIntentID, "1"}} {
+		var out, diag bytes.Buffer
+		args := []string{"resume", g.ID, "--db", db, "--intent-id", mismatch[0], "--expected-prev-gen", mismatch[1]}
+		if code := runCLI(ctx, args, strings.NewReader(""), &out, &diag); code != 1 || !strings.Contains(diag.String(), store.ErrAdmissionLost.Error()) {
+			t.Fatalf("mismatched intent not rejected: %d %s", code, diag.String())
+		}
+		check, err := st.GetGoal(g.ID)
+		if err != nil || check.Status != store.StatusStarting || check.AdmissionIntentID != g.AdmissionIntentID {
+			t.Fatalf("mismatched child mutated winner: %v", err)
+		}
+	}
+	lock, err := store.AcquireWorkspaceLock(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	var out, diag bytes.Buffer
+	if code := runCLI(ctx, []string{"run", "--db", db, "--goal-id", g.ID, "--intent-id", g.AdmissionIntentID, "--expected-prev-gen", "0"}, strings.NewReader(""), &out, &diag); code != 1 {
+		t.Fatalf("contending run was admitted: code=%d", code)
+	}
+	if _, err := st.GetGoal(g.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed admission left a phantom row: %v", err)
+	}
+}
+
 func TestCLICrossPlatformCoreCommands(t *testing.T) {
 	clearTestEnv(t)
 
@@ -52,7 +236,7 @@ func TestCLICrossPlatformCoreCommands(t *testing.T) {
 	if code := runCLI(context.Background(), []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("version failed: code=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "agy-persist") {
+	if !strings.Contains(out.String(), "agy-persist 0.3.0") {
 		t.Fatalf("unexpected version output: %s", out.String())
 	}
 

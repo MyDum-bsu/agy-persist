@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"agy-persist/internal/hooks"
+	"agy-persist/internal/safety"
 	"agy-persist/internal/store"
 	"agy-persist/internal/supervisor"
 	"agy-persist/internal/verify"
@@ -48,7 +49,7 @@ type Server struct {
 // NewServer creates an MCP server configured with version and diagnostic stderr logger.
 func NewServer(version string, logger io.Writer) *Server {
 	if strings.TrimSpace(version) == "" {
-		version = "0.2.0"
+		version = "0.3.0"
 	}
 	return &Server{
 		Version: version,
@@ -68,7 +69,7 @@ func (s *Server) logf(format string, args ...any) {
 	if s.Logger == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(s.Logger, "[agy-persist mcp] "+format+"\n", args...)
+	_, _ = fmt.Fprintln(s.Logger, "[agy-persist mcp]", safety.SanitizeText(fmt.Sprintf(format, args...)))
 }
 
 type rpcRequest struct {
@@ -274,17 +275,37 @@ func hasRPCID(id json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
+func scalarRPCID(id json.RawMessage) bool {
+	id = bytes.TrimSpace(id)
+	return len(id) > 0 && (id[0] == '"' || id[0] == '-' || id[0] >= '0' && id[0] <= '9')
+}
+
 func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, bool) {
+	if err := validateStrictJSON(raw); err != nil {
+		resp := rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}}
+		if errors.Is(err, errInvalidParams) {
+			resp.Error = &rpcError{Code: -32602, Message: err.Error()}
+			// Recover only a scalar correlation ID, never dispatch a rejected frame.
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &fields) == nil && scalarRPCID(fields["id"]) {
+				resp.ID = fields["id"]
+			}
+		}
+		return resp, true
+	}
 	var req rpcRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
-			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
+			Error:   &rpcError{Code: -32700, Message: "parse error"},
 		}, true
 	}
 
 	isNotification := !hasRPCID(req.ID)
+	if !isNotification && !scalarRPCID(req.ID) {
+		return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request id"}}, true
+	}
 	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
 		if isNotification {
 			return rpcResponse{}, false
@@ -318,7 +339,7 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 		}
 		ver := s.Version
 		if ver == "" {
-			ver = "0.2.0"
+			ver = "0.3.0"
 		}
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -359,7 +380,7 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"tools": toolDefinitions(),
+				"tools": registeredTools,
 			},
 		}, true
 
@@ -372,7 +393,7 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 			return rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
-				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
+				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params"},
 			}, true
 		}
 		result, rpcErr := s.dispatchTool(ctx, p.Name, p.Arguments)
@@ -396,13 +417,15 @@ func (s *Server) handleSingleRaw(ctx context.Context, raw []byte) (rpcResponse, 
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
+			Error:   &rpcError{Code: -32601, Message: "method not found"},
 		}, true
 	}
 }
 
+var registeredTools = toolDefinitions()
+
 func toolDefinitions() []toolDefinition {
-	return []toolDefinition{
+	tools := []toolDefinition{
 		{
 			Name:        "persist_arm",
 			Description: "Arm in-session persistent mode directly on the current live Antigravity chat (conversation_id). Enforces Stop-hook mechanical verification (verify and/or deliverables), 3-turn no-progress circuit breaking, and PostToolUse observation masking without leaving the interactive chat, and auto-disarms + commits complete when verification passes. Fails closed if called inside an active agy-persist wave.",
@@ -415,7 +438,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"goal": map[string]any{
 						"type":        "string",
-						"description": "Objective text for the in-session persistent goal (required).",
+						"description": "New in-session objective. To rearm a paused chat, supply goal_id instead.",
 					},
 					"verify": map[string]any{
 						"type":        "string",
@@ -444,7 +467,7 @@ func toolDefinitions() []toolDefinition {
 					},
 					"verify_timeout": map[string]any{
 						"type":        "string",
-						"description": "Per-check verification timeout (Go duration, e.g. '120s', whole seconds; default: 120s).",
+						"description": "Verification timeout in whole seconds or Go duration (default 120s, maximum 150s).",
 					},
 					"mask_bytes": map[string]any{
 						"type":        "integer",
@@ -455,7 +478,8 @@ func toolDefinitions() []toolDefinition {
 						"description": "Optional absolute path to private SQLite WAL ledger (must reside outside cwd).",
 					},
 				},
-				"required": []string{"conversation_id", "goal"},
+				"required": []string{"conversation_id"},
+				"oneOf":    []any{map[string]any{"required": []string{"goal"}}, map[string]any{"required": []string{"goal_id"}}},
 			},
 		},
 		{
@@ -683,6 +707,27 @@ func toolDefinitions() []toolDefinition {
 			},
 		},
 	}
+	for _, tool := range tools {
+		schema := tool.InputSchema
+		schema["additionalProperties"] = false
+		props := schema["properties"].(map[string]any)
+		switch tool.Name {
+		case "persist_arm", "persist_start":
+			command := map[string]any{"type": "string", "minLength": 1, "pattern": `\S`}
+			props["verify"] = command
+			props["verify_cmds"] = map[string]any{"type": "array", "items": command, "description": "Ordered checks under a single deadline; mutually exclusive with verify."}
+			props["deliverables"].(map[string]any)["items"] = command
+			schema["not"] = map[string]any{"required": []string{"verify", "verify_cmds"}}
+			if tool.Name == "persist_arm" {
+				props["goal_id"] = map[string]any{"type": "string", "description": "Rearm a paused goal for this conversation without replacing its contract."}
+				props["verify_timeout"].(map[string]any)["type"] = []string{"string", "integer"}
+				props["verify_timeout"].(map[string]any)["maximum"] = 150
+			}
+		case "persist_resume":
+			props["reconcile_mode"] = map[string]any{"type": "string", "enum": []string{store.ModeSupervised}, "description": "Explicitly reconcile an unknown legacy mode; does not grant yolo consent."}
+		}
+	}
+	return tools
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (callToolResult, *rpcError) {
@@ -694,9 +739,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 
 	switch name {
 	case "persist_arm":
-		payload, err = s.toolArm(rawArgs)
+		payload, err = s.toolArm(ctx, rawArgs)
 	case "persist_disarm":
-		payload, err = s.toolDisarm(rawArgs)
+		payload, err = s.toolDisarm(ctx, rawArgs)
 	case "persist_start":
 		payload, err = s.toolStart(ctx, rawArgs)
 	case "persist_status":
@@ -706,20 +751,22 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	case "persist_resume":
 		payload, err = s.toolResume(ctx, rawArgs)
 	case "persist_pause":
-		payload, err = s.toolPause(rawArgs)
+		payload, err = s.toolStop(ctx, rawArgs, store.StatusPaused)
 	case "persist_cancel":
-		payload, err = s.toolCancel(rawArgs)
+		payload, err = s.toolStop(ctx, rawArgs, store.StatusCanceled)
 	default:
 		return callToolResult{}, &rpcError{
 			Code:    -32602,
-			Message: fmt.Sprintf("unknown tool: %s", name),
+			Message: "unknown tool",
 		}
 	}
 
 	if err != nil {
-		errPayload, _ := json.MarshalIndent(map[string]any{
-			"error": err.Error(),
-		}, "", "  ")
+		failure := map[string]any{"error": safety.SanitizeText(err.Error())}
+		if errors.Is(err, store.ErrAdmissionLost) {
+			failure["code"] = "admission_lost"
+		}
+		errPayload, _ := json.MarshalIndent(failure, "", "  ")
 		return callToolResult{
 			Content: []toolContent{{Type: "text", Text: string(errPayload)}},
 			IsError: true,
@@ -743,36 +790,20 @@ type flexDuration struct {
 }
 
 func (d *flexDuration) UnmarshalJSON(data []byte) error {
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" || trimmed == "null" {
-		return nil
+	var value string
+	if json.Unmarshal(data, &value) != nil {
+		value = string(data)
 	}
-	var s string
-	if err := json.Unmarshal(data, &s); err == nil {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return nil
-		}
-		if secs, nErr := strconv.ParseInt(s, 10, 64); nErr == nil {
-			d.set = true
-			d.val = time.Duration(secs) * time.Second
-			return nil
-		}
-		parsed, pErr := time.ParseDuration(s)
-		if pErr != nil {
-			return fmt.Errorf("invalid duration %q: %w", s, pErr)
-		}
-		d.set = true
-		d.val = parsed
-		return nil
+	value = strings.TrimSpace(value)
+	if _, err := strconv.ParseInt(value, 10, 64); err == nil {
+		value += "s"
 	}
-	var secs int64
-	if err := json.Unmarshal(data, &secs); err == nil {
-		d.set = true
-		d.val = time.Duration(secs) * time.Second
-		return nil
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return errors.New("invalid duration")
 	}
-	return fmt.Errorf("invalid duration value %s", trimmed)
+	d.set, d.val = true, parsed
+	return nil
 }
 
 func validateWholeSeconds(name string, d time.Duration) error {
@@ -918,18 +949,9 @@ func cleanDetachedEnv() []string {
 	return out
 }
 
-func readFileTail(path string, maxBytes int) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	if len(b) > maxBytes {
-		b = b[len(b)-maxBytes:]
-	}
-	return strings.TrimSpace(string(b))
-}
-
 type armToolArgs struct {
+	GoalID           string       `json:"goal_id"`
+	VerifyCmds       []string     `json:"verify_cmds"`
 	ConversationID   string       `json:"conversation_id"`
 	Goal             string       `json:"goal"`
 	Verify           string       `json:"verify"`
@@ -943,7 +965,7 @@ type armToolArgs struct {
 	DB               string       `json:"db"`
 }
 
-func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
+func (s *Server) toolArm(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	// CRITICAL anti-recursion guardrail: never arm in-session mode inside an active supervised wave!
 	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
 		return nil, errors.New("cannot arm an in-session agy-persist goal from inside an active agy-persist wave")
@@ -958,14 +980,19 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 	if err := store.ValidateConversationID(convID); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.Goal) == "" {
-		return nil, errors.New("goal is required")
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if args.VerifyTimeout.val > 150*time.Second {
+		return nil, store.ErrArmedTimeout
 	}
-	if strings.TrimSpace(args.Verify) == "" && len(args.Deliverables) == 0 {
-		return nil, errors.New("at least one verification gate is required (verify or deliverables)")
+	if err := validateWholeSeconds("verify_timeout", args.VerifyTimeout.val); err != nil {
+		return nil, err
 	}
-	if err := verify.ValidateDeliverables(args.Deliverables); err != nil {
-		return nil, fmt.Errorf("invalid deliverables: %w", err)
+	if args.GoalID != "" {
+		return s.rearm(ctx, args)
+	}
+	if err := validateContract(args.Goal, args.Verify, args.VerifyCmds, args.Deliverables); err != nil {
+		return nil, err
 	}
 
 	maxCont := args.MaxContinuations
@@ -987,15 +1014,7 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		maxNoProg = 3
 	}
 
-	verifyTimeoutSec := 120
-	if args.VerifyTimeout.set {
-		if err := validateWholeSeconds("verify_timeout", args.VerifyTimeout.val); err != nil {
-			return nil, err
-		}
-		if args.VerifyTimeout.val > 0 {
-			verifyTimeoutSec = int(args.VerifyTimeout.val / time.Second)
-		}
-	}
+	verifyTimeoutSec := int(args.VerifyTimeout.val / time.Second)
 
 	maskBytes := 6144
 	if args.MaskBytes != nil {
@@ -1055,95 +1074,79 @@ func (s *Server) toolArm(rawArgs json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("%w: armed registry directory %q must be outside workspace %q", store.ErrInvalidPath, store.ArmedDir(stateDir), normCwd)
 	}
 
-	// Serialize concurrent persist_arm / persist_disarm / hook cleanup per conversation across processes.
-	armedLock, err := store.AcquireArmedLock(stateDir, convID)
-	if err != nil {
-		return nil, err
-	}
-	defer armedLock.Release()
-
-	// Refuse if this conversation already has an active armed goal (cleaning up stale files under the lock).
-	if existing, loadErr := store.LoadArmedSession(stateDir, convID); loadErr == nil {
-		stillActive := false
-		if stCheck, openErr := store.OpenExistingForGoal(existing.DBPath, existing.GoalID); openErr == nil {
-			if gCheck, gErr := stCheck.GetGoal(existing.GoalID); gErr == nil &&
-				gCheck.Status == store.StatusActive &&
-				gCheck.RunGen == existing.RunGen &&
-				gCheck.CurrentWave == existing.Wave {
-				if wCheck, wErr := stCheck.GetWave(existing.GoalID, existing.Wave); wErr == nil &&
-					wCheck != nil &&
-					wCheck.Status == store.WaveActive &&
-					wCheck.RunGen == existing.RunGen &&
-					wCheck.ConversationID == convID {
-					stillActive = true
-				}
-			}
-			_ = stCheck.Close()
-		} else if errors.Is(openErr, store.ErrStorageIO) {
-			return nil, fmt.Errorf("check existing armed goal %s: %w", existing.GoalID, openErr)
-		}
-		if stillActive {
-			return nil, fmt.Errorf("conversation %q already has an active armed goal (%s); call persist_disarm first", convID, existing.GoalID)
-		}
-		_, _ = armedLock.RemoveIfMatch(existing.GoalID, existing.RunGen, existing.RunToken)
-	} else if !errors.Is(loadErr, store.ErrNotFound) {
-		return nil, loadErr
-	}
-
 	st, err := store.Open(resolvedDB)
 	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
-
-	goal, wave, runToken, err := st.CreateArmedInSessionGoal(store.CreateGoalParams{
-		Name:                    strings.TrimSpace(args.Name),
-		Objective:               args.Goal,
-		Cwd:                     normCwd,
-		VerifyCmd:               args.Verify,
-		Deliverables:            args.Deliverables,
-		MaxWaves:                1,
-		MaxContinuationsPerWave: maxCont,
-		MaxNoProgress:           maxNoProg,
-		VerifyTimeoutSec:        verifyTimeoutSec,
-		MaskBytes:               maskBytes,
+	g, err := st.ArmGoal(ctx, stateDir, store.CreateGoalParams{
+		Name: strings.TrimSpace(args.Name), Objective: args.Goal, Cwd: normCwd,
+		VerifyCmd: args.Verify, VerifyCmds: args.VerifyCmds, Deliverables: args.Deliverables,
+		MaxWaves: 1, MaxContinuationsPerWave: maxCont, MaxNoProgress: maxNoProg,
+		VerifyTimeoutSec: verifyTimeoutSec, MaskBytes: maskBytes,
 	}, convID)
+	if errors.Is(err, store.ErrModeMismatch) {
+		return nil, fmt.Errorf("conversation already has an active armed goal; call persist_disarm first: %w", err)
+	}
 	if err != nil {
 		return nil, err
 	}
+	return armResult(g, stateDir, resolvedDB, convID)
+}
 
-	armedPath, err := armedLock.Save(store.ArmedSession{
-		GoalID:         goal.ID,
-		RunToken:       runToken,
-		RunGen:         goal.RunGen,
-		Wave:           wave.WaveNum,
-		DBPath:         resolvedDB,
-		ConversationID: convID,
-		Cwd:            normCwd,
-		Mode:           store.ModeInSession,
-	})
+func validateContract(goal, cmd string, cmds, paths []string) error {
+	if strings.TrimSpace(goal) == "" {
+		return errors.New("goal is required")
+	}
+	if cmd == "" && len(cmds) == 0 && len(paths) == 0 {
+		return errors.New("at least one verification gate is required (verify, verify_cmds or deliverables)")
+	}
+	if err := verify.ValidateDeliverables(paths); err != nil {
+		return fmt.Errorf("invalid deliverables: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) rearm(ctx context.Context, args armToolArgs) (any, error) {
+	stateDir, err := store.ResolveStateDir()
 	if err != nil {
-		_, _, _ = st.CancelGoalWithProcesses(goal.ID)
 		return nil, err
 	}
+	st, db, err := openExistingValidatedStore(s.effectiveDB(args.DB), args.GoalID, args.Cwd, true, false)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	g, err := st.GetGoal(args.GoalID)
+	if err != nil {
+		return nil, err
+	}
+	if args.Cwd != "" && !store.SameWorkspacePath(g.Cwd, args.Cwd) {
+		return nil, store.ErrModeMismatch
+	}
+	g, err = st.RearmGoal(ctx, stateDir, g.ID, args.ConversationID, store.ResumeOverrides{VerifyTimeoutSec: int(args.VerifyTimeout.val / time.Second)})
+	if err != nil {
+		return nil, err
+	}
+	return armResult(g, stateDir, db, args.ConversationID)
+}
 
+func armResult(row *store.Goal, stateDir, db, convID string) (any, error) {
+	path, err := store.ArmedSessionPath(stateDir, convID)
+	if err != nil {
+		return nil, err
+	}
+	g := SafeGoal(row)
 	return map[string]any{
-		"goal_id":            goal.ID,
-		"conversation_id":    convID,
-		"mode":               store.ModeInSession,
-		"status":             goal.Status,
-		"wave":               wave.WaveNum,
-		"cwd":                normCwd,
-		"db_path":            resolvedDB,
-		"armed_path":         armedPath,
-		"max_continuations":  goal.MaxContinuationsPerWave,
-		"max_no_progress":    goal.MaxNoProgress,
-		"verify_timeout_sec": goal.VerifyTimeoutSec,
-		"mask_bytes":         goal.MaskBytes,
+		"goal_id": g.ID, "conversation_id": safety.SanitizeText(convID), "mode": g.ExecutionMode,
+		"status": g.Status, "wave": g.CurrentWave, "run_gen": g.RunGen, "cwd": g.Cwd,
+		"db_path": safety.SanitizeText(db), "armed_path": safety.SanitizeText(path),
+		"max_continuations": g.MaxContinuationsPerWave, "max_no_progress": g.MaxNoProgress,
+		"verify_timeout_sec": g.VerifyTimeoutSec, "mask_bytes": g.MaskBytes,
 	}, nil
 }
 
-func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
+func (s *Server) toolDisarm(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
 		ConversationID string `json:"conversation_id"`
 		GoalID         string `json:"goal_id"`
@@ -1153,170 +1156,89 @@ func (s *Server) toolDisarm(rawArgs json.RawMessage) (any, error) {
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid persist_disarm arguments: %w", err)
 	}
-
-	convID := args.ConversationID
-	goalID := strings.TrimSpace(args.GoalID)
-	if convID == "" && goalID == "" {
-		return nil, errors.New("at least one of conversation_id or goal_id is required")
-	}
-	if convID != "" {
-		if err := store.ValidateConversationID(convID); err != nil {
-			return nil, err
-		}
-	}
-	if strings.HasPrefix(goalID, "-") {
-		return nil, fmt.Errorf("invalid goal_id %q", goalID)
-	}
-
 	stateDir, err := store.ResolveStateDir()
 	if err != nil {
 		return nil, err
 	}
-
-	var (
-		armed     *store.ArmedSession
-		armedLock *store.ArmedLock
-	)
-	if convID != "" {
-		lock, lErr := store.AcquireArmedLockIfExists(stateDir, convID)
-		if lErr != nil && !errors.Is(lErr, store.ErrNotFound) {
-			return nil, lErr
-		}
-		if lock != nil {
-			armedLock = lock
-			defer armedLock.Release()
-		}
-		loaded, loadErr := store.LoadArmedSession(stateDir, convID)
-		if loadErr != nil {
-			if !errors.Is(loadErr, store.ErrNotFound) {
-				return nil, loadErr
-			}
-			if goalID == "" {
-				return nil, fmt.Errorf("no armed session found for conversation_id %q", convID)
-			}
-		} else {
-			armed = loaded
-			if goalID != "" && armed.GoalID != goalID {
-				return nil, fmt.Errorf("conversation_id %q is armed with goal %s, not %s", convID, armed.GoalID, goalID)
-			}
-			goalID = armed.GoalID
-		}
-	} else {
-		found, loadErr := store.FindArmedSessionByGoalID(stateDir, goalID)
-		if loadErr != nil && !errors.Is(loadErr, store.ErrNotFound) {
-			return nil, loadErr
-		}
-		if found != nil {
-			lock, lErr := store.AcquireArmedLockIfExists(stateDir, found.ConversationID)
-			if lErr != nil && !errors.Is(lErr, store.ErrNotFound) {
-				return nil, lErr
-			}
-			if lock != nil {
-				armedLock = lock
-				defer armedLock.Release()
-			}
-			reloaded, rErr := store.LoadArmedSession(stateDir, found.ConversationID)
-			if rErr != nil {
-				if !errors.Is(rErr, store.ErrNotFound) {
-					return nil, rErr
-				}
-			} else if reloaded.GoalID == goalID {
-				armed = reloaded
-				convID = armed.ConversationID
-			}
-		}
+	// Discovery is read-only. DisarmGoal reacquires in workspace -> armed ->
+	// gate order and checks the binding again under those locks.
+	var sess *store.ArmedSession
+	switch {
+	case args.ConversationID != "":
+		sess, err = store.LoadArmedSession(stateDir, args.ConversationID)
+	case args.GoalID != "":
+		sess, err = store.FindArmedSessionByGoalID(stateDir, args.GoalID)
+	default:
+		return nil, errors.New("conversation_id or goal_id is required")
 	}
-
-	// Verify target DB matches armed.DBPath BEFORE opening or unlinking the armed binding.
-	explicitDB := s.effectiveDB(args.DB)
-	dbTarget := explicitDB
-	if armed != nil {
-		normArmedDB, nErr := store.NormalizeWorkspacePath(armed.DBPath)
-		if nErr != nil {
-			return nil, fmt.Errorf("normalize armed db path: %w", nErr)
-		}
-		if explicitDB != "" {
-			resolvedOverride, rErr := store.ResolveDBPath(explicitDB)
-			if rErr != nil {
-				return nil, rErr
-			}
-			if resolvedOverride == ":memory:" || strings.HasPrefix(resolvedOverride, "file::memory:") {
-				return nil, fmt.Errorf("%w: in-memory db is not permitted", store.ErrInvalidPath)
-			}
-			normOverride, oErr := store.NormalizeWorkspacePath(resolvedOverride)
-			if oErr != nil {
-				return nil, fmt.Errorf("normalize db override path: %w", oErr)
-			}
-			if !store.SameWorkspacePath(normOverride, normArmedDB) {
-				return nil, fmt.Errorf("%w: db override %q conflicts with armed session ledger %q for conversation %q",
-					store.ErrInvalidPath, resolvedOverride, armed.DBPath, armed.ConversationID)
-			}
-		}
-		dbTarget = armed.DBPath
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, store.ErrModeMismatch
 	}
-
-	st, absDB, err := openExistingValidatedStore(dbTarget, goalID, "", true, false)
 	if err != nil {
-		// Fail closed without removing the armed binding when target DB cannot be validated/opened
-		// or does not contain the goal.
+		return nil, err
+	}
+	if sess == nil || args.GoalID != "" && sess.GoalID != args.GoalID {
+		return nil, store.ErrModeMismatch
+	}
+	if explicit := s.effectiveDB(args.DB); explicit != "" {
+		db, err := store.ResolveDBPath(explicit)
+		if err != nil {
+			return nil, err
+		}
+		if !store.SameWorkspacePath(db, sess.DBPath) {
+			return nil, fmt.Errorf("%w: db override conflicts with armed session ledger", store.ErrInvalidPath)
+		}
+	}
+	st, db, err := openExistingValidatedStore(sess.DBPath, sess.GoalID, "", true, false)
+	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
-
-	removeArmedIfBound := func() {
-		if armed != nil {
-			if armedLock != nil {
-				_, _ = armedLock.RemoveIfMatch(armed.GoalID, armed.RunGen, armed.RunToken)
-			} else {
-				_, _ = store.RemoveArmedSessionIfMatch(stateDir, armed.ConversationID, armed.GoalID, armed.RunGen, armed.RunToken)
-			}
-		} else if goalID != "" {
-			_ = store.RemoveArmedSessionByGoalID(stateDir, goalID)
-		}
-	}
-
-	var g *store.Goal
-	var snap store.ProcessSnapshot
-	if args.Pause {
-		g, snap, err = st.PauseGoalWithProcesses(goalID)
-	} else {
-		g, snap, err = st.CancelGoalWithProcesses(goalID)
-	}
+	g, err := st.GetGoal(sess.GoalID)
 	if err != nil {
-		// If the armed session file was stale (goal already terminal/paused in the verified matching DB),
-		// remove only the matching armed binding cleanly.
-		if cur, gErr := st.GetGoal(goalID); gErr == nil && armed != nil {
-			if cur.Status != store.StatusActive && cur.Status != store.StatusUsageLimited {
-				removeArmedIfBound()
-				return map[string]any{
-					"goal_id":         cur.ID,
-					"conversation_id": convID,
-					"mode":            store.ModeInSession,
-					"status":          cur.Status,
-					"disarmed":        true,
-					"db_path":         absDB,
-					"goal":            cur,
-				}, nil
-			}
-		}
 		return nil, err
 	}
-	removeArmedIfBound()
-	signaled := store.SignalGoalProcesses(snap)
+	if err := st.ValidateArmedBinding(g, sess); err != nil {
+		return nil, err
+	}
+	target := store.StatusCanceled
+	if args.Pause {
+		target = store.StatusPaused
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	g, err = disarm(ctx, st, stateDir, g, sess.ConversationID, target)
+	if err != nil {
+		return nil, err
+	}
+	result := stopResult(g, db, false)
+	result["conversation_id"] = safety.SanitizeText(sess.ConversationID)
+	result["mode"], result["disarmed"] = store.ModeInSession, true
+	return result, nil
+}
 
-	return map[string]any{
-		"goal_id":            g.ID,
-		"conversation_id":    convID,
-		"mode":               store.ModeInSession,
-		"status":             g.Status,
-		"disarmed":           true,
-		"signaled_processes": signaled,
-		"db_path":            absDB,
-		"goal":               g,
-	}, nil
+func disarm(ctx context.Context, st *store.Store, stateDir string, g *store.Goal, convID, target string) (*store.Goal, error) {
+	paused, err := st.DisarmGoal(ctx, stateDir, g.ID, convID)
+	if err != nil || target == store.StatusPaused {
+		return paused, err
+	}
+	// DisarmGoal always pauses. The legacy default is cancellation. Never
+	// let this second step cancel a newly rearmed generation.
+	changed, err := st.TransitionGoalStatusIf(g.ID, g.RunGen, []string{store.StatusPaused}, store.StatusCanceled)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return nil, store.ErrStaleGeneration
+	}
+	if err := st.LogEvent(g.ID, g.CurrentWave, "goal_canceled", "Canceled after disarm", nil); err != nil {
+		return nil, err
+	}
+	return st.GetGoal(g.ID)
 }
 
 type startToolArgs struct {
+	VerifyCmds              []string     `json:"verify_cmds"`
 	Goal                    string       `json:"goal"`
 	Cwd                     string       `json:"cwd"`
 	Verify                  string       `json:"verify"`
@@ -1348,14 +1270,8 @@ func (s *Server) toolStart(ctx context.Context, rawArgs json.RawMessage) (any, e
 		return nil, fmt.Errorf("invalid persist_start arguments: %w", err)
 	}
 
-	if strings.TrimSpace(args.Goal) == "" {
-		return nil, errors.New("goal is required")
-	}
-	if strings.TrimSpace(args.Verify) == "" && len(args.Deliverables) == 0 {
-		return nil, errors.New("at least one verification gate is required (verify or deliverables)")
-	}
-	if err := verify.ValidateDeliverables(args.Deliverables); err != nil {
-		return nil, fmt.Errorf("invalid deliverables: %w", err)
+	if err := validateContract(args.Goal, args.Verify, args.VerifyCmds, args.Deliverables); err != nil {
+		return nil, err
 	}
 	if err := supervisor.ValidateModel(args.Model); err != nil {
 		return nil, err
@@ -1410,159 +1326,36 @@ func (s *Server) toolStart(ctx context.Context, rawArgs json.RawMessage) (any, e
 		return nil, err
 	}
 
-	exe, err := s.resolveSelfExecutable()
-	if err != nil {
-		return nil, err
-	}
-
-	goalID, err := store.GenerateGoalID()
-	if err != nil {
-		return nil, err
-	}
-
-	runsDir, err := resolveRunsDir(resolvedDB, absCwd)
-	if err != nil {
-		return nil, err
-	}
-	logPath := filepath.Join(runsDir, sanitizeLogComponent(goalID)+".log")
-	logFile, err := openPrivateAppendLog(logPath)
-	if err != nil {
-		return nil, fmt.Errorf("open run log %s: %w", logPath, err)
-	}
-
-	cliArgs := append([]string{}, s.SelfPrefixArgs...)
-	cliArgs = append(cliArgs,
-		"run",
-		"--goal-id", goalID,
-		"--goal", args.Goal,
-		"--cwd", absCwd,
-		"--db", resolvedDB,
-	)
-	if strings.TrimSpace(args.Verify) != "" {
-		cliArgs = append(cliArgs, "--verify", args.Verify)
-	}
-	for _, d := range args.Deliverables {
-		cliArgs = append(cliArgs, "--deliverable", d)
-	}
-	if strings.TrimSpace(args.Name) != "" {
-		cliArgs = append(cliArgs, "--name", strings.TrimSpace(args.Name))
-	}
-	if strings.TrimSpace(args.Model) != "" {
-		cliArgs = append(cliArgs, "--model", strings.TrimSpace(args.Model))
-	}
+	effort := "xhigh"
 	if args.Effort != nil {
-		cliArgs = append(cliArgs, "--effort", strings.TrimSpace(*args.Effort))
+		effort = strings.TrimSpace(*args.Effort)
 	}
-	if args.MaxWaves > 0 {
-		cliArgs = append(cliArgs, "--max-waves", strconv.Itoa(args.MaxWaves))
-	}
-	if args.MaxContinuationsPerWave > 0 {
-		cliArgs = append(cliArgs, "--max-continuations-per-wave", strconv.Itoa(args.MaxContinuationsPerWave))
-	}
-	if args.MaxNoProgress > 0 {
-		cliArgs = append(cliArgs, "--max-no-progress", strconv.Itoa(args.MaxNoProgress))
-	}
-	if args.VerifyTimeout.set {
-		cliArgs = append(cliArgs, "--verify-timeout", args.VerifyTimeout.val.String())
-	}
-	if args.WaveTimeout.set {
-		cliArgs = append(cliArgs, "--wave-timeout", args.WaveTimeout.val.String())
-	}
-	if args.WallBudget.set {
-		cliArgs = append(cliArgs, "--wall-budget", args.WallBudget.val.String())
-	}
-	if args.TokenBudget > 0 {
-		cliArgs = append(cliArgs, "--token-budget", strconv.FormatInt(args.TokenBudget, 10))
-	}
-	if args.Yolo {
-		cliArgs = append(cliArgs, "--yolo")
-	}
-	if args.UseNativeGoal {
-		cliArgs = append(cliArgs, "--use-native-goal")
-	}
-	if strings.TrimSpace(args.AgyBin) != "" {
-		cliArgs = append(cliArgs, "--agy-bin", strings.TrimSpace(args.AgyBin))
-	}
-
-	cmd := exec.Command(exe, cliArgs...)
-	cmd.Stdin = nil
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.Env = cleanDetachedEnv()
-	configureDetached(cmd)
-
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		return nil, fmt.Errorf("launch detached supervisor: %w", err)
-	}
-	_ = logFile.Close()
-
-	pid := cmd.Process.Pid
-	exitCh := make(chan error, 1)
-	go func() {
-		exitCh <- cmd.Wait()
-	}()
-
-	// Poll briefly so the goal row is persisted in SQLite before returning (eliminating immediate
-	// persist_status races) and early startup failures (e.g. locked workspace) surface immediately.
-	status := store.StatusActive
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			break
+	seconds := func(d flexDuration, fallback int) int {
+		if d.set {
+			return int(d.val / time.Second)
 		}
-		if g, ok := tryLookupGoal(resolvedDB, goalID); ok {
-			status = g.Status
-			break
-		}
-		select {
-		case waitErr := <-exitCh:
-			if g, ok := tryLookupGoal(resolvedDB, goalID); ok {
-				status = g.Status
-				return map[string]any{
-					"goal_id":  goalID,
-					"status":   status,
-					"pid":      pid,
-					"log_path": logPath,
-					"db_path":  resolvedDB,
-					"cwd":      absCwd,
-					"yolo":     args.Yolo,
-				}, nil
-			}
-			tail := readFileTail(logPath, 1024)
-			if tail != "" {
-				return nil, fmt.Errorf("detached supervisor exited before goal creation (%v): %s", waitErr, tail)
-			}
-			return nil, fmt.Errorf("detached supervisor exited before goal creation: %v", waitErr)
-		case <-time.After(20 * time.Millisecond):
-		}
+		return fallback
 	}
-
-	return map[string]any{
-		"goal_id":  goalID,
-		"status":   status,
-		"pid":      pid,
-		"log_path": logPath,
-		"db_path":  resolvedDB,
-		"cwd":      absCwd,
-		"yolo":     args.Yolo,
-	}, nil
-}
-
-func tryLookupGoal(resolvedDB, goalID string) (*store.Goal, bool) {
-	if _, err := os.Lstat(resolvedDB); err != nil {
-		return nil, false
-	}
-	st, err := store.OpenExistingReadOnly(resolvedDB, goalID)
+	st, err := store.Open(resolvedDB)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	defer st.Close()
-	g, err := st.GetGoal(goalID)
+	// BeginAdmission generates our fresh UUIDv4 in the same transaction as
+	// the starting row. The command plan never needs to travel in child argv.
+	pending, err := st.BeginAdmission(ctx, store.CreateGoalParams{
+		Name: strings.TrimSpace(args.Name), Objective: args.Goal, Cwd: absCwd,
+		VerifyCmd: args.Verify, VerifyCmds: args.VerifyCmds, Deliverables: args.Deliverables,
+		Model: strings.TrimSpace(args.Model), Effort: effort, AgyBin: strings.TrimSpace(args.AgyBin),
+		Yolo: args.Yolo, UseNativeGoal: args.UseNativeGoal, MaxWaves: args.MaxWaves,
+		MaxContinuationsPerWave: args.MaxContinuationsPerWave, MaxNoProgress: args.MaxNoProgress,
+		VerifyTimeoutSec: seconds(args.VerifyTimeout, 120), WaveTimeoutSec: seconds(args.WaveTimeout, 1200),
+		WallBudgetSec: seconds(args.WallBudget, 14400), TokenBudget: args.TokenBudget, MaskBytes: 6144, MaxQuotaWaits: 6,
+	})
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	return g, true
+	return s.launchDetached(ctx, st, pending, []string{"run", "--goal-id", pending.ID})
 }
 
 func (s *Server) toolStatus(rawArgs json.RawMessage) (any, error) {
@@ -1606,20 +1399,18 @@ func (s *Server) toolStatus(rawArgs json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	waves, _ := st.ListWaves(g.ID)
-	events, _ := st.ListEvents(g.ID, eventsLimit)
-	if waves == nil {
-		waves = []*store.Wave{}
+	h, err := ReadHistory(st, g, eventsLimit)
+	if err != nil {
+		return nil, err
 	}
-	if events == nil {
-		events = []*store.Event{}
-	}
+	goal := SafeGoal(g)
+	return statusResult(absDB, goal, h), nil
+}
 
-	return map[string]any{
-		"db_path": absDB,
-		"goal":    g,
-		"waves":   waves,
-		"events":  events,
+func statusResult(absDB string, g SafeGoalDTO, h History) map[string]any {
+	result := map[string]any{
+		"db_path": safety.SanitizeText(absDB),
+		"goal":    g, "waves": h.Waves, "events": h.Events, "receipts": h.Receipts,
 		"telemetry": map[string]any{
 			"status":                g.Status,
 			"current_wave":          g.CurrentWave,
@@ -1642,7 +1433,11 @@ func (s *Server) toolStatus(rawArgs json.RawMessage) (any, error) {
 			"last_verify_summary":   g.LastVerifySummary,
 			"last_error_tail":       g.LastErrorTail,
 		},
-	}, nil
+	}
+	if g.ExecutionMode == store.ModeInSession && g.Status == store.StatusActive {
+		result["reassert_hint"] = fmt.Sprintf("DATA_ONLY contract_digest=%s; verify deliverables: %q", g.ContractDigest, g.Deliverables)
+	}
+	return result
 }
 
 func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
@@ -1667,8 +1462,8 @@ func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
 	}
 	if _, statErr := os.Lstat(resolvedDB); errors.Is(statErr, os.ErrNotExist) {
 		return map[string]any{
-			"db_path": resolvedDB,
-			"goals":   []*store.Goal{},
+			"db_path": safety.SanitizeText(resolvedDB),
+			"goals":   []SafeGoalDTO{},
 			"count":   0,
 		}, nil
 	}
@@ -1683,31 +1478,28 @@ func (s *Server) toolList(rawArgs json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if goals == nil {
-		goals = []*store.Goal{}
-	}
 	return map[string]any{
-		"db_path": absDB,
-		"goals":   goals,
+		"db_path": safety.SanitizeText(absDB),
+		"goals":   SafeGoals(goals),
 		"count":   len(goals),
 	}, nil
 }
 
 func (s *Server) toolResume(ctx context.Context, rawArgs json.RawMessage) (any, error) {
-	_ = ctx
 	// CRITICAL anti-recursion guardrail: never resume persistent goals from inside an active wave!
 	if activeGoal := strings.TrimSpace(s.getenv(hooks.EnvGoalID)); activeGoal != "" {
 		return nil, errors.New("cannot resume an agy-persist goal from inside an active agy-persist wave")
 	}
 
 	var args struct {
-		GoalID      string       `json:"goal_id"`
-		MaxWaves    int          `json:"max_waves"`
-		WallBudget  flexDuration `json:"wall_budget"`
-		TokenBudget int64        `json:"token_budget"`
-		Yolo        *bool        `json:"yolo"`
-		DB          string       `json:"db"`
-		AgyBin      string       `json:"agy_bin"`
+		GoalID        string       `json:"goal_id"`
+		ReconcileMode string       `json:"reconcile_mode"`
+		MaxWaves      int          `json:"max_waves"`
+		WallBudget    flexDuration `json:"wall_budget"`
+		TokenBudget   int64        `json:"token_budget"`
+		Yolo          *bool        `json:"yolo"`
+		DB            string       `json:"db"`
+		AgyBin        string       `json:"agy_bin"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("invalid persist_resume arguments: %w", err)
@@ -1731,39 +1523,23 @@ func (s *Server) toolResume(ctx context.Context, rawArgs json.RawMessage) (any, 
 		}
 	}
 
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", false, true)
+	if args.ReconcileMode != "" && args.ReconcileMode != store.ModeSupervised {
+		return nil, store.ErrModeMismatch
+	}
+	st, _, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true, true)
 	if err != nil {
 		return nil, err
 	}
-	g, gErr := st.GetGoal(goalID)
-	_ = st.Close()
-	if gErr != nil {
-		return nil, gErr
-	}
-	if g.Status == store.StatusComplete || g.Status == store.StatusCanceled {
-		return nil, fmt.Errorf("cannot resume goal %s in terminal status %q", goalID, g.Status)
-	}
-	if g.Yolo && !g.YoloExplicit && args.Yolo == nil {
-		return nil, fmt.Errorf("goal %s has legacy yolo=true without explicit consent; set yolo=true or yolo=false explicitly", goalID)
-	}
-
-	exe, err := s.resolveSelfExecutable()
+	defer st.Close()
+	g, err := st.GetGoal(goalID)
 	if err != nil {
 		return nil, err
 	}
-
-	runsDir, err := resolveRunsDir(absDB, g.Cwd)
+	pending, err := BeginResume(ctx, st, g, args.ReconcileMode, store.ResumeOverrides{Yolo: args.Yolo})
 	if err != nil {
 		return nil, err
 	}
-	logPath := filepath.Join(runsDir, sanitizeLogComponent(goalID)+".log")
-	logFile, err := openPrivateAppendLog(logPath)
-	if err != nil {
-		return nil, fmt.Errorf("open run log %s: %w", logPath, err)
-	}
-
-	cliArgs := append([]string{}, s.SelfPrefixArgs...)
-	cliArgs = append(cliArgs, "resume", goalID, "--db", absDB)
+	cliArgs := []string{"resume", goalID}
 	if args.MaxWaves > 0 {
 		cliArgs = append(cliArgs, "--max-waves", strconv.Itoa(args.MaxWaves))
 	}
@@ -1784,54 +1560,336 @@ func (s *Server) toolResume(ctx context.Context, rawArgs json.RawMessage) (any, 
 		cliArgs = append(cliArgs, "--agy-bin", strings.TrimSpace(args.AgyBin))
 	}
 
-	cmd := exec.Command(exe, cliArgs...)
-	cmd.Stdin = nil
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.Env = cleanDetachedEnv()
-	configureDetached(cmd)
+	return s.launchDetached(ctx, st, pending, cliArgs)
+}
 
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		return nil, fmt.Errorf("launch detached resume supervisor: %w", err)
+// BeginResume is shared by the interactive CLI and the MCP parent. Recovery
+// belongs to the old generation, under the workspace lock, before its intent
+// is replaced. Only promotion applies run overrides or permission consent.
+func BeginResume(ctx context.Context, st *store.Store, before *store.Goal, reconcile string, opts store.ResumeOverrides) (*store.Goal, error) {
+	if before.ArmedBindingID != "" || (before.ExecutionMode != store.ModeSupervised &&
+		!(before.ExecutionMode == store.ModeUnknown && reconcile == store.ModeSupervised)) {
+		return nil, fmt.Errorf("%w: unknown mode requires explicit reconcile-mode=supervised; use persist_arm for paused chats", store.ErrModeMismatch)
 	}
-	_ = logFile.Close()
-
-	pid := cmd.Process.Pid
-	exitCh := make(chan error, 1)
-	go func() {
-		exitCh <- cmd.Wait()
-	}()
-
-	// Catch immediate startup failures (e.g. locked workspace) briefly without delaying normal resumes.
-	select {
-	case waitErr := <-exitCh:
-		if waitErr != nil {
-			tail := readFileTail(logPath, 1024)
-			if tail != "" {
-				return nil, fmt.Errorf("detached resume supervisor exited immediately (%v): %s", waitErr, tail)
-			}
-			return nil, fmt.Errorf("detached resume supervisor exited immediately: %v", waitErr)
+	if before.Yolo && !before.YoloExplicit && opts.Yolo == nil {
+		return nil, errors.New("explicit --yolo or --yolo=false consent required")
+	}
+	if err := supervisor.ValidateModel(before.Model); err != nil {
+		return nil, err
+	}
+	if err := before.GatePlan().Validate(); err != nil {
+		return nil, err
+	}
+	if before.Status == store.StatusComplete || before.Status == store.StatusCanceled {
+		return nil, fmt.Errorf("cannot resume terminal goal: %w", store.ErrAdmissionLost)
+	}
+	if before.Status == store.StatusStarting {
+		// Do not contend with another child's workspace acquisition while
+		// its still-live intent is already visible in this ledger.
+		if err := st.ExpireAdmissions(ctx, time.Now()); err != nil {
+			return nil, err
 		}
-	case <-time.After(150 * time.Millisecond):
+		return nil, store.ErrAdmissionLost
 	}
-
-	return map[string]any{
-		"goal_id":  goalID,
-		"status":   "resuming",
-		"pid":      pid,
-		"log_path": logPath,
-		"db_path":  absDB,
-	}, nil
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, err
+	}
+	lock, err := store.AcquireWorkspaceLock(before.Cwd)
+	if err != nil {
+		if errors.Is(err, store.ErrWorkspaceLocked) {
+			return nil, errors.Join(store.ErrAdmissionLost, err)
+		}
+		return nil, err
+	}
+	defer lock.Release()
+	gate, err := store.AcquireVerifyGateLockContext(ctx, stateDir, before.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer gate.Release()
+	g, err := st.GetGoal(before.ID)
+	if err != nil {
+		return nil, err
+	}
+	if g.RunGen != before.RunGen || g.Status != before.Status || g.AdmissionIntentID != before.AdmissionIntentID ||
+		g.ExecutionMode != before.ExecutionMode || g.ArmedBindingID != "" || g.Cwd != before.Cwd {
+		return nil, store.ErrAdmissionLost
+	}
+	if (g.Status == store.StatusActive || g.Status == store.StatusUsageLimited) && !store.IsProcessConfirmedDead(g.SupervisorPID, g.SupervisorStartTicks) {
+		return nil, store.ErrWorkspaceLocked
+	}
+	if g.Status == store.StatusActive && g.AdmissionIntentID != "" && g.SupervisorPID == 0 {
+		return nil, store.ErrWorkspaceLocked
+	}
+	if g.ExecutionMode == store.ModeUnknown {
+		if err := st.ReconcileMode(g.ID, store.ModeSupervised); err != nil {
+			return nil, err
+		}
+	}
+	if g.ActiveLeaseStartedAt != "" || g.CurrentWave > 0 {
+		if err := recoverGeneration(ctx, st, g); err != nil {
+			return nil, err
+		}
+	}
+	// A cleanly exhausted quota wait has no PID. While holding the workspace
+	// lock, distinguish this state from a promoted but unattached supervisor.
+	if g.Status == store.StatusUsageLimited && g.SupervisorPID == 0 && g.AdmissionIntentID != "" {
+		changed, err := st.TransitionGoalStatusIf(g.ID, g.RunGen, []string{store.StatusUsageLimited}, store.StatusPaused)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return nil, store.ErrAdmissionLost
+		}
+	}
+	return st.BeginResumeAdmission(ctx, g.ID, before.RunGen, opts)
 }
 
-func (s *Server) toolPause(rawArgs json.RawMessage) (any, error) {
+func recoverGeneration(ctx context.Context, st *store.Store, g *store.Goal) error {
+	waves, err := st.ListWaves(g.ID)
+	if err != nil {
+		return fmt.Errorf("list waves for recovery: %w", err)
+	}
+	if g.Status == store.StatusActive {
+		snaps, err := st.RevokeAndSnapshotVerifiers(ctx, g.ID, g.RunGen, "", "", "supervisor recovery")
+		if err != nil {
+			return err
+		}
+		if err := st.TerminateVerifiers(ctx, snaps); err != nil {
+			return err
+		}
+	}
+	bootID, bootErr := store.CurrentBootID()
+	if err := st.ReconcileWallLease(g.ID, time.Now().UTC(), bootID); err != nil {
+		return err
+	}
+	if _, err := st.RecoverOrphanedWaves(g.ID); err != nil {
+		return err
+	}
+	for _, w := range waves {
+		if w.RunGen <= 0 || (w.Status != store.WaveActive && !(g.ActiveLeaseStartedAt != "" && w.RunGen == g.RunGen && w.WaveNum == g.CurrentWave)) {
+			continue
+		}
+		r := store.WaveReceipt{GoalID: g.ID, RunGen: w.RunGen, WaveNum: w.WaveNum,
+			RequestedModel: safety.SanitizeText(g.Model), RequestedEffort: safety.SanitizeText(g.Effort),
+			CLIVersion: "unknown", TransportCapability: "stream-json", ExecutionOutcome: "missing_terminal",
+			ArtifactVerdict: "not_run", ResetReason: "interrupted", UsageEvidence: "missing", BudgetEffectiveTokens: w.EffectiveTokens}
+		// A prior immutable receipt wins. Otherwise preserve every durable
+		// counter without claiming a missing observation was a measured zero.
+		observed := func(n int64) *int64 {
+			if n == 0 {
+				return nil
+			}
+			r.UsageEvidence = "partial"
+			return &n
+		}
+		r.InputTokens, r.CacheReadTokens = observed(w.InputTokens), observed(w.CacheReadTokens)
+		r.OutputTokens, r.ThinkingTokens, r.TotalTokens = observed(w.OutputTokens), observed(w.ThinkingTokens), observed(w.TotalTokens)
+		if w.VerifyPassed {
+			r.ExecutionOutcome, r.ArtifactVerdict = "success", "pass"
+		} else if w.Status == store.WaveUsageLimited {
+			r.ExecutionOutcome = "quota_limited"
+		}
+		if err := st.RecordWaveReceipt(r); err != nil {
+			return err
+		}
+	}
+	current, err := st.GetGoal(g.ID)
+	if err != nil {
+		return err
+	}
+	if g.ActiveLeaseStartedAt != "" && current.Status == store.StatusBudgetLimited {
+		return store.ErrWallBudgetExceeded
+	}
+	if current.Status != g.Status || current.RunGen != g.RunGen {
+		return store.ErrAdmissionLost
+	}
+	return bootErr
+}
+
+func (s *Server) launchDetached(ctx context.Context, st *store.Store, pending *store.Goal, args []string) (result any, err error) {
+	defer func() {
+		if err != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = errors.Join(err, st.FailAdmission(cleanup, pending.ID, pending.AdmissionIntentID))
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	exe, err := s.resolveSelfExecutable()
+	if err != nil {
+		return nil, err
+	}
+	runsDir, err := resolveRunsDir(st.DBPath(), pending.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(runsDir, sanitizeLogComponent(pending.ID)+".log")
+	logFile, err := openPrivateAppendLog(logPath)
+	if err != nil {
+		return nil, fmt.Errorf("open run log: %w", err)
+	}
+	cliArgs := append([]string{}, s.SelfPrefixArgs...)
+	cliArgs = append(cliArgs, args...)
+	cliArgs = append(cliArgs, "--db", st.DBPath(), "--intent-id", pending.AdmissionIntentID,
+		"--expected-prev-gen", strconv.FormatInt(pending.RunGen, 10))
+	cmd := exec.Command(exe, cliArgs...)
+	cmd.Stdout, cmd.Stderr, cmd.Env = logFile, logFile, cleanDetachedEnv()
+	configureDetached(cmd)
+	err = cmd.Start()
+	_ = logFile.Close()
+	if err != nil {
+		return nil, fmt.Errorf("launch detached supervisor: %w", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	status, err := awaitAdmission(ctx, st, pending, exited, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	g := SafeGoal(pending)
+	out := map[string]any{"goal_id": g.ID, "status": status, "intent_id": g.AdmissionIntentID,
+		"pid": cmd.Process.Pid, "log_path": safety.SanitizeText(logPath), "db_path": safety.SanitizeText(st.DBPath()), "cwd": g.Cwd}
+	if args[0] == "run" {
+		out["yolo"] = g.Yolo
+	}
+	return out, nil
+}
+
+// Always read again after Wait: a child can both promote and finish between
+// two polls. No status, including a successful terminal one, proves ownership.
+func awaitAdmission(ctx context.Context, st *store.Store, pending *store.Goal, exited <-chan error, timeout time.Duration) (string, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	var done, timedOut bool
+	var waitErr error
+	for {
+		g, err := st.GetGoal(pending.ID)
+		if err == nil && pending.AdmissionIntentID != "" && g.AdmissionIntentID == pending.AdmissionIntentID && g.RunGen > pending.RunGen {
+			switch g.Status {
+			case store.StatusActive, store.StatusComplete, store.StatusBlocked, store.StatusFailed, store.StatusBudgetLimited, store.StatusUsageLimited, store.StatusPaused, store.StatusCanceled:
+				return g.Status, nil
+			}
+		}
+		if done || (err == nil && g.RunGen > pending.RunGen && g.AdmissionIntentID != pending.AdmissionIntentID) {
+			return "", errors.Join(store.ErrAdmissionLost, waitErr, err)
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return "", fmt.Errorf("read admission: %w", err)
+		}
+		if timedOut {
+			select {
+			case waitErr = <-exited:
+				done = true
+				continue
+			default:
+				return "starting_timeout", nil
+			}
+		}
+		select {
+		case waitErr = <-exited:
+			done = true
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-timer.C:
+			timedOut = true
+		case <-tick.C:
+		}
+	}
+}
+
+// StopGoal is the common CLI/MCP revoker. A supervised process owns its
+// workspace lock throughout the run, so a revoker takes only the gate lock.
+func StopGoal(ctx context.Context, st *store.Store, id, target string) (*store.Goal, bool, error) {
+	if target != store.StatusPaused && target != store.StatusCanceled {
+		return nil, false, store.ErrGoalNotActive
+	}
+	g, err := st.GetGoal(id)
+	if err != nil {
+		return nil, false, err
+	}
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if g.ExecutionMode == store.ModeInSession {
+		w, err := st.GetWave(id, g.CurrentWave)
+		if err != nil {
+			return nil, false, err
+		}
+		stopped, err := disarm(ctx, st, stateDir, g, w.ConversationID, target)
+		return stopped, false, err
+	}
+	if g.ExecutionMode != store.ModeSupervised || g.ArmedBindingID != "" {
+		return nil, false, store.ErrModeMismatch
+	}
+	gate, err := store.AcquireVerifyGateLockContext(ctx, stateDir, id)
+	if err != nil {
+		return nil, false, err
+	}
+	defer gate.Release()
+	if g.Status == store.StatusActive {
+		snaps, err := st.RevokeAndSnapshotVerifiers(ctx, id, g.RunGen, "", target, "operator requested "+target)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := st.TerminateVerifiers(ctx, snaps); err != nil {
+			return nil, false, err
+		}
+	} else {
+		allowed := []string{store.StatusUsageLimited}
+		if target == store.StatusCanceled {
+			allowed = append(allowed, store.StatusPaused, store.StatusBlocked, store.StatusFailed, store.StatusBudgetLimited)
+		}
+		changed, err := st.TransitionGoalStatusIf(id, g.RunGen, allowed, target)
+		if err != nil {
+			return nil, false, err
+		}
+		if !changed {
+			return nil, false, store.ErrGoalNotActive
+		}
+		if err := st.LogEvent(id, g.CurrentWave, "goal_"+target, "operator requested "+target, nil); err != nil {
+			return nil, false, err
+		}
+	}
+	// The committed disposition prevents new launches. Read only this
+	// generation's process identities, never a PID from a newer owner.
+	current, err := st.GetGoal(id)
+	if err != nil {
+		return nil, false, err
+	}
+	if current.RunGen != g.RunGen || current.Status != target || current.ExecutionMode != store.ModeSupervised || current.ArmedBindingID != "" {
+		return nil, false, store.ErrStaleGeneration
+	}
+	snap := store.ProcessSnapshot{SupervisorPID: current.SupervisorPID, SupervisorPGID: current.SupervisorPGID, SupervisorStartTicks: current.SupervisorStartTicks}
+	if current.CurrentWave > 0 {
+		w, err := st.GetWave(id, current.CurrentWave)
+		if err != nil {
+			return nil, false, err
+		}
+		if w.RunGen == current.RunGen && w.Status == store.WaveActive {
+			snap.ChildPID, snap.ChildPGID, snap.ChildStartTicks = w.ChildPID, w.ChildPGID, w.ChildStartTicks
+		}
+	}
+	return current, store.SignalGoalProcesses(snap), nil
+}
+
+func (s *Server) toolStop(ctx context.Context, rawArgs json.RawMessage, target string) (any, error) {
 	var args struct {
 		GoalID string `json:"goal_id"`
 		DB     string `json:"db"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return nil, fmt.Errorf("invalid persist_pause arguments: %w", err)
+		return nil, fmt.Errorf("invalid stop arguments: %w", err)
 	}
 	goalID := strings.TrimSpace(args.GoalID)
 	if goalID == "" {
@@ -1847,58 +1905,14 @@ func (s *Server) toolPause(rawArgs json.RawMessage) (any, error) {
 	}
 	defer st.Close()
 
-	g, snap, err := st.PauseGoalWithProcesses(goalID)
+	g, signaled, err := StopGoal(ctx, st, goalID, target)
 	if err != nil {
 		return nil, err
 	}
-	if stateDir, sdErr := store.ResolveStateDir(); sdErr == nil {
-		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
-	}
-	signaled := store.SignalGoalProcesses(snap)
-	return map[string]any{
-		"goal_id":            g.ID,
-		"status":             g.Status,
-		"signaled_processes": signaled,
-		"db_path":            absDB,
-		"goal":               g,
-	}, nil
+	return stopResult(g, absDB, signaled), nil
 }
 
-func (s *Server) toolCancel(rawArgs json.RawMessage) (any, error) {
-	var args struct {
-		GoalID string `json:"goal_id"`
-		DB     string `json:"db"`
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return nil, fmt.Errorf("invalid persist_cancel arguments: %w", err)
-	}
-	goalID := strings.TrimSpace(args.GoalID)
-	if goalID == "" {
-		return nil, errors.New("goal_id is required")
-	}
-	if strings.HasPrefix(goalID, "-") {
-		return nil, fmt.Errorf("invalid goal_id %q", goalID)
-	}
-
-	st, absDB, err := openExistingValidatedStore(s.effectiveDB(args.DB), goalID, "", true, false)
-	if err != nil {
-		return nil, err
-	}
-	defer st.Close()
-
-	g, snap, err := st.CancelGoalWithProcesses(goalID)
-	if err != nil {
-		return nil, err
-	}
-	if stateDir, sdErr := store.ResolveStateDir(); sdErr == nil {
-		_ = store.RemoveArmedSessionByGoalID(stateDir, g.ID)
-	}
-	signaled := store.SignalGoalProcesses(snap)
-	return map[string]any{
-		"goal_id":            g.ID,
-		"status":             g.Status,
-		"signaled_processes": signaled,
-		"db_path":            absDB,
-		"goal":               g,
-	}, nil
+func stopResult(row *store.Goal, db string, signaled bool) map[string]any {
+	g := SafeGoal(row)
+	return map[string]any{"goal_id": g.ID, "status": g.Status, "signaled_processes": signaled, "db_path": safety.SanitizeText(db), "goal": g}
 }

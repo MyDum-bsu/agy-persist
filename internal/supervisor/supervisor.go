@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -139,6 +140,26 @@ func (s *Supervisor) RunGoal(ctx context.Context, goalID string) (*store.Goal, e
 
 func (s *Supervisor) ResumeGoal(ctx context.Context, goalID string, overrides store.ResumeOverrides) (*store.Goal, int, error) {
 	return s.start(ctx, goalID, &overrides)
+}
+
+// RunAdmitted drives an already promoted and attached generation. The caller
+// holds the workspace lock through this call and remains responsible for the
+// claim. Do not reacquire the lock or increment the generation a second time.
+func (s *Supervisor) RunAdmitted(ctx context.Context, goalID, stateDir, bootID, runToken string, runGen int64) (*store.Goal, error) {
+	// Check ownership before drive installs its deferred supervisor cleanup.
+	g, err := s.Store.GetGoal(goalID)
+	if err != nil {
+		return nil, err
+	}
+	if g.ExecutionMode != store.ModeSupervised || g.ArmedBindingID != "" {
+		return nil, store.ErrModeMismatch
+	}
+	if g.AdmissionIntentID == "" || runGen <= 0 || g.RunGen != runGen || g.SupervisorPID != os.Getpid() ||
+		runToken == "" || subtle.ConstantTimeCompare([]byte(g.RunToken), []byte(runToken)) != 1 {
+		return nil, store.ErrAdmissionLost
+	}
+	r := &goalRun{Supervisor: s, ctx: ctx, id: goalID, stateDir: stateDir, bootID: bootID, token: runToken, gen: runGen}
+	return r.drive()
 }
 
 func (s *Supervisor) start(ctx context.Context, goalID string, overrides *store.ResumeOverrides) (*store.Goal, int, error) {

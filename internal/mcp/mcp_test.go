@@ -49,90 +49,70 @@ func TestHelperDetachedSupervisor(t *testing.T) {
 		}
 		return ""
 	}
-	hasFlag := func(name string) bool {
-		for _, a := range args {
-			if a == name || strings.HasPrefix(a, name+"=") {
-				return true
+	goalID := flagVal("--goal-id")
+	if args[0] == "resume" && len(args) > 1 {
+		goalID = args[1]
+	} else if args[0] != "run" {
+		os.Exit(2)
+	}
+	db := flagVal("--db")
+	intent := flagVal("--intent-id")
+	fmt.Fprintf(os.Stdout, "[helper] %s goal_id=%s\n", args[0], goalID)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.GetGoal(goalID)
+	if err != nil || g.Status != store.StatusStarting || intent == "" || g.AdmissionIntentID != intent || flagVal("--expected-prev-gen") != fmt.Sprint(g.RunGen) {
+		t.Fatalf("detached child did not receive its own pending intent: %v", err)
+	}
+	ctx := context.Background()
+	// Force the losing child to exit only after another resume has finished.
+	if args[0] == "resume" && flagVal("--max-waves") == "9" {
+		if err := st.FailAdmission(ctx, goalID, intent); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db+".ready", []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for until := time.Now().Add(4 * time.Second); time.Now().Before(until); {
+			other, err := st.GetGoal(goalID)
+			if err == nil && other.Status == store.StatusComplete && other.AdmissionIntentID != intent {
+				os.Exit(1)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("no winning generation")
+	}
+	lock, err := store.AcquireWorkspaceLock(g.Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	g, err = st.PromoteAdmission(ctx, lock, goalID, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args[0] == "resume" {
+		if flagVal("--max-waves") == "10" {
+			if ok, err := st.TransitionGoalStatusIf(g.ID, g.RunGen, []string{store.StatusActive}, store.StatusComplete); !ok || err != nil {
+				t.Fatalf("fast completion: %v", err)
 			}
 		}
-		return false
+		return
 	}
-
-	switch args[0] {
-	case "run":
-		dbPath := flagVal("--db")
-		goalID := flagVal("--goal-id")
-		goalText := flagVal("--goal")
-		cwd := flagVal("--cwd")
-		verifyCmd := flagVal("--verify")
-		name := flagVal("--name")
-		yolo := hasFlag("--yolo")
-
-		fmt.Fprintf(os.Stdout, "[helper] starting detached run goal_id=%s yolo=%v\n", goalID, yolo)
-		st, err := store.Open(dbPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[helper] open db error: %v\n", err)
-			os.Exit(1)
-		}
-		g, err := st.CreateGoal(store.CreateGoalParams{
-			ID:        goalID,
-			Name:      name,
-			Objective: goalText,
-			Cwd:       cwd,
-			VerifyCmd: verifyCmd,
-			Yolo:      yolo,
-		})
-		if err != nil {
-			_ = st.Close()
-			fmt.Fprintf(os.Stderr, "[helper] create goal error: %v\n", err)
-			os.Exit(1)
-		}
-		gen, _, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), store.ProcessStartTicks(os.Getpid()))
-		if err != nil {
-			_ = st.Close()
-			os.Exit(1)
-		}
-		w, err := st.StartWave(g.ID, gen)
-		if err != nil {
-			_ = st.Close()
-			os.Exit(1)
-		}
-		_ = st.UpdateWaveUsage(g.ID, w.WaveNum, gen, store.TokenUsage{
-			InputTokens:     1000,
-			OutputTokens:    200,
-			ThinkingTokens:  100,
-			CacheReadTokens: 1000,
-			TotalTokens:     1300,
-		}, 2, 1.5)
-		_ = st.RecordToolMask(g.ID, w.WaveNum, gen, 4096, "run_command", filepath.Join(filepath.Dir(dbPath), "tool-logs", "sample.log"))
-		_ = st.Close()
-
-		// Stay briefly alive so pause/cancel tests can inspect the active goal cleanly, then exit.
-		time.Sleep(150 * time.Millisecond)
-		os.Exit(0)
-
-	case "resume":
-		if len(args) < 2 {
-			os.Exit(2)
-		}
-		goalID := args[1]
-		dbPath := flagVal("--db")
-		fmt.Fprintf(os.Stdout, "[helper] resuming goal_id=%s\n", goalID)
-		st, err := store.Open(dbPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[helper] open db error: %v\n", err)
-			os.Exit(1)
-		}
-		_, _, err = st.PrepareResume(goalID, store.ResumeOverrides{})
-		_ = st.Close()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[helper] prepare resume error: %v\n", err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-
-	default:
-		os.Exit(2)
+	w, err := st.StartWave(g.ID, g.RunGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateWaveUsage(g.ID, w.WaveNum, g.RunGen, store.TokenUsage{
+		InputTokens: 1000, OutputTokens: 200, ThinkingTokens: 100, CacheReadTokens: 1000, TotalTokens: 1300,
+	}, 2, 1.5); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordToolMask(g.ID, w.WaveNum, g.RunGen, 4096, "run_command", filepath.Join(filepath.Dir(db), "tool-logs", "sample.log")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -200,7 +180,291 @@ func callToolJSON(t *testing.T, srv *Server, toolName string, args map[string]an
 	return resultMap, isError
 }
 
+func TestStrictRawEnvelopeRejectsBeforeSideEffects(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv(hooks.EnvGoalID, "")
+	srv := NewServer("", nil)
+	srv.DefaultDB = filepath.Join(root, "db", "ledger.db")
+	srv.SelfBin = filepath.Join(root, "missing-executable")
+	const header = `{"jsonrpc":"2.0","id":42,"method":"tools/call",`
+	const valid = `{"name":"persist_start","arguments":{"goal":"test","verify":"true"}}`
+	frames := []string{
+		header + `"params":{},"params":` + valid + `}`,
+		header + `"params":` + valid + `,"Params":` + valid + `}`,
+		header + `"params":{"name":"persist_start","arguments":{},"arguments":{"goal":"test","verify":"true"}}}`,
+		header + `"params":{"name":"persist_start","arguments":{"goal":"test","verify":"true"},"_meta":{"nested":[{"a":1,"a":2}]}}}`,
+		header + `"params":{"name":"persist_list","arguments":{"Limit":5}}}`,
+	}
+	for _, fragment := range []string{
+		`"verify":"false","verify":"true"`, `"verify":"false","ver\u0069fy":"true"`,
+		`"verify_cmds":["false"],"verify_cmds":["true"]`, `"Verify":"true"`,
+		`"verify":"true","deliverable":"out"`, `"verify":null,"deliverables":["out"]`,
+		`"verify_cmds":null`, `"verify_cmds":[]`, `"verify_cmds":[],"deliverables":[]`,
+		`"verify":"true","verify_cmds":["true"]`, `"verify":"true","verify_cmds":[]`,
+		`"verify":"  "`, `"verify_cmds":["true",null]`, `"verify_cmds":["true","\t"]`,
+		`"verify":"true","deliverables":null`, `"deliverables":["out","  "]`, `"deliverables":[null]`,
+	} {
+		frames = append(frames, header+`"params":{"name":"persist_start","arguments":{"goal":"test",`+fragment+`}}}`,
+			header+`"params":{"name":"persist_arm","arguments":{"conversation_id":"chat","goal":"test",`+fragment+`}}}`)
+	}
+	for i, frame := range frames {
+		input := frame + "\n"
+		if i%2 != 0 {
+			input = fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(frame), frame)
+		}
+		if err := validateStrictJSON([]byte(frame)); !errors.Is(err, errInvalidParams) {
+			t.Fatalf("raw validator accepted %s: %v", frame, err)
+		}
+		resp := runRPCRequests(t, srv, input)
+		if len(resp) != 1 || resp[0]["id"] != float64(42) {
+			t.Fatalf("missing error response for %s: %+v", frame, resp)
+		}
+		problem, _ := resp[0]["error"].(map[string]any)
+		if problem["code"] != float64(-32602) || resp[0]["result"] != nil {
+			t.Fatalf("invalid frame not rejected at RPC boundary: %s: %+v", frame, resp)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("invalid frame had side effects: %s: %v %v", frame, entries, err)
+		}
+	}
+}
+
+func TestModeBoundariesRearmAndReassert(t *testing.T) {
+	root, cwd := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv(hooks.EnvGoalID, "")
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("", nil)
+	srv.DefaultDB = filepath.Join(stateDir, "ledger.db")
+	srv.SelfBin = filepath.Join(root, "must-not-launch")
+	args := map[string]any{"goal": "contract", "conversation_id": "chat", "cwd": cwd, "verify_cmds": []string{platformPassCmd(), platformFailCmd()}, "deliverables": []string{"proof.txt"}, "verify_timeout": 240}
+	for _, timeout := range []any{240, "240s", "151", "150.1s"} {
+		args["verify_timeout"] = timeout
+		res, failed := callToolJSON(t, srv, "persist_arm", args)
+		if !failed || !strings.Contains(fmt.Sprint(res["error"]), "150") {
+			t.Fatalf("unsafe timeout accepted: %+v", res)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("timeout rejection had side effects: %v %v", entries, err)
+		}
+	}
+	args["verify_timeout"] = "150s"
+	armed, failed := callToolJSON(t, srv, "persist_arm", args)
+	if failed {
+		t.Fatal(armed)
+	}
+	id := armed["goal_id"].(string)
+	before, err := store.LoadArmedSession(stateDir, "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(srv.DefaultDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.GetGoal(id)
+	if err != nil || len(g.VerifyCmds) != 2 || g.VerifyCmds[0] != platformPassCmd() || g.VerifyCmds[1] != platformFailCmd() {
+		t.Fatalf("ordered arm plan not persisted: %v", err)
+	}
+	status, failed := callToolJSON(t, srv, "persist_status", map[string]any{"goal_id": id})
+	hint, _ := status["reassert_hint"].(string)
+	if failed || !strings.Contains(hint, g.ContractDigest()) || !strings.Contains(hint, "proof.txt") || strings.Contains(hint, platformFailCmd()) {
+		t.Fatalf("unsafe or missing hint: %q", hint)
+	}
+	if result, failed := callToolJSON(t, srv, "persist_resume", map[string]any{"goal_id": id, "reconcile_mode": "supervised"}); !failed {
+		t.Fatalf("cross-mode resume: %v", result)
+	}
+	if result, failed := callToolJSON(t, srv, "persist_disarm", map[string]any{"conversation_id": "chat", "pause": true}); failed || result["status"] != store.StatusPaused {
+		t.Fatalf("pause: %v", result)
+	}
+	if result, failed := callToolJSON(t, srv, "persist_arm", map[string]any{"conversation_id": "other", "goal_id": id}); !failed {
+		t.Fatalf("foreign conversation rearmed: %+v", result)
+	}
+	if result, failed := callToolJSON(t, srv, "persist_arm", map[string]any{"conversation_id": "chat", "goal_id": id}); failed || result["status"] != store.StatusActive {
+		t.Fatalf("rearm: %+v", result)
+	}
+	after, err := store.LoadArmedSession(stateDir, "chat")
+	if err != nil || after.BindingID == "" || after.BindingID == before.BindingID || after.RunGen != before.RunGen+1 || after.RunToken == before.RunToken {
+		t.Fatalf("binding or generation not rotated: %v", err)
+	}
+	g, err = st.GetGoal(id)
+	if err != nil || st.ValidateArmedBinding(g, after) != nil {
+		t.Fatalf("invalid rearm: %v", err)
+	}
+	supervised, err := st.CreateGoal(store.CreateGoalParams{Objective: "no disarm", Cwd: t.TempDir(), VerifyCmd: platformPassCmd()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, failed := callToolJSON(t, srv, "persist_disarm", map[string]any{"goal_id": supervised.ID}); !failed || !strings.Contains(fmt.Sprint(res["error"]), "mode") {
+		t.Fatalf("supervised disarm not refused: %+v", res)
+	}
+	if _, err := st.DB().Exec(`UPDATE goals SET execution_mode='unknown',status='paused' WHERE id=? AND status='active'`, supervised.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"persist_resume", "persist_pause", "persist_cancel"} {
+		if res, failed := callToolJSON(t, srv, tool, map[string]any{"goal_id": supervised.ID}); !failed || !strings.Contains(fmt.Sprint(res["error"]), "mode") {
+			t.Fatalf("ambiguous mode allowed in %s: %+v", tool, res)
+		}
+	}
+	check, err := st.GetGoal(supervised.ID)
+	if err != nil || check.ExecutionMode != store.ModeUnknown || check.Status != store.StatusPaused || check.SettlementEpoch != 0 {
+		t.Fatalf("invalid request changed state: %v", err)
+	}
+}
+
+func TestConcurrentPersistResumeLoserCannotClaimFastTerminal(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv("MCP_DETACHED_HELPER", "1")
+	t.Setenv(hooks.EnvGoalID, "")
+	db := filepath.Join(root, "private", "ledger.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g, err := st.CreateGoal(store.CreateGoalParams{Objective: "race", Cwd: t.TempDir(), VerifyCmd: platformPassCmd()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.PauseGoal(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("", nil)
+	srv.DefaultDB, srv.SelfBin = db, os.Args[0]
+	srv.SelfPrefixArgs = []string{"-test.run=^TestHelperDetachedSupervisor$", "--"}
+	lost := make(chan error, 1)
+	go func() {
+		_, err := srv.toolResume(context.Background(), json.RawMessage(fmt.Sprintf(`{"goal_id":%q,"max_waves":9}`, g.ID)))
+		lost <- err
+	}()
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		if _, err := os.Stat(db + ".ready"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("loser did not release its admission: %v", <-lost)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	winner, failed := callToolJSON(t, srv, "persist_resume", map[string]any{"goal_id": g.ID, "max_waves": 10})
+	if failed || (winner["status"] != store.StatusComplete && winner["status"] != store.StatusActive) {
+		t.Fatalf("winner: %v", winner)
+	}
+	if err := <-lost; !errors.Is(err, store.ErrAdmissionLost) {
+		t.Fatalf("loser claimed concurrent fast terminal: %v", err)
+	}
+	final, err := st.GetGoal(g.ID)
+	if err != nil || final.Status != store.StatusComplete || final.AdmissionIntentID != winner["intent_id"] || final.RunGen != g.RunGen+1 {
+		t.Fatalf("winner was modified by losing child: %v", err)
+	}
+}
+
+func TestDetachedStartingTimeoutAndFailedLaunchCleanup(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv(hooks.EnvGoalID, "")
+	st, err := store.Open(filepath.Join(root, "db", "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	g, err := st.BeginAdmission(ctx, store.CreateGoalParams{Objective: "timeout", Cwd: t.TempDir(), VerifyCmd: platformPassCmd()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, err := awaitAdmission(ctx, st, g, make(chan error), time.Millisecond); err != nil || status != "starting_timeout" {
+		t.Fatalf("unpromoted status: %q %v", status, err)
+	}
+	srv := NewServer("", nil)
+	srv.SelfBin = filepath.Join(root, "missing-executable")
+	if _, err := srv.launchDetached(ctx, st, g, []string{"run", "--goal-id", g.ID}); err == nil {
+		t.Fatal("launch should fail")
+	}
+	if _, err := st.GetGoal(g.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pending goal leaked: %v", err)
+	}
+}
+
+func TestMCPSanitizesLegacyRowsAndReportsReadFaults(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv(hooks.EnvGoalID, "")
+	srv := NewServer("", nil)
+	srv.DefaultDB = filepath.Join(root, "db", "ledger.db")
+	st, err := store.Open(srv.DefaultDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const secret = "API_KEY=LegacyMcpCanary"
+	g, err := st.CreateGoal(store.CreateGoalParams{Objective: secret, Name: secret, Cwd: t.TempDir(), VerifyCmd: "echo privateCommandCanary", Model: secret, Effort: secret, Deliverables: []string{secret}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, token, err := st.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := st.StartWave(g.ID, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE goals SET last_error_tail=?, last_verify_summary=?,last_verify_status=? WHERE id=?`, secret, token, secret, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`UPDATE waves SET error=?, conversation_id=?, handoff_reason=?,termination_reason=? WHERE id=?`, secret, secret, token, secret, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.LogEvent(g.ID, w.WaveNum, secret, "old check: echo privateCommandCanary; "+secret, map[string]any{"verify_cmds": []string{"privateCommandCanary"}, "run_token": token}); err != nil {
+		t.Fatal(err)
+	}
+	observed := secret
+	if err := st.RecordWaveReceipt(store.WaveReceipt{GoalID: g.ID, RunGen: gen, WaveNum: w.WaveNum, ObservedModel: &observed, ObservedEffort: &observed, ResetReason: secret, ExecutionOutcome: secret}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"persist_status", "persist_list", "persist_pause", "persist_cancel"} {
+		args := map[string]any{}
+		if tool != "persist_list" {
+			args["goal_id"] = g.ID
+		}
+		res, failed := callToolJSON(t, srv, tool, args)
+		raw, err := json.Marshal(res)
+		if failed || err != nil || !bytes.Contains(raw, []byte("[REDACTED]")) {
+			t.Fatalf("%s did not return a sanitized result: %v", tool, err)
+		}
+		for _, bad := range []string{"LegacyMcpCanary", "privateCommandCanary", "verify_cmd", "run_token", token} {
+			if bytes.Contains(raw, []byte(bad)) {
+				t.Fatalf("%s leaked protected data", tool)
+			}
+		}
+	}
+	for _, table := range []string{"wave_receipts", "events", "waves"} {
+		if _, err := st.DB().Exec(`ALTER TABLE ` + table + ` RENAME TO missing_` + table); err != nil {
+			t.Fatal(err)
+		}
+		res, failed := callToolJSON(t, srv, "persist_status", map[string]any{"goal_id": g.ID})
+		if !failed || !strings.Contains(fmt.Sprint(res["error"]), table) {
+			t.Fatalf("read failure for %s swallowed: %+v", table, res)
+		}
+	}
+}
+
 func TestInitializeFramingAndToolsList(t *testing.T) {
+	if version := NewServer("", nil).Version; version != "0.3.0" {
+		t.Fatalf("unexpected default version: %s", version)
+	}
 	var stderr bytes.Buffer
 	srv := NewServer("0.2.0", &stderr)
 
@@ -490,7 +754,7 @@ func TestDetachedStartStatusListPauseResumeCancelLifecycle(t *testing.T) {
 		"wall_budget": "2h",
 		"db":          dbPath,
 	})
-	if isErr || resumed["status"] != "resuming" {
+	if isErr || resumed["status"] != store.StatusActive || resumed["intent_id"] == started["intent_id"] {
 		t.Fatalf("persist_resume failed: isErr=%v resp=%+v", isErr, resumed)
 	}
 
@@ -728,7 +992,7 @@ func TestPersistArmDisarmInSessionLifecycle(t *testing.T) {
 	if err := hooks.HandleSessionStart(context.Background(), strings.NewReader(ssPayload), &hookOut); err != nil {
 		t.Fatalf("armed SessionStart error: %v", err)
 	}
-	if !strings.Contains(hookOut.String(), "in-session mode") || !strings.Contains(hookOut.String(), goalIDA) {
+	if !strings.Contains(hookOut.String(), "DATA_ONLY") || !strings.Contains(hookOut.String(), "contract_digest") || !strings.Contains(hookOut.String(), goalIDA) {
 		t.Fatalf("expected SessionStart injection for armed goal, got %s", hookOut.String())
 	}
 
@@ -744,7 +1008,7 @@ func TestPersistArmDisarmInSessionLifecycle(t *testing.T) {
 		t.Fatalf("armed PostToolUse error: %v", err)
 	}
 	var ptOut hooks.PostToolUseOutput
-	if err := json.Unmarshal(hookOut.Bytes(), &ptOut); err != nil || ptOut.OverwriteResult == nil || !strings.Contains(*ptOut.OverwriteResult, "agy-persist masked") {
+	if err := json.Unmarshal(hookOut.Bytes(), &ptOut); err != nil || ptOut.OverwriteResult == nil || len(*ptOut.OverwriteResult) > 64 || !strings.Contains(*ptOut.OverwriteResult, "...") {
 		t.Fatalf("expected Observation Masking overwriteResult on armed conv-alpha, got %s", hookOut.String())
 	}
 

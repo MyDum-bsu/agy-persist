@@ -15,9 +15,262 @@ import (
 	"time"
 
 	"agy-persist/internal/hooks"
+	"agy-persist/internal/mcp"
 	"agy-persist/internal/store"
 	_ "modernc.org/sqlite"
 )
+
+func TestDetachedMCPUsesActualCLIIntent(t *testing.T) {
+	clearTestEnv(t)
+	t.Setenv("MCP_CLI_TEST_HELPER", "1")
+	cwd := t.TempDir()
+	db := filepath.Join(t.TempDir(), "state", "ledger.db")
+	agy := filepath.Join(t.TempDir(), "fake-agy")
+	if err := os.WriteFile(agy, []byte(`#!/bin/sh
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := mcp.NewServer("", nil)
+	srv.DefaultDB = db
+	srv.SelfBin, srv.SelfPrefixArgs = os.Args[0], []string{"-test.run=^TestHelperHookProcess$", "--"}
+	call := func(name string, args map[string]any) (id, intent string) {
+		t.Helper()
+		req, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": name, "arguments": args}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := srv.Serve(context.Background(), bytes.NewReader(append(req, '\n')), &out); err != nil {
+			t.Fatal(err)
+		}
+		var frame struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &frame); err != nil || frame.Result.IsError || len(frame.Result.Content) != 1 {
+			t.Fatalf("%s: %s", name, out.String())
+		}
+		var payload struct {
+			ID     string `json:"goal_id"`
+			Intent string `json:"intent_id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(frame.Result.Content[0].Text), &payload); err != nil || payload.ID == "" || !uuidV4.MatchString(payload.Intent) || payload.Status == "starting_timeout" {
+			t.Fatalf("unconfirmed %s: %s", name, out.String())
+		}
+		return payload.ID, payload.Intent
+	}
+	id, intent := call("persist_start", map[string]any{"goal": "two detached runs", "cwd": cwd, "verify_cmds": []string{"test -s ready", "echo passed > verified"}, "max_waves": 1, "agy_bin": agy})
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	waitFor := func(want string, gen int64, expectedIntent string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			g, err := st.GetGoal(id)
+			if err == nil && g.Status == want && g.SupervisorPID == 0 && g.RunGen == gen && g.AdmissionPrevGen == gen-1 && g.AdmissionIntentID == expectedIntent {
+				if lock, err := store.AcquireWorkspaceLock(cwd); err == nil {
+					lock.Release()
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("detached CLI did not finish its own generation %d as %s", gen, want)
+	}
+	waitFor(store.StatusBlocked, 1, intent)
+	if err := os.WriteFile(filepath.Join(cwd, "ready"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resumed, nextIntent := call("persist_resume", map[string]any{"goal_id": id, "max_waves": 2})
+	if id != resumed || intent == nextIntent {
+		t.Fatal("resume reused an admission or changed the goal")
+	}
+	waitFor(store.StatusComplete, 2, nextIntent)
+	if data, err := os.ReadFile(filepath.Join(cwd, "verified")); err != nil || string(data) != "passed\n" {
+		t.Fatalf("detached ordered gate: %q %v", data, err)
+	}
+}
+
+func TestCLIStopTerminatesActiveVerifier(t *testing.T) {
+	for _, command := range []string{"pause", "cancel"} {
+		t.Run(command, func(t *testing.T) {
+			clearTestEnv(t)
+			cwd := t.TempDir()
+			db := filepath.Join(t.TempDir(), "state", "ledger.db")
+			agy := filepath.Join(t.TempDir(), "fake-agy")
+			if err := os.WriteFile(agy, []byte(`#!/bin/sh
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var out, diag bytes.Buffer
+			done := make(chan int, 1)
+			go func() {
+				done <- runCLI(ctx, []string{"run", "--goal-id", "live", "--goal", "long check", "--cwd", cwd, "--db", db, "--agy-bin", agy, "--verify", "echo started > ready; exec sleep 30", "--verify", "touch forbidden", "--json"}, strings.NewReader(""), &out, &diag)
+			}()
+			for deadline := time.Now().Add(8 * time.Second); ; {
+				if _, err := os.Stat(filepath.Join(cwd, "ready")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					cancel()
+					<-done
+					t.Fatalf("verifier never released: %s", diag.String())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			st, err := store.Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			wave, err := st.GetWave("live", 1)
+			if err != nil || wave.VerifyPID <= 1 || wave.VerifyStartTicks == "" {
+				t.Fatalf("verifier not registered: %v", err)
+			}
+			var stopped, stopErr bytes.Buffer
+			if code := runCLI(ctx, []string{command, "live", "--json", "--db", db}, strings.NewReader(""), &stopped, &stopErr); code != 0 {
+				t.Fatalf("stop failed: %d %s", code, stopErr.String())
+			}
+			select {
+			case code := <-done:
+				if code == 0 {
+					t.Fatal("revoked verifier completed the run")
+				}
+			case <-time.After(6 * time.Second):
+				t.Fatal("supervisor did not exit after verifier revoke")
+			}
+			if !store.IsProcessConfirmedDead(wave.VerifyPID, wave.VerifyStartTicks) {
+				t.Fatal("verifier survived revocation")
+			}
+			if _, err := os.Stat(filepath.Join(cwd, "forbidden")); !os.IsNotExist(err) {
+				t.Fatal("a later gate ran after cancellation")
+			}
+			want := store.StatusPaused
+			if command == "cancel" {
+				want = store.StatusCanceled
+			}
+			g, err := st.GetGoal("live")
+			if err != nil || g.Status != want || g.SettlementEpoch == 0 {
+				t.Fatalf("unfenced disposition: %v", err)
+			}
+		})
+	}
+}
+
+func TestCLIOrderedVerifyAndGenerationBoundResume(t *testing.T) {
+	clearTestEnv(t)
+	cwd := t.TempDir()
+	db := filepath.Join(t.TempDir(), "state", "ledger.db")
+	agy := filepath.Join(t.TempDir(), "fake-agy")
+	if err := os.WriteFile(agy, []byte(`#!/bin/sh
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","num_turns":1,"finished_reason":"NO_TOOL_CALL"}}'
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := func(want int, args ...string) store.Goal {
+		t.Helper()
+		var out, diag bytes.Buffer
+		code := runCLI(context.Background(), append(args, "--db", db, "--json"), strings.NewReader(""), &out, &diag)
+		if code != want {
+			t.Fatalf("%s: code=%d, want=%d; %s", args[0], code, want, diag.String())
+		}
+		for _, bad := range []string{"SecretEchoCanary", "privateCommandCanary", `"verify_cmd"`, `"verify_cmds"`, `"run_token"`} {
+			if strings.Contains(out.String()+diag.String(), bad) {
+				t.Fatalf("%s leaked %q", args[0], bad)
+			}
+		}
+		var goal store.Goal
+		if want != 1 {
+			if err := json.Unmarshal(out.Bytes(), &goal); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return goal
+	}
+	first := "  printf 'first\\n' >> trace; test -s ready  "
+	second := "printf 'second\\n' >> trace; : privateCommandCanary"
+	blocked := cli(2, "run", "--goal", "API_KEY=SecretEchoCanary", "--verify", first, "--verify="+second, "--cwd", cwd, "--agy-bin", agy, "--max-waves", "1")
+	if blocked.Status != store.StatusBlocked || blocked.RunGen != 1 || !uuidV4.MatchString(blocked.AdmissionIntentID) {
+		t.Fatalf("first generation: status=%s gen=%d", blocked.Status, blocked.RunGen)
+	}
+	if data, err := os.ReadFile(filepath.Join(cwd, "trace")); err != nil || string(data) != "first\n" {
+		t.Fatalf("first failed gate did not stop execution: %q %v", data, err)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	row, err := st.GetGoal(blocked.ID)
+	if err != nil || len(row.VerifyCmds) != 2 || row.VerifyCmds[0] != first || row.VerifyCmds[1] != second {
+		t.Fatalf("contract changed before execution: %v", err)
+	}
+	if _, err := st.DB().Exec(`UPDATE goals SET execution_mode='unknown',yolo=1,yolo_explicit=0 WHERE id=?`, blocked.ID); err != nil {
+		t.Fatal(err)
+	}
+	cli(1, "resume", blocked.ID, "--yolo=false")
+	cli(1, "resume", blocked.ID, "--reconcile-mode=supervised")
+	row, err = st.GetGoal(blocked.ID)
+	if err != nil || row.RunGen != 1 || row.ExecutionMode != store.ModeUnknown || row.YoloExplicit {
+		t.Fatalf("reconciliation granted implicit consent or changed ownership: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "ready"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	complete := cli(0, "resume", blocked.ID, "--reconcile-mode=supervised", "--yolo=false", "--max-waves", "2")
+	if complete.Status != store.StatusComplete || complete.ExecutionMode != store.ModeSupervised || complete.Yolo || complete.RunGen != 2 || complete.AdmissionPrevGen != 1 || complete.AdmissionIntentID == blocked.AdmissionIntentID {
+		t.Fatalf("resumed generation: status=%s gen=%d", complete.Status, complete.RunGen)
+	}
+	if data, err := os.ReadFile(filepath.Join(cwd, "trace")); err != nil || string(data) != "first\nfirst\nsecond\n" {
+		t.Fatalf("wrong verify order: %q %v", data, err)
+	}
+}
+
+func TestCLIRejectsClaimedWorkspaceAcrossDBs(t *testing.T) {
+	clearTestEnv(t)
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	owner, err := store.Open(filepath.Join(t.TempDir(), "owner", "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	winner, err := owner.ArmGoal(context.Background(), stateDir, store.CreateGoalParams{ID: "shared", Objective: "armed owner", Cwd: cwd, VerifyCmd: "exit 0"}, "claim-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "other", "ledger.db")
+	var out, diag bytes.Buffer
+	code := runCLI(context.Background(), []string{"run", "--goal-id", winner.ID, "--goal", "contender", "--verify", "exit 0", "--cwd", cwd, "--db", other, "--agy-bin", "/bin/false"}, strings.NewReader(""), &out, &diag)
+	if code != 1 || !strings.Contains(diag.String(), store.ErrWorkspaceLocked.Error()) {
+		t.Fatalf("cross-DB admission: code=%d %s", code, diag.String())
+	}
+	loser, err := store.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loser.Close()
+	if goals, err := loser.ListGoals(10); err != nil || len(goals) != 0 {
+		t.Fatalf("phantom contender: count=%d err=%v", len(goals), err)
+	}
+	if g, err := owner.GetGoal(winner.ID); err != nil || g.Status != store.StatusActive || g.RunGen != 1 {
+		t.Fatalf("winner disturbed: %v", err)
+	}
+}
 
 func TestCLIEndToEndRunStatusListReportPauseCancelResumeHook(t *testing.T) {
 	clearTestEnv(t)
@@ -659,6 +912,9 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-leg","status":"
 		if _, err := raw.Exec(`INSERT INTO goals(id, objective, cwd, verify_cmd, deliverables_json, yolo, agy_bin, status, created_at, updated_at) VALUES ('v1-yolo', 'legacy yolo', ?, 'true', '[]', 1, ?, 'paused', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, cwd, fakeAgy); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := raw.Exec(`UPDATE goals SET name='API_KEY=BeforeMigrationCanary', last_error_tail='password=BeforeMigrationCanary' WHERE id='v1-yolo'`); err != nil {
+			t.Fatal(err)
+		}
 		raw.Close()
 		if err := os.Chmod(dbPath, 0o600); err != nil {
 			t.Fatal(err)
@@ -671,6 +927,13 @@ printf '%%s\n' '{"event":"result","result":{"conversation_id":"c-leg","status":"
 		}
 		if _, err := os.Stat(argsLog); !os.IsNotExist(err) {
 			t.Fatalf("legacy v1 empty-gate resume launched a wave before failing!")
+		}
+
+		// A pre-v6 row need not have been sanitized at write time.
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(context.Background(), []string{"status", "v1-yolo", "--json", "--db", dbPath}, strings.NewReader(""), &out, &errBuf); code != 0 || strings.Contains(out.String(), "BeforeMigrationCanary") || !strings.Contains(out.String(), "[REDACTED]") {
+			t.Fatalf("legacy row was not sanitized on read: code=%d stderr=%s", code, errBuf.String())
 		}
 
 		// Legacy yolo=1 WITHOUT --yolo MUST fail without launching any wave!
@@ -781,7 +1044,8 @@ printf '{"event":"result","result":{"conversation_id":"c-ucni","status":"ERROR",
 			t.Fatalf("expected non-zero exit for unknown hook")
 		}
 
-		// Authenticated internal error: place a regular file at <stateDir>/tool-logs so PostToolUse cannot create dir!
+		// Authenticate against a real ledger, then distinguish optional spill
+		// failure from loss of authoritative storage.
 		cwd := t.TempDir()
 		stateDir := filepath.Join(t.TempDir(), "state")
 		dbPath := filepath.Join(stateDir, "ledger.db")
@@ -803,7 +1067,7 @@ printf '{"event":"result","result":{"conversation_id":"c-ucni","status":"ERROR",
 		}
 		st.Close()
 
-		// Obstruct tool-logs directory with a regular file to trigger an authenticated dispatch error.
+		// Obstruct the custom ledger's spill directory with a regular file.
 		if err := os.WriteFile(filepath.Join(stateDir, "tool-logs"), []byte("blocker"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -814,12 +1078,28 @@ printf '{"event":"result","result":{"conversation_id":"c-ucni","status":"ERROR",
 		t.Setenv(hooks.EnvToken, tok)
 		t.Setenv(hooks.EnvDBPath, dbPath)
 
-		payload := fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"%s","cwd":%q}`, strings.Repeat("Z", 128), cwd)
-		out.Reset()
-		errBuf.Reset()
-		if code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(payload), &out, &errBuf); code == 0 {
-			t.Fatalf("expected non-zero exit code on authenticated PostToolUse internal error, got 0 (stderr=%s)", errBuf.String())
-		}
+		payload := fmt.Sprintf(`{"toolCall":{"id":"t1","name":"run_command"},"stepIdx":1,"result":"API_KEY=spillCanary%s","cwd":%q}`, strings.Repeat("Z", 128), cwd)
+		t.Run("obstructed_spill_returns_bounded_preview", func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(payload), &out, &errBuf)
+			var result hooks.PostToolUseOutput
+			if code != 0 || json.Unmarshal(out.Bytes(), &result) != nil || result.OverwriteResult == nil {
+				t.Fatalf("spill fallback: code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+			}
+			if preview := *result.OverwriteResult; len(preview) > g.MaskBytes || strings.Contains(preview, "spillCanary") || !strings.Contains(preview, "log unavailable") {
+				t.Fatalf("unsafe spill fallback: %q", preview)
+			}
+		})
+		t.Run("corrupt_authenticated_ledger_fails", func(t *testing.T) {
+			if err := os.WriteFile(dbPath, bytes.Repeat([]byte("bad ledger"), 512), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			code := runCLI(context.Background(), []string{"hook", "post-tool-use"}, strings.NewReader(payload), &out, &errBuf)
+			if code == 0 || errBuf.Len() == 0 || strings.TrimSpace(out.String()) != "{}" {
+				t.Fatalf("corrupt ledger: code=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+			}
+		})
 	})
 }
 

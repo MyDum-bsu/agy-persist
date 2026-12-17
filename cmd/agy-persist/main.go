@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"text/tabwriter"
@@ -17,13 +18,14 @@ import (
 
 	"agy-persist/internal/hooks"
 	"agy-persist/internal/mcp"
+	"agy-persist/internal/safety"
 	"agy-persist/internal/store"
 	"agy-persist/internal/supervisor"
 	"agy-persist/internal/verify"
 )
 
 var (
-	version = "0.2.0"
+	version = "0.3.0"
 	commit  = "dev"
 )
 
@@ -35,10 +37,7 @@ func (s *stringSliceFlag) String() string {
 
 func (s *stringSliceFlag) Set(val string) error {
 	if strings.TrimSpace(val) == "" {
-		return errors.New("deliverable path cannot be empty or whitespace")
-	}
-	if val != strings.TrimSpace(val) {
-		return fmt.Errorf("deliverable path %q has leading or trailing whitespace", val)
+		return errors.New("gate cannot be empty or whitespace")
 	}
 	*s = append(*s, val)
 	return nil
@@ -52,7 +51,17 @@ func main() {
 	os.Exit(code)
 }
 
+type diagnosticWriter struct{ io.Writer }
+
+func (w diagnosticWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(w.Writer, safety.SanitizeText(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	stderr = diagnosticWriter{stderr}
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 1
@@ -67,10 +76,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return cmdStatus(args[1:], stdout, stderr)
 	case "list":
 		return cmdList(args[1:], stdout, stderr)
-	case "pause":
-		return cmdPause(args[1:], stdout, stderr)
-	case "cancel":
-		return cmdCancel(args[1:], stdout, stderr)
+	case "pause", "cancel":
+		return cmdStop(ctx, args[0], args[1:], stdout, stderr)
 	case "report":
 		return cmdReport(args[1:], stdout, stderr)
 	case "hook":
@@ -78,6 +85,10 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	case "mcp":
 		return cmdMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "usage: agy-persist version")
+			return 1
+		}
 		fmt.Fprintf(stdout, "agy-persist %s (%s, %s %s/%s)\n", version, commit, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "help", "--help", "-h":
@@ -136,7 +147,7 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 		}
 		posArgs = append(posArgs, a)
 	}
-	return append(flagArgs, posArgs...)
+	return append(append(flagArgs, "--"), posArgs...)
 }
 
 func exitCodeForGoal(g *store.Goal) int {
@@ -241,6 +252,28 @@ func validateRunDBPath(dbPath, absCwd string) (string, error) {
 	return resolvedDB, nil
 }
 
+var uuidV4 = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
+
+type admissionFlags struct {
+	intent string
+	prev   int64
+}
+
+func (a *admissionFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&a.intent, "intent-id", "", "Existing detached admission UUID")
+	fs.Int64Var(&a.prev, "expected-prev-gen", -1, "Expected generation before detached admission")
+}
+
+func (a admissionFlags) valid(fs *flag.FlagSet) bool {
+	var specified bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "intent-id" || f.Name == "expected-prev-gen" {
+			specified = true
+		}
+	})
+	return !specified || uuidV4.MatchString(a.intent) && a.prev >= 0
+}
+
 func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -248,7 +281,8 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var (
 		goalText                string
 		goalFile                string
-		verifyCmd               string
+		verifyCmds              stringSliceFlag
+		admission               admissionFlags
 		cwd                     string
 		model                   string
 		effort                  string
@@ -275,7 +309,8 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	fs.StringVar(&goalText, "goal", "", "Objective text for the persistent goal")
 	fs.StringVar(&goalFile, "goal-file", "", "Path to a file containing the objective text")
-	fs.StringVar(&verifyCmd, "verify", "", "Mechanical verification shell command (must exit 0)")
+	fs.Var(&verifyCmds, "verify", "Mechanical verification shell command (repeatable, run in order; each must exit 0)")
+	admission.register(fs)
 	fs.StringVar(&cwd, "cwd", "", "Working directory for the goal (defaults to current directory)")
 	fs.StringVar(&model, "model", "gemini-4-neon", "Antigravity model name")
 	fs.StringVar(&effort, "effort", "xhigh", "Reasoning effort (empty omits --effort)")
@@ -303,6 +338,28 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if fs.NArg() != 0 || !admission.valid(fs) {
+		fmt.Fprintln(stderr, "run requires zero positional arguments and paired admission flags")
+		return 1
+	}
+	if admission.intent != "" {
+		// The MCP parent has already persisted the complete contract. Never
+		// let arguments silently replace it on the detached child path.
+		valid := admission.prev == 0 && isValidGoalID(goalID)
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "goal-id", "db", "intent-id", "expected-prev-gen", "json", "quiet":
+			default:
+				valid = false
+			}
+		})
+		if !valid {
+			fmt.Fprintln(stderr, "invalid detached run flags")
+			return 1
+		}
+		return runExistingIntent(ctx, dbPath, goalID, admission, store.ResumeOverrides{}, asJSON, quiet, stdout, stderr)
+	}
+
 	if strings.TrimSpace(goalText) == "" && strings.TrimSpace(goalFile) != "" {
 		b, err := os.ReadFile(goalFile)
 		if err != nil {
@@ -311,7 +368,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		goalText = string(b)
 	}
-	if strings.TrimSpace(goalID) != "" {
+	if goalID != "" {
 		goalID = strings.TrimSpace(goalID)
 		if !isValidGoalID(goalID) {
 			fmt.Fprintf(stderr, "error: invalid --goal-id %q (only ASCII letters, digits, '-', '_' allowed, max 128 chars)\n", goalID)
@@ -322,12 +379,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: --goal or --goal-file is required")
 		return 1
 	}
-	if strings.TrimSpace(verifyCmd) == "" && len(deliverables) == 0 {
+	if len(verifyCmds) == 0 && len(deliverables) == 0 {
 		fmt.Fprintln(stderr, "error: at least one verification gate is required (--verify or --deliverable)")
 		return 1
 	}
-	if err := verify.ValidateDeliverables(deliverables); err != nil {
-		fmt.Fprintf(stderr, "error: invalid --deliverable: %v\n", err)
+	if err := (verify.GatePlan{VerifyCmds: verifyCmds, Deliverables: deliverables}).Validate(); err != nil {
+		fmt.Fprintf(stderr, "error: invalid verification gate: %v\n", err)
 		return 1
 	}
 	if err := supervisor.ValidateModel(model); err != nil {
@@ -386,12 +443,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	goal, err := st.CreateGoal(store.CreateGoalParams{
+	goal, err := st.BeginAdmission(ctx, store.CreateGoalParams{
 		ID:                      goalID,
 		Name:                    name,
 		Objective:               goalText,
 		Cwd:                     absCwd,
-		VerifyCmd:               verifyCmd,
+		VerifyCmds:              verifyCmds,
 		Deliverables:            deliverables,
 		Model:                   model,
 		Effort:                  effort,
@@ -414,29 +471,128 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	return runPending(ctx, st, goal, store.ResumeOverrides{}, asJSON, quiet, stdout, stderr)
+}
+
+func runExistingIntent(ctx context.Context, dbPath, id string, admission admissionFlags, opts store.ResumeOverrides, asJSON, quiet bool, stdout, stderr io.Writer) int {
+	st, _, err := openExistingValidatedCLIStore(dbPath, id, "", true, true)
+	if err != nil {
+		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+	g, err := st.GetGoal(id)
+	if err != nil {
+		fmt.Fprintf(stderr, "error reading admission: %v\n", err)
+		return 1
+	}
+	if g.Status != store.StatusStarting || g.AdmissionIntentID != admission.intent || g.AdmissionPrevGen != admission.prev || g.RunGen != admission.prev || g.ExecutionMode != store.ModeSupervised || g.ArmedBindingID != "" {
+		fmt.Fprintln(stderr, store.ErrAdmissionLost)
+		return 1
+	}
+	return runPending(ctx, st, g, opts, asJSON, quiet, stdout, stderr)
+}
+
+func runPending(ctx context.Context, st *store.Store, pending *store.Goal, opts store.ResumeOverrides, asJSON, quiet bool, stdout, stderr io.Writer) int {
 	var logger io.Writer
 	if !quiet {
+		logger = stdout
 		if asJSON {
 			logger = stderr
-		} else {
-			logger = stdout
 		}
 	}
 	sup := supervisor.New(st, logger)
 	sup.EnableOSC = !quiet && !asJSON && supervisor.IsTerminal(logger)
-	finalGoal, err := sup.RunGoal(ctx, goal.ID)
+	finalGoal, err := runSupervised(ctx, sup, pending, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "supervisor error: %v\n", err)
 		return 1
 	}
-
 	if asJSON {
-		_ = writeJSONOut(stdout, finalGoal)
+		if writeJSONOut(stdout, mcp.SafeGoal(finalGoal)) != 0 {
+			return 1
+		}
 	} else {
-		waves, _ := st.ListWaves(finalGoal.ID)
-		printGoalStatus(stdout, finalGoal, waves)
+		waves, err := st.ListWaves(finalGoal.ID)
+		if err != nil {
+			fmt.Fprintf(stderr, "error listing waves: %v\n", err)
+			return 1
+		}
+		printGoalStatus(stdout, mcp.SafeGoal(finalGoal), len(waves))
 	}
 	return exitCodeForGoal(finalGoal)
+}
+
+func runSupervised(ctx context.Context, sup *supervisor.Supervisor, pending *store.Goal, opts store.ResumeOverrides) (final *store.Goal, err error) {
+	st := sup.Store
+	promoted := false
+	defer func() {
+		if !promoted {
+			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = errors.Join(err, st.FailAdmission(cleanup, pending.ID, pending.AdmissionIntentID))
+		}
+	}()
+	if err := supervisor.ValidateModel(pending.Model); err != nil {
+		return nil, err
+	}
+	if err := pending.GatePlan().Validate(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stateDir, err := store.ResolveStateDir()
+	if err != nil {
+		return nil, err
+	}
+	bootID, err := store.CurrentBootID()
+	if err != nil {
+		return nil, err
+	}
+	pid := os.Getpid()
+	ticks := store.ProcessStartTicks(pid)
+	if ticks == "" {
+		return nil, store.ErrUnresolvedProcessOwnership
+	}
+	lock, err := store.AcquireWorkspaceLock(pending.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	g, err := st.PromoteAdmission(ctx, lock, pending.ID, pending.AdmissionIntentID, opts)
+	if err != nil {
+		return nil, err
+	}
+	promoted = true
+	if g.AdmissionIntentID != pending.AdmissionIntentID || g.RunGen != pending.RunGen+1 {
+		return nil, store.ErrAdmissionLost
+	}
+	// After promotion a cancellation must reach the drive loop, not strand
+	// a generation in the short window before its PID becomes visible.
+	attach, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	pgid := 0
+	if runtime.GOOS == "windows" {
+		pgid = pid
+	}
+	err = st.AttachSupervisor(attach, g.ID, g.AdmissionIntentID, g.RunGen, pid, pgid, ticks)
+	cancel()
+	if err == nil {
+		final, err = sup.RunAdmitted(ctx, g.ID, stateDir, bootID, g.RunToken, g.RunGen)
+	} else {
+		current, readErr := st.GetGoal(g.ID)
+		if readErr == nil && current.RunGen == g.RunGen && current.AdmissionIntentID == g.AdmissionIntentID {
+			final = current
+			if current.Status == store.StatusActive && current.SupervisorPID == 0 {
+				final, _, readErr = mcp.StopGoal(context.Background(), st, g.ID, store.StatusPaused)
+			}
+		}
+		err = errors.Join(err, readErr)
+	}
+	if final != nil && final.Status != store.StatusActive && final.Status != store.StatusUsageLimited {
+		err = errors.Join(err, st.ReleaseClaim(lock, g.ID, g.AdmissionIntentID))
+	}
+	return final, err
 }
 
 func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -444,6 +600,8 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 
 	var (
+		admission     admissionFlags
+		reconcileMode string
 		dbPath        string
 		agyBin        string
 		maxWaves      int
@@ -457,6 +615,8 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		quiet         bool
 	)
 	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
+	admission.register(fs)
+	fs.StringVar(&reconcileMode, "reconcile-mode", "", "Reconcile an unknown legacy mode as supervised (separate from --yolo)")
 	fs.StringVar(&agyBin, "agy-bin", "", "Optional override for agy binary path")
 	fs.IntVar(&maxWaves, "max-waves", 0, "Optional override for max waves")
 	fs.DurationVar(&quotaBackoff, "quota-backoff", 0, "Optional override for quota backoff")
@@ -472,8 +632,8 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := fs.Parse(reordered); err != nil {
 		return 1
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: agy-persist resume <goal-id> [flags]")
+	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) || !admission.valid(fs) || (reconcileMode != "" && reconcileMode != store.ModeSupervised) {
+		fmt.Fprintln(stderr, "usage: agy-persist resume <goal-id> [--reconcile-mode=supervised] [flags]")
 		return 1
 	}
 	goalID := fs.Arg(0)
@@ -506,13 +666,6 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 	})
 
-	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, true)
-	if err != nil {
-		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
-		return 1
-	}
-	defer st.Close()
-
 	overrides := store.ResumeOverrides{
 		AgyBin:           agyBin,
 		MaxWaves:         maxWaves,
@@ -527,32 +680,26 @@ func cmdResume(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		overrides.Yolo = &y
 	}
 
-	var logger io.Writer
-	if !quiet {
-		if asJSON {
-			logger = stderr
-		} else {
-			logger = stdout
-		}
+	if admission.intent != "" {
+		return runExistingIntent(ctx, dbPath, goalID, admission, overrides, asJSON, quiet, stdout, stderr)
 	}
-	sup := supervisor.New(st, logger)
-	sup.EnableOSC = !quiet && !asJSON && supervisor.IsTerminal(logger)
-	finalGoal, recovered, err := sup.ResumeGoal(ctx, goalID, overrides)
-	if !quiet && recovered > 0 {
-		fmt.Fprintf(logger, "[agy-persist] recovered %d orphaned active wave(s) for goal %s\n", recovered, goalID)
-	}
+	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, true)
 	if err != nil {
-		fmt.Fprintf(stderr, "error resuming goal %s: %v\n", goalID, err)
+		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
 	}
-
-	if asJSON {
-		_ = writeJSONOut(stdout, finalGoal)
-	} else {
-		waves, _ := st.ListWaves(finalGoal.ID)
-		printGoalStatus(stdout, finalGoal, waves)
+	defer st.Close()
+	g, err := st.GetGoal(goalID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error loading goal: %v\n", err)
+		return 1
 	}
-	return exitCodeForGoal(finalGoal)
+	pending, err := mcp.BeginResume(ctx, st, g, reconcileMode, overrides)
+	if err != nil {
+		fmt.Fprintf(stderr, "error resuming goal: %v\n", err)
+		return 1
+	}
+	return runPending(ctx, st, pending, overrides, asJSON, quiet, stdout, stderr)
 }
 
 func cmdStatus(args []string, stdout, stderr io.Writer) int {
@@ -573,6 +720,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if fs.NArg() > 1 || fs.NArg() == 1 && !isValidGoalID(fs.Arg(0)) {
+		fmt.Fprintln(stderr, "usage: agy-persist status [goal-id] [flags]")
+		return 1
+	}
 	goalID := ""
 	if fs.NArg() > 0 {
 		goalID = fs.Arg(0)
@@ -612,18 +763,19 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	waves, _ := st.ListWaves(g.ID)
-	if asJSON {
-		return writeJSONOut(stdout, map[string]any{
-			"goal":  g,
-			"waves": waves,
-		})
+	history, err := mcp.ReadHistory(st, g, 15)
+	if err != nil {
+		fmt.Fprintf(stderr, "error reading status: %v\n", err)
+		return 1
 	}
-	printGoalStatus(stdout, g, waves)
+	if asJSON {
+		return writeJSONOut(stdout, map[string]any{"goal": mcp.SafeGoal(g), "waves": history.Waves, "events": history.Events, "receipts": history.Receipts})
+	}
+	printGoalStatus(stdout, mcp.SafeGoal(g), len(history.Waves))
 	return 0
 }
 
-func printGoalStatus(w io.Writer, g *store.Goal, waves []*store.Wave) {
+func printGoalStatus(w io.Writer, g mcp.SafeGoalDTO, waveCount int) {
 	fmt.Fprintf(w, "Goal ID:               %s\n", g.ID)
 	if g.Name != "" {
 		fmt.Fprintf(w, "Name:                  %s\n", g.Name)
@@ -631,7 +783,7 @@ func printGoalStatus(w io.Writer, g *store.Goal, waves []*store.Wave) {
 	fmt.Fprintf(w, "Status:                %s\n", g.Status)
 	fmt.Fprintf(w, "Cwd:                   %s\n", g.Cwd)
 	fmt.Fprintf(w, "Model / Effort:        %s / %s\n", g.Model, g.Effort)
-	fmt.Fprintf(w, "Waves:                 %d / %d (total records: %d)\n", g.CurrentWave, g.MaxWaves, len(waves))
+	fmt.Fprintf(w, "Waves:                 %d / %d (total records: %d)\n", g.CurrentWave, g.MaxWaves, waveCount)
 	fmt.Fprintf(w, "Wall Time:             %.1fs\n", g.WallSeconds)
 	fmt.Fprintf(w, "Tokens:                input=%d cache_read=%d (cache_hit_pct=%.1f%%) output=%d thinking=%d total=%d effective=%d\n",
 		g.InputTokens, g.CacheReadTokens, g.CacheHitPct, g.OutputTokens, g.ThinkingTokens, g.TotalTokens, g.EffectiveTokens)
@@ -666,6 +818,10 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: agy-persist list [flags]")
+		return 1
+	}
 	resolvedDB, err := store.ResolveDBPath(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
@@ -677,7 +833,7 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 	}
 	if _, statErr := os.Lstat(resolvedDB); errors.Is(statErr, os.ErrNotExist) {
 		if asJSON {
-			return writeJSONOut(stdout, []*store.Goal{})
+			return writeJSONOut(stdout, []mcp.SafeGoalDTO{})
 		}
 		fmt.Fprintln(stdout, "No goals recorded.")
 		return 0
@@ -689,15 +845,13 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	goals, err := st.ListGoals(limit)
+	rows, err := st.ListGoals(limit)
 	if err != nil {
 		fmt.Fprintf(stderr, "error listing goals: %v\n", err)
 		return 1
 	}
+	goals := mcp.SafeGoals(rows)
 	if asJSON {
-		if goals == nil {
-			goals = []*store.Goal{}
-		}
 		return writeJSONOut(stdout, goals)
 	}
 
@@ -723,91 +877,38 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdPause(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+func cmdStop(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-
-	var (
-		dbPath string
-		asJSON bool
-	)
-	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
-	fs.BoolVar(&asJSON, "json", false, "Output JSON")
-
-	reordered := reorderFlags(args, map[string]bool{"json": true})
-	if err := fs.Parse(reordered); err != nil {
+	dbPath := fs.String("db", "", "Path to SQLite WAL ledger")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"json": true})); err != nil {
 		return 1
 	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: agy-persist pause <goal-id> [--db ...]")
+	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) {
+		fmt.Fprintf(stderr, "usage: agy-persist %s <goal-id> [--db ...]\n", command)
 		return 1
 	}
-	goalID := fs.Arg(0)
-
-	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, false)
+	st, _, err := openExistingValidatedCLIStore(*dbPath, fs.Arg(0), "", true, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
 		return 1
 	}
 	defer st.Close()
-
-	g, snap, err := st.PauseGoalWithProcesses(goalID)
+	target, label := store.StatusPaused, "Paused"
+	if command == "cancel" {
+		target, label = store.StatusCanceled, "Canceled"
+	}
+	row, _, err := mcp.StopGoal(ctx, st, fs.Arg(0), target)
 	if err != nil {
-		fmt.Fprintf(stderr, "error pausing goal: %v\n", err)
+		fmt.Fprintf(stderr, "error stopping goal: %v\n", err)
 		return 1
 	}
-	if sd, sdErr := store.ResolveStateDir(); sdErr == nil {
-		_ = store.RemoveArmedSessionByGoalID(sd, g.ID)
-	}
-	store.SignalGoalProcesses(snap)
-	if asJSON {
+	g := mcp.SafeGoal(row)
+	if *asJSON {
 		return writeJSONOut(stdout, g)
 	}
-	fmt.Fprintf(stdout, "Paused goal %s (status=%s)\n", g.ID, g.Status)
-	return 0
-}
-
-func cmdCancel(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
-	var (
-		dbPath string
-		asJSON bool
-	)
-	fs.StringVar(&dbPath, "db", "", "Path to SQLite WAL ledger")
-	fs.BoolVar(&asJSON, "json", false, "Output JSON")
-
-	reordered := reorderFlags(args, map[string]bool{"json": true})
-	if err := fs.Parse(reordered); err != nil {
-		return 1
-	}
-	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: agy-persist cancel <goal-id> [--db ...]")
-		return 1
-	}
-	goalID := fs.Arg(0)
-
-	st, _, err := openExistingValidatedCLIStore(dbPath, goalID, "", true, false)
-	if err != nil {
-		fmt.Fprintf(stderr, "error opening ledger: %v\n", err)
-		return 1
-	}
-	defer st.Close()
-
-	g, snap, err := st.CancelGoalWithProcesses(goalID)
-	if err != nil {
-		fmt.Fprintf(stderr, "error canceling goal: %v\n", err)
-		return 1
-	}
-	if sd, sdErr := store.ResolveStateDir(); sdErr == nil {
-		_ = store.RemoveArmedSessionByGoalID(sd, g.ID)
-	}
-	store.SignalGoalProcesses(snap)
-	if asJSON {
-		return writeJSONOut(stdout, g)
-	}
-	fmt.Fprintf(stdout, "Canceled goal %s (status=%s)\n", g.ID, g.Status)
+	fmt.Fprintf(stdout, "%s goal %s (status=%s)\n", label, g.ID, g.Status)
 	return 0
 }
 
@@ -822,7 +923,7 @@ func cmdReport(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(reordered); err != nil {
 		return 1
 	}
-	if fs.NArg() < 1 {
+	if fs.NArg() != 1 || !isValidGoalID(fs.Arg(0)) {
 		fmt.Fprintln(stderr, "usage: agy-persist report <goal-id> [--db ...]")
 		return 1
 	}
@@ -840,14 +941,17 @@ func cmdReport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error loading goal: %v\n", err)
 		return 1
 	}
-	waves, _ := st.ListWaves(g.ID)
-	events, _ := st.ListEvents(g.ID, 15)
-
-	writeMarkdownReport(stdout, g, waves, events)
+	history, err := mcp.ReadHistory(st, g, 15)
+	if err != nil {
+		fmt.Fprintf(stderr, "error reading report: %v\n", err)
+		return 1
+	}
+	writeMarkdownReport(stdout, mcp.SafeGoal(g), history)
 	return 0
 }
 
-func writeMarkdownReport(w io.Writer, g *store.Goal, waves []*store.Wave, events []*store.Event) {
+func writeMarkdownReport(w io.Writer, g mcp.SafeGoalDTO, history mcp.History) {
+	waves, events := history.Waves, history.Events
 	title := g.ID
 	if g.Name != "" {
 		title = fmt.Sprintf("%s (%s)", g.Name, g.ID)
@@ -901,6 +1005,16 @@ func writeMarkdownReport(w io.Writer, g *store.Goal, waves []*store.Wave, events
 		fmt.Fprintln(w)
 	}
 
+	if len(waves) > 0 {
+		fmt.Fprintln(w, "## Wave Receipts")
+		for _, r := range history.Receipts {
+			fmt.Fprintf(w, "- Wave %d: %s; artifacts: %s; usage: %s; reset: %s\n", r.WaveNum, r.ExecutionOutcome, r.ArtifactVerdict, r.UsageEvidence, r.ResetReason)
+		}
+		if n := len(waves) - len(history.Receipts); n > 0 {
+			fmt.Fprintf(w, "- No receipt recorded for %d wave(s).\n", n)
+		}
+		fmt.Fprintln(w)
+	}
 	if len(events) > 0 {
 		fmt.Fprintln(w, "## Recent Events")
 		for _, ev := range events {
@@ -910,7 +1024,7 @@ func writeMarkdownReport(w io.Writer, g *store.Goal, waves []*store.Wave, events
 }
 
 func cmdHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	if len(args) < 1 {
+	if len(args) != 1 {
 		fmt.Fprintln(stderr, "usage: agy-persist hook <session-start|post-tool-use|stop>")
 		_, _ = io.WriteString(stdout, "{}\n")
 		return 1
@@ -933,6 +1047,10 @@ func cmdMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return 1
 	}
 
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: agy-persist mcp [--db ...]")
+		return 1
+	}
 	srv := mcp.NewServer(version, stderr)
 	srv.DefaultDB = dbPath
 	if err := srv.Serve(ctx, stdin, stdout); err != nil {
@@ -960,7 +1078,7 @@ func truncateOneLine(s string, max int) string {
 		return s
 	}
 	if max <= 3 {
-		return s[:max]
+		return safety.TruncateUTF8(s, max)
 	}
-	return s[:max-3] + "..."
+	return safety.TruncateUTF8(s, max-3) + "..."
 }
