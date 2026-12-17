@@ -95,7 +95,7 @@ func TestStopHookGateProvisionalPassCircuitBreakerResetAndDedup(t *testing.T) {
 		t.Fatalf("duplicate executionNum double-incremented: streak=%d intercepts=%d", gMid.NoProgressStreak, gMid.FalseDoneIntercepts)
 	}
 
-	// 3. Repeat with UNCHANGED workspace (executionNum=2) -> reuses cached fail (verify_cmd NOT re-executed!), streak 2/3.
+	// 3. A distinct delivery must verify again even when the workspace is unchanged.
 	res = callStop(map[string]any{
 		"executionNum":      2,
 		"terminationReason": "NO_TOOL_CALL",
@@ -105,9 +105,9 @@ func TestStopHookGateProvisionalPassCircuitBreakerResetAndDedup(t *testing.T) {
 	if res.Decision != "continue" || !strings.Contains(res.Reason, "2/3") {
 		t.Fatalf("expected continue with streak 2/3, got %+v", res)
 	}
-	runsRaw, _ := os.ReadFile(counterFile)
-	if lines := strings.Split(strings.TrimSpace(string(runsRaw)), "\n"); len(lines) != 1 {
-		t.Fatalf("expected cached verify reuse on unchanged worktree (1 run), got %d runs", len(lines))
+	runsRaw, err := os.ReadFile(counterFile)
+	if err != nil || string(runsRaw) != "run\nrun\n" {
+		t.Fatalf("expected fresh verification on unchanged worktree (2 runs), got %q: %v", runsRaw, err)
 	}
 
 	// 4. Modify workspace to a different failure -> streak resets to 1/3!
@@ -154,6 +154,9 @@ func TestStopHookGateProvisionalPassCircuitBreakerResetAndDedup(t *testing.T) {
 	}
 	if gAfter.Status != store.StatusActive || gAfter.CompletedAt != "" {
 		t.Fatalf("P1 #3 violation: Stop hook prematurely set terminal state! status=%s completed_at=%q", gAfter.Status, gAfter.CompletedAt)
+	}
+	if gAfter.LastErrorHash != "" || gAfter.LastErrorTail != "" {
+		t.Fatal("provisional pass retained the preceding failure")
 	}
 	if gAfter.LastVerifyStatus != "provisional_pass" || gAfter.FalseDoneIntercepts != 3 {
 		t.Fatalf("expected provisional_pass & 3 intercepts, got status=%s intercepts=%d", gAfter.LastVerifyStatus, gAfter.FalseDoneIntercepts)
@@ -312,7 +315,7 @@ func TestR2StopHookReservesBeforeVerifyCmdIncludingExecNumZero(t *testing.T) {
 	}
 }
 
-func TestR2StopHookRecursiveIgnoredDeliverableDirInvalidatesCachedFailure(t *testing.T) {
+func TestR2StopHookRechecksIgnoredDeliverableDir(t *testing.T) {
 	clearHookEnv(t)
 	gitDir := t.TempDir()
 	runGit := func(args ...string) {
@@ -366,7 +369,7 @@ func TestR2StopHookRecursiveIgnoredDeliverableDirInvalidatesCachedFailure(t *tes
 		return res
 	}
 
-	// Stop 1 fails (streak 1/3), Stop 2 unchanged uses cache (streak 2/3).
+	// Stop 1 fails (streak 1/3), Stop 2 fails a fresh check (streak 2/3).
 	if r := callStop(1); r.Decision != "continue" {
 		t.Fatalf("stop 1 expected continue, got %+v", r)
 	}
@@ -374,7 +377,7 @@ func TestR2StopHookRecursiveIgnoredDeliverableDirInvalidatesCachedFailure(t *tes
 		t.Fatalf("stop 2 expected continue, got %+v", r)
 	}
 
-	// Fix ignored out/file from "bad" to "yes" -> Stop 3 MUST invalidate cache and record provisional_pass (NOT blocked)!
+	// Fix ignored out/file from "bad" to "yes" -> Stop 3 MUST record provisional_pass (NOT blocked)!
 	if err := os.WriteFile(filepath.Join(gitDir, "out", "file"), []byte("yes\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +633,7 @@ func TestR3Group5FullDeadlineStopReplayAbandonedReclaimAndStorageErrors(t *testi
 	})
 }
 
-func TestR3Group7StopHookInternalDirSymlinkInvalidatesCachedFailure(t *testing.T) {
+func TestR3Group7StopHookRechecksInternalDirSymlink(t *testing.T) {
 	clearHookEnv(t)
 	gitDir := t.TempDir()
 	runGit := func(args ...string) {
@@ -721,123 +724,352 @@ func TestR3Group7StopHookInternalDirSymlinkInvalidatesCachedFailure(t *testing.T
 	}
 }
 
-func TestR4Group3And5ConcurrentStopHooksPreservePerExecutionVerifySlots(t *testing.T) {
-	clearHookEnv(t)
-	cwd := t.TempDir()
-	ready1 := filepath.Join(t.TempDir(), "r1")
-	ready2 := filepath.Join(t.TempDir(), "r2")
-	go1 := filepath.Join(t.TempDir(), "g1")
-	go2 := filepath.Join(t.TempDir(), "g2")
-
-	// First invocation touches r1 and waits for g1; second touches r2 and waits for g2.
-	verifyCmd := fmt.Sprintf(`
-		if mkdir %q 2>/dev/null; then
-			while [ ! -f %q ]; do sleep 0.02; done
-			exit 0
-		else
-			mkdir -p %q
-			while [ ! -f %q ]; do sleep 0.02; done
-			exit 0
-		fi
-	`, ready1, go1, ready2, go2)
-
-	dbPath, g, w, runGen, runToken := setupAuthenticatedWave(t, store.CreateGoalParams{
-		Objective:        "concurrent distinct execution_num stop hooks do not clear each other",
-		Cwd:              cwd,
-		VerifyCmd:        verifyCmd,
-		VerifyTimeoutSec: 15,
+// startHeldStop waits for a marker from the actual released verifier. Always
+// cancel and join the owner on test failure, including when testing a mutant.
+func startHeldStop(t *testing.T, in StopInput, ready string) func() StopOutput {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	r := payload(t, in)
+	var buf bytes.Buffer
+	var err error
+	go func() {
+		defer close(done)
+		err = HandleStop(ctx, r, &buf)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
 	})
-	setHookEnv(t, g.ID, w.WaveNum, runGen, runToken, dbPath)
-
-	payload1 := fmt.Sprintf(`{"executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
-	payload2 := fmt.Sprintf(`{"executionNum":2,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, cwd)
-
-	err1Ch := make(chan error, 1)
-	err2Ch := make(chan error, 1)
-	go func() {
-		var out bytes.Buffer
-		err1Ch <- HandleStop(context.Background(), strings.NewReader(payload1), &out)
-	}()
-	// Wait until exec 1 has started and registered its verifier.
-	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
-		if _, err := os.Stat(ready1); err == nil {
+	deadline := time.After(5 * time.Second)
+	for {
+		if info, statErr := os.Stat(ready); statErr == nil && info.Size() > 0 {
 			break
 		}
+		select {
+		case <-done:
+			t.Fatalf("Stop exited before verifier signaled readiness: %v %s", err, &buf)
+		case <-deadline:
+			t.Fatal("verifier never signaled readiness")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	go func() {
+	return func() StopOutput {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("verifier owner did not settle")
+		}
+		var out StopOutput
+		if err != nil || json.Unmarshal(buf.Bytes(), &out) != nil || out.Decision == "" && strings.TrimSpace(buf.String()) != "{}" {
+			t.Fatalf("held Stop failed: %v %s", err, &buf)
+		}
+		return out
+	}
+}
+
+func stopRow(t *testing.T, st *store.Store, g *store.Goal, num int) store.StopExecutionRecord {
+	t.Helper()
+	row, found, err := st.GetStopExecution(t.Context(), g.ID, g.CurrentWave, g.RunGen, num)
+	if err != nil || !found {
+		t.Fatalf("missing Stop %d: %v", num, err)
+	}
+	return row
+}
+
+func TestR4Group3And5ConcurrentStopHooksPreservePerExecutionVerifySlots(t *testing.T) {
+	dir := t.TempDir()
+	ready1, ready2 := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	release, overlap := filepath.Join(dir, "release"), filepath.Join(dir, "overlap")
+	// The older verifier deliberately returns success on TERM. It must not
+	// settle that result, and its process must be gone before the next launch.
+	cmd := fmt.Sprintf(`
+		if [ ! -f %[1]q ]; then
+			trap 'exit 0' TERM
+			echo $$ > %[1]q
+			while :; do :; done
+		fi
+		read old < %[1]q
+		if kill -0 "$old" 2>/dev/null; then echo overlap > %[2]q; fi
+		echo $$ > %[3]q
+		while [ ! -f %[4]q ]; do :; done
+		echo newer-failure >&2; exit 1`, ready1, overlap, ready2, release)
+	a := newArmedChat(t, store.CreateGoalParams{VerifyCmd: cmd, VerifyTimeoutSec: 15})
+	first := startHeldStop(t, a.input(1), ready1)
+	old := stopRow(t, a.st, a.g, 1)
+	if !store.ProcessMatchesIdentity(old.VerifyPID, old.VerifyPGID, old.VerifyStartTicks) {
+		t.Fatal("first verifier was not durably registered before release")
+	}
+	second := startHeldStop(t, a.input(2), ready2)
+	if out := first(); out != (StopOutput{}) {
+		t.Fatalf("superseded Stop emitted %+v", out)
+	}
+	if _, err := os.Stat(overlap); !errors.Is(err, os.ErrNotExist) || store.ProcessGroupAlive(old.VerifyPGID) {
+		t.Fatal("new verifier started before prior-epoch group exited")
+	}
+	r1, r2 := stopRow(t, a.st, a.g, 1), stopRow(t, a.st, a.g, 2)
+	if !r1.Revoked || r1.VerifyPGID != 0 || r1.Decision != "noop" || r2.SettlementEpoch != r1.SettlementEpoch+1 || !store.ProcessMatchesIdentity(r2.VerifyPID, r2.VerifyPGID, r2.VerifyStartTicks) {
+		t.Fatalf("wrong per-epoch slots: old=%+v new=%+v", r1, r2)
+	}
+	if err := os.WriteFile(release, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := second(); out.Decision != "continue" || !strings.Contains(out.Reason, "newer-failure") {
+		t.Fatalf("newer failure not settled: %+v", out)
+	}
+	if out := callStop(t, a.input(1)); out != (StopOutput{}) {
+		t.Fatalf("revoked Stop replayed a continuation: %+v", out)
+	}
+	g := a.current(t)
+	if g.Status != store.StatusActive || g.LastVerifyStatus != "fail" || !strings.Contains(g.LastErrorTail, "newer-failure") || g.FalseDoneIntercepts != 1 || g.SettlementEpoch != r2.SettlementEpoch || stopRow(t, a.st, g, 2).VerifyPGID != 0 {
+		t.Fatal("stale Stop overwrote the newer failure or its verifier slot")
+	}
+	if sess, err := store.LoadArmedSession(a.state, chatID); err != nil || a.st.ValidateArmedBinding(g, sess) != nil {
+		t.Fatalf("stale Stop removed the armed binding: %v", err)
+	}
+}
+
+func TestCancelTerminatesInFlightVerifier(t *testing.T) {
+	dir := t.TempDir()
+	ready, release := filepath.Join(dir, "ready"), filepath.Join(dir, "release")
+	marker := filepath.Join(dir, "post-cancel-write")
+	cmd := fmt.Sprintf(`
+		trap 'wait; exit 1' TERM
+		(while [ ! -f %q ]; do :; done; echo wrote > %q) &
+		echo $! > %q
+		wait`, release, marker, ready)
+	a := newArmedChat(t, store.CreateGoalParams{VerifyCmd: cmd, VerifyTimeoutSec: 20})
+	finish := startHeldStop(t, a.input(1), ready)
+	row := stopRow(t, a.st, a.g, 1)
+	if !store.ProcessMatchesIdentity(row.VerifyPID, row.VerifyPGID, row.VerifyStartTicks) {
+		t.Fatal("no live verifier at cancellation barrier")
+	}
+	cancel := a.input(2)
+	cancel.FullyIdle, cancel.TerminationReason = false, "USER_CANCELED"
+	if out := callStop(t, cancel); out != (StopOutput{}) || a.current(t).Status != store.StatusCanceled {
+		t.Fatalf("cancel was not committed: %+v", out)
+	}
+	alive := store.ProcessGroupAlive(row.VerifyPGID)
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if alive {
+		t.Fatal("USER_CANCELED left verifier group alive")
+	}
+	if out := finish(); out != (StopOutput{}) {
+		t.Fatalf("canceled Stop emitted a decision: %+v", out)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verifier wrote after USER_CANCELED: %v", err)
+	}
+	if row := stopRow(t, a.st, a.g, 1); !row.Revoked || row.VerifyPGID != 0 || row.Decision != "noop" {
+		t.Fatalf("canceled verifier slot not fenced: %+v", row)
+	}
+	if _, err := store.LoadArmedSession(a.state, chatID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cancel retained armed binding: %v", err)
+	}
+}
+
+func TestTerminalStopsKillLiveVerifier(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, want string
+		supervised         bool
+	}{
+		{"supervised cancel", "USER_CANCELED", store.StatusCanceled, true},
+		{"armed provider", "PROVIDER_ERROR", store.StatusBlocked, false},
+		{"armed quota", "RESOURCE_EXHAUSTED", store.StatusUsageLimited, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := filepath.Join(t.TempDir(), "ready")
+			p := store.CreateGoalParams{Objective: "hold", Cwd: t.TempDir(), VerifyCmd: fmt.Sprintf("echo $$ > %q; exec sleep 20", ready)}
+			var st *store.Store
+			var g *store.Goal
+			if tc.supervised {
+				clearHookEnv(t)
+				path, goal, w, gen, token := setupAuthenticatedWave(t, p)
+				setHookEnv(t, goal.ID, w.WaveNum, gen, token, path)
+				var err error
+				st, err = store.OpenExisting(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = st.Close() })
+				g, err = st.GetGoal(goal.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				a := newArmedChat(t, p)
+				st, g = a.st, a.g
+			}
+			in := StopInput{Cwd: g.Cwd, ConversationID: chatID, FullyIdle: true, ExecutionNum: 1, TerminationReason: "NO_TOOL_CALL"}
+			finish := startHeldStop(t, in, ready)
+			row := stopRow(t, st, g, 1)
+			if !store.ProcessMatchesIdentity(row.VerifyPID, row.VerifyPGID, row.VerifyStartTicks) {
+				t.Fatal("no live process at terminal stop")
+			}
+			in.TerminationReason, in.ExecutionNum = tc.reason, 2
+			if out := callStop(t, in); out != (StopOutput{}) || store.ProcessGroupAlive(row.VerifyPGID) {
+				t.Fatalf("terminal Stop did not kill active verifier: %+v", out)
+			}
+			if out := finish(); out != (StopOutput{}) {
+				t.Fatalf("revoked Stop emitted %+v", out)
+			}
+			if after, err := st.GetGoal(g.ID); err != nil || after.Status != tc.want || after.FalseDoneIntercepts != 0 {
+				t.Fatalf("terminal Stop did not preserve %s: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestAmbiguousCancelTerminatesWaveVerifier(t *testing.T) {
+	for _, n := range []int{0, 17} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			a := newArmedChat(t, store.CreateGoalParams{})
+			a.rearm(t)
+			// A Stop row would prove progress. Seed the other durable verifier
+			// slot with a real isolated process, without creating such a row.
+			cmd := exec.Command("sleep", "30")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(done) }()
+			defer func() { _ = cmd.Process.Kill(); <-done }()
+			pid := cmd.Process.Pid
+			ticks := store.ProcessStartTicks(pid)
+			if !store.ProcessMatchesIdentity(pid, pid, ticks) {
+				t.Fatal("cannot verify fixture process")
+			}
+			if _, err := a.st.DB().Exec(`UPDATE waves SET verify_pid=?,verify_pgid=?,verify_start_ticks=? WHERE goal_id=? AND wave_num=?`, pid, pid, ticks, a.g.ID, a.g.CurrentWave); err != nil {
+				t.Fatal(err)
+			}
+			in := a.input(n)
+			in.TerminationReason = "USER_CANCELED"
+			if out := callStop(t, in); out != (StopOutput{}) || a.current(t).Status != store.StatusPaused || store.ProcessGroupAlive(pid) {
+				t.Fatalf("ambiguous cancel did not pause and terminate verifier: %+v", out)
+			}
+			if wave, err := a.st.GetWave(a.g.ID, a.g.CurrentWave); err != nil || wave.VerifyPID != 0 || wave.VerifyPGID != 0 {
+				t.Fatalf("wave verifier evidence not cleared after termination: %v", err)
+			}
+			if _, err := store.LoadArmedSession(a.state, chatID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("ambiguous cancel retained binding: %v", err)
+			}
+		})
+	}
+}
+
+type slowInput struct {
+	*bytes.Reader
+	delay time.Duration
+}
+
+func (r *slowInput) Read(b []byte) (int, error) {
+	time.Sleep(r.delay)
+	r.delay = 0
+	return r.Reader.Read(b)
+}
+
+func TestStopSlowInputConsumesVerificationBudget(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "late-spawn")
+	a := newArmedChat(t, store.CreateGoalParams{VerifyTimeoutSec: 1, VerifyCmd: fmt.Sprintf("echo late > %q", marker)})
+	var buf bytes.Buffer
+	if err := HandleStop(t.Context(), &slowInput{payload(t, a.input(1)), 1100 * time.Millisecond}, &buf); err != nil {
+		t.Fatal(err)
+	}
+	g := a.current(t)
+	if g.LastVerifyExitCode != 124 || g.Status != store.StatusActive || !strings.Contains(buf.String(), `"continue"`) {
+		t.Fatalf("slow input restarted verification clock: status=%s exit=%d reply=%s", g.Status, g.LastVerifyExitCode, &buf)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("verifier started after entry + verify timeout")
+	}
+}
+
+func TestStopRefusesUnconfirmedPriorVerifier(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "launched")
+	a := newArmedChat(t, store.CreateGoalParams{VerifyCmd: fmt.Sprintf("echo launched > %q", marker)})
+	// An invalid group is never safe to signal or discard.
+	if _, err := a.st.DB().Exec(`UPDATE waves SET verify_pgid=1 WHERE goal_id=?`, a.g.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{1, 2} {
 		var out bytes.Buffer
-		err2Ch <- HandleStop(context.Background(), strings.NewReader(payload2), &out)
-	}()
-
-	// Wait until BOTH exec 1 and exec 2 have active distinct verify PGIDs recorded.
-	var pgid1, pgid2 int
-	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); time.Sleep(20 * time.Millisecond) {
-		st, err := store.OpenExisting(dbPath)
-		if err != nil {
-			continue
-		}
-		r1, f1, _ := st.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
-		r2, f2, _ := st.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
-		st.Close()
-		if f1 && f2 && r1.VerifyPGID > 1 && r2.VerifyPGID > 1 {
-			pgid1 = r1.VerifyPGID
-			pgid2 = r2.VerifyPGID
-			break
+		err := HandleStop(t.Context(), payload(t, a.input(n)), &out)
+		if !errors.Is(err, store.ErrUnresolvedProcessOwnership) || strings.Contains(out.String(), "continue") {
+			t.Fatalf("unconfirmed cleanup accepted: %v %s", err, &out)
 		}
 	}
-	if pgid1 <= 1 || pgid2 <= 1 || pgid1 == pgid2 {
-		_ = os.WriteFile(go1, []byte("ok"), 0o600)
-		_ = os.WriteFile(go2, []byte("ok"), 0o600)
-		<-err1Ch
-		<-err2Ch
-		t.Fatalf("expected distinct live verify PGIDs for exec 1 and exec 2, got pgid1=%d pgid2=%d", pgid1, pgid2)
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement verifier ran despite unresolved prior evidence")
 	}
+	if wave, err := a.st.GetWave(a.g.ID, a.g.CurrentWave); err != nil || wave.VerifyPGID != 1 {
+		t.Fatalf("unresolved evidence lost: %v", err)
+	}
+}
 
-	// Let exec 1 finish and clear its verifier while exec 2 is STILL running!
-	if err := os.WriteFile(go1, []byte("ok"), 0o600); err != nil {
+func TestArmedOrderedGatesAndSanitizedContinuation(t *testing.T) {
+	a := newArmedChat(t, store.CreateGoalParams{
+		Objective: "build TOKEN=objectiveCanary",
+		VerifyCmds: []string{
+			`echo one > order`,
+			`test -f fixed || { echo API_KEY=tailCanary >&2; exit 3; }; echo two >> order`,
+			`echo three >> order; test ! -f publish || echo ready > artifact`,
+		},
+		Deliverables: []string{"artifact"},
+	})
+	first := callStop(t, a.input(1))
+	g := a.current(t)
+	if first.Decision != "continue" || !strings.Contains(first.Reason, "[REDACTED]") || strings.Contains(first.Reason+g.LastErrorTail, "Canary") || g.LastVerifyExitCode != 3 {
+		t.Fatalf("unsanitized or missing ordered failure: %+v", first)
+	}
+	if data, err := os.ReadFile(filepath.Join(g.Cwd, "order")); err != nil || string(data) != "one\n" {
+		t.Fatalf("continued past failing gate: %q %v", data, err)
+	}
+	if err := os.WriteFile(filepath.Join(g.Cwd, "fixed"), []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-err1Ch; err != nil {
-		_ = os.WriteFile(go2, []byte("ok"), 0o600)
-		<-err2Ch
-		t.Fatalf("exec 1 failed: %v", err)
+	if second := callStop(t, a.input(2)); second.Decision != "continue" || !strings.Contains(second.Reason, "Missing deliverables") {
+		t.Fatalf("skipped post-command deliverable check: %+v", second)
 	}
-
-	// Confirm exec 1 cleared ONLY its own verify slot while exec 2's live verify slot is STILL intact!
-	stMid, err := store.OpenExisting(dbPath)
-	if err != nil {
-		_ = os.WriteFile(go2, []byte("ok"), 0o600)
-		<-err2Ch
+	if err := os.WriteFile(filepath.Join(g.Cwd, "publish"), []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r1Mid, _, _ := stMid.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 1)
-	r2Mid, _, _ := stMid.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
-	stMid.Close()
-
-	if r1Mid.VerifyPGID != 0 {
-		t.Fatalf("expected exec 1 verify slot cleared, got %+v", r1Mid)
+	if third := callStop(t, a.input(3)); third != (StopOutput{}) || a.current(t).Status != store.StatusComplete {
+		t.Fatalf("post-command artifact not accepted: %+v", third)
 	}
-	if r2Mid.VerifyPGID != pgid2 {
-		_ = os.WriteFile(go2, []byte("ok"), 0o600)
-		<-err2Ch
-		t.Fatalf("REGRESSION: exec 1 cleared exec 2's live verify slot! want pgid=%d got %+v", pgid2, r2Mid)
+	if data, err := os.ReadFile(filepath.Join(g.Cwd, "order")); err != nil || string(data) != "one\ntwo\nthree\n" {
+		t.Fatalf("gates not ordered: %q %v", data, err)
 	}
+}
 
-	// Now let exec 2 finish cleanly.
-	if err := os.WriteFile(go2, []byte("ok"), 0o600); err != nil {
+func TestStopTracksUnknownProgressSeparately(t *testing.T) {
+	a := newArmedChat(t, store.CreateGoalParams{VerifyCmd: "exit 1", MaxNoProgress: 1})
+	if err := os.MkdirAll(filepath.Join(a.g.Cwd, "nested", ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-err2Ch; err != nil {
-		t.Fatalf("exec 2 failed: %v", err)
+	for n := 1; n <= 3; n++ {
+		out := callStop(t, a.input(n))
+		g := a.current(t)
+		if g.UnknownProgressStreak != n || g.NoProgressStreak != 0 || (out.Decision == "continue") != (n < 3) || (g.Status == store.StatusBlocked) != (n == 3) {
+			t.Fatalf("attempt %d: unknown=%d known=%d status=%s out=%+v", n, g.UnknownProgressStreak, g.NoProgressStreak, g.Status, out)
+		}
 	}
-	stEnd, err := store.OpenExisting(dbPath)
-	if err != nil {
+}
+
+func TestPostToolUseSymlinkSpillDegrades(t *testing.T) {
+	a := newArmedChat(t, store.CreateGoalParams{MaskBytes: 32})
+	if err := os.Symlink(a.g.Cwd, filepath.Join(a.state, "tool-logs")); err != nil {
 		t.Fatal(err)
 	}
-	defer stEnd.Close()
-	r2End, _, _ := stEnd.GetStopExecution(context.Background(), g.ID, w.WaveNum, runGen, 2)
-	if r2End.VerifyPGID != 0 {
-		t.Fatalf("expected exec 2 verify slot cleared after exit, got %+v", r2End)
+	preview := callMask(t, a.g.Cwd, strings.Repeat("🙂", 100))
+	if preview == nil || len(*preview) > 32 || !strings.Contains(*preview, "log unavailable") {
+		t.Fatal("symlink error did not degrade to bounded preview")
+	}
+	if files, err := os.ReadDir(a.g.Cwd); err != nil || len(files) != 0 {
+		t.Fatalf("spill followed symlink: %v %v", files, err)
 	}
 }
 
