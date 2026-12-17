@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -232,6 +233,18 @@ func InspectProcessGroup(pid, pgid int, expectedStartTicks string) (alive bool, 
 // liveness via syscall.Kill(-pgid, 0), escalates to SIGKILL on -pgid if any member survives past
 // grace, and verifies -pgid returns ESRCH before succeeding.
 func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.Duration) (bool, error) {
+	return terminateGroupContext(context.Background(), pid, pgid, expectedStartTicks, grace)
+}
+
+func terminateVerifier(ctx context.Context, snap ProcessSnapshot) error {
+	if snap.JobName != "" {
+		return ErrUnresolvedProcessOwnership
+	}
+	_, err := terminateGroupContext(ctx, snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks, 1500*time.Millisecond)
+	return err
+}
+
+func terminateGroupContext(ctx context.Context, pid, pgid int, expectedStartTicks string, grace time.Duration) (bool, error) {
 	alive, owned, err := InspectProcessGroup(pid, pgid, expectedStartTicks)
 	if err != nil {
 		return false, err
@@ -261,7 +274,21 @@ func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.
 		if !darwinProcessGroupAlive(pgid) {
 			return true, nil
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if st, err := readDarwinProcErr(pid); err == nil {
+		if st.startTicks != expectedStartTicks || st.pgrp != pgid {
+			return true, ErrUnresolvedProcessOwnership
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return true, err
 	}
 
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -276,8 +303,11 @@ func TerminateProcessGroup(pid, pgid int, expectedStartTicks string, grace time.
 		if !darwinProcessGroupAlive(pgid) {
 			return true, nil
 		}
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 
 	if darwinProcessGroupAlive(pgid) {

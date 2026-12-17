@@ -16,6 +16,243 @@ import (
 	"time"
 )
 
+func newTestLedger(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "state", "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func newTestRun(t *testing.T, wallBudget int) (*Store, *Goal) {
+	t.Helper()
+	s := newTestLedger(t)
+	g, err := s.CreateGoal(CreateGoalParams{Cwd: t.TempDir(), Objective: "test run", VerifyCmd: "true", WallBudgetSec: wallBudget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, _, err := s.StartSupervisorRun(g.ID, os.Getpid(), os.Getpid(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.StartWave(g.ID, gen); err != nil {
+		t.Fatal(err)
+	}
+	g, err = s.GetGoal(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, g
+}
+
+func legacyFixture(t *testing.T, version int) (*sql.DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state", "legacy.db")
+	if err := CreateMissingDirs0700(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenPrivateFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+		CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations[:version] {
+		if _, err = db.Exec(m.sql); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`INSERT INTO schema_migrations VALUES(?,?,?)`, m.version, m.name, nowUTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO goals(id,objective,cwd,verify_cmd,created_at,updated_at) VALUES('old','legacy',?,?,?,?)`, t.TempDir(), `printf '"hi"'`, nowUTC(), nowUTC()); err != nil {
+		t.Fatal(err)
+	}
+	tightenSidecarMode0600(path + "-wal")
+	tightenSidecarMode0600(path + "-shm")
+	return db, path
+}
+
+func TestV6LegacyWALMigrationAndBackup(t *testing.T) {
+	for version := 1; version <= 5; version++ {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			raw, path := legacyFixture(t, version)
+			if version == 5 {
+				if _, err := raw.Exec(`INSERT INTO events(goal_id,event_type,created_at) VALUES('old','goal_armed','now');
+					INSERT INTO stop_executions(goal_id,wave_num,run_gen,execution_num,decision,reason,created_at,owner_pid,owner_start_ticks,deadline_at,verify_pid,verify_pgid,verify_start_ticks)
+					VALUES('old',1,3,0,'pending','r','at',21,'owner','until',42,42,'ticks'),('old',1,3,8,'continue','reason','at',1,'a','b',0,0,'')`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ro, err := OpenExistingForGoal(path, "old")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ro.GetGoal("old"); err != nil {
+				t.Fatal(err)
+			}
+			ro.Close()
+			if _, err := os.Lstat(path + ".v5.bak"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("read-only snapshot touched source: %v", err)
+			}
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			g, err := s.GetGoal("old")
+			if err != nil || len(g.VerifyCmds) != 1 || g.VerifyCmds[0] != `printf '"hi"'` {
+				t.Fatalf("backfill: %+v %v", g, err)
+			}
+			if version < 5 && (g.ExecutionMode != ModeSupervised || g.Status != StatusActive) {
+				t.Fatalf("legacy mode/status: %+v", g)
+			}
+			if version == 5 {
+				if g.ExecutionMode != ModeInSession || g.Status != StatusBudgetLimited || !strings.Contains(g.LastVerifySummary, "unverified wall lease") {
+					t.Fatalf("v5 mode/lease: %+v", g)
+				}
+				var rows int
+				if err := s.db.QueryRow(`SELECT COUNT(*) FROM stop_executions WHERE binding_id='' AND ((delivery_key='exec:8' AND reason='reason') OR (delivery_key LIKE 'legacy:0:%' AND owner_pid=21 AND verify_pid=42 AND verify_start_ticks='ticks'))`).Scan(&rows); err != nil || rows != 2 {
+					t.Fatalf("lost migrated stops: %d %v", rows, err)
+				}
+			}
+			for _, q := range []string{"PRAGMA user_version", "SELECT MAX(version) FROM schema_migrations"} {
+				var got int
+				if err := s.db.QueryRow(q).Scan(&got); err != nil || got != 6 {
+					t.Fatalf("version: %d %v", got, err)
+				}
+			}
+			if err := ValidatePrivateFile(path+".v5.bak", "legacy backup"); err != nil {
+				t.Fatal(err)
+			}
+			bak, err := sql.Open("sqlite", sqliteReadOnlyDSN(path+".v5.bak"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bak.Close()
+			var oldVersion int
+			var objective string
+			if err := bak.QueryRow(`SELECT (SELECT MAX(version) FROM schema_migrations),objective FROM goals WHERE id='old'`).Scan(&oldVersion, &objective); err != nil || oldVersion != version || objective != "legacy" {
+				t.Fatalf("backup missed WAL: v%d objective=%q err=%v", oldVersion, objective, err)
+			}
+		})
+	}
+}
+
+func TestV6PrivateWriterRequiredForEveryMutation(t *testing.T) {
+	old, path := legacyFixture(t, 5)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	raw, err := sql.Open("sqlite", sqliteDSN(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, table := range []string{"goals", "waves", "events", "stop_executions", "wave_receipts", "schema_migrations"} {
+		var n int
+		if err := raw.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []string{"INSERT INTO " + table + " SELECT * FROM " + table + " WHERE 0", "UPDATE " + table + " SET rowid=rowid WHERE 0", "DELETE FROM " + table + " WHERE 0"} {
+			if _, err := raw.Exec(stmt); err == nil || !strings.Contains(err.Error(), "no such function: agy_v6_writer_ok") {
+				t.Fatalf("unguarded raw mutation %q: %v", stmt, err)
+			}
+			if _, err := s.db.Exec(stmt); err != nil {
+				t.Fatalf("private driver %q: %v", stmt, err)
+			}
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE goals SET name='valid writer' WHERE id='old'`); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	if err := raw.QueryRow(`SELECT name FROM goals WHERE id='old'`).Scan(&name); err != nil || name != "valid writer" {
+		t.Fatalf("read: %q %v", name, err)
+	}
+}
+
+func TestV6RefusesFutureSchemaBeforeJournalWrites(t *testing.T) {
+	for _, marker := range []string{`PRAGMA user_version=7`, `INSERT INTO schema_migrations VALUES(7,'future','now')`} {
+		db, path := legacyFixture(t, 5)
+		if _, err := db.Exec(`PRAGMA journal_mode=DELETE;` + marker); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		before, err := hashRegularNoFollow(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, open := range []func() (*Store, error){func() (*Store, error) { return Open(path) }, func() (*Store, error) { return OpenExisting(path) }, func() (*Store, error) { return OpenExistingForGoal(path, "old") }, func() (*Store, error) { return OpenExistingForGoalWrite(path, "old") }, func() (*Store, error) { return OpenExistingReadOnly(path, "") }} {
+			st, err := open()
+			if st != nil {
+				st.Close()
+			}
+			if !errors.Is(err, ErrSchemaTooNew) {
+				t.Fatalf("%s: %v", marker, err)
+			}
+		}
+		after, err := hashRegularNoFollow(path)
+		if err != nil || before != after {
+			t.Fatalf("future DB changed: %v", err)
+		}
+		if _, err := os.Lstat(path + ".v5.bak"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("future backup: %v", err)
+		}
+	}
+}
+
+func TestV6BackupFailureAndAtomicRollback(t *testing.T) {
+	for _, midway := range []bool{false, true} {
+		db, path := legacyFixture(t, 5)
+		if midway {
+			if _, err := db.Exec(`CREATE TRIGGER fail_migration BEFORE INSERT ON schema_migrations WHEN NEW.version=6 BEGIN SELECT RAISE(ABORT,'injected failure'); END;`); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Mkdir(path+".v5.bak", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := Open(path); err == nil {
+			st.Close()
+			t.Fatal("migration unexpectedly succeeded")
+		} else if midway && !strings.Contains(err.Error(), "injected failure") {
+			t.Fatal(err)
+		}
+		for _, q := range []string{`PRAGMA user_version`, `SELECT count(*) FROM pragma_table_info('goals') WHERE name='settlement_epoch'`, `SELECT count(*) FROM sqlite_master WHERE name LIKE 'agy_v6_%' OR name IN ('wave_receipts','stop_executions_v5')`, `SELECT count(*) FROM schema_migrations WHERE version=6`} {
+			var n int
+			if err := db.QueryRow(q).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("partial migration %q: n=%d err=%v", q, n, err)
+			}
+		}
+		if _, err := db.Exec(`UPDATE goals SET name='v5 intact' WHERE id='old'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestOpenPragmasAndPermissions(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	dbPath := filepath.Join(dir, "ledger.db")

@@ -3,17 +3,63 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 const stillActiveExitCode uint32 = 259 // Win32 STILL_ACTIVE
+
+var openJobObjectW = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
+
+func terminateVerifier(ctx context.Context, snap ProcessSnapshot) error {
+	if snap.JobName == "" {
+		_, err := terminateVerifiedWindowsProcess(snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks)
+		return err
+	}
+	const jobObjectTerminate, jobObjectQuery = 0x0008, 0x0004
+	name, err := windows.UTF16PtrFromString(snap.JobName)
+	if err != nil {
+		return err
+	}
+	h, _, openErr := openJobObjectW.Call(jobObjectTerminate|windows.SYNCHRONIZE|jobObjectQuery, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		if errors.Is(openErr, windows.ERROR_FILE_NOT_FOUND) {
+			return nil
+		}
+		return fmt.Errorf("OpenJobObjectW: %w", openErr)
+	}
+	job := windows.Handle(h)
+	defer windows.CloseHandle(job)
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		return fmt.Errorf("TerminateJobObject: %w", err)
+	}
+	// Job handles are not reliably signaled on last process exit.
+	for {
+		var accounting struct {
+			Times                                                            [4]int64
+			PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses uint32
+		}
+		if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil); err != nil {
+			return err
+		}
+		if accounting.ActiveProcesses == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
 
 func queryWindowsProcessHandle(h windows.Handle) (alive bool, creationTicks string, err error) {
 	var exitCode uint32
@@ -256,9 +302,18 @@ func SignalGoalProcesses(snap ProcessSnapshot) bool {
 
 	tryTerminate(snap.SupervisorPID, snap.SupervisorPGID, snap.SupervisorStartTicks)
 	tryTerminate(snap.ChildPID, snap.ChildPGID, snap.ChildStartTicks)
-	tryTerminate(snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks)
+	tryVerifier := func(pid, pgid int, ticks, name string) {
+		if name == "" {
+			tryTerminate(pid, pgid, ticks)
+			return
+		}
+		if TerminateVerifyProcess(context.Background(), ProcessSnapshot{VerifyPID: pid, VerifyPGID: pgid, VerifyStartTicks: ticks, JobName: name}) == nil {
+			signaled = true
+		}
+	}
+	tryVerifier(snap.VerifyPID, snap.VerifyPGID, snap.VerifyStartTicks, snap.JobName)
 	for _, sv := range snap.StopVerifiers {
-		tryTerminate(sv.PID, sv.PGID, sv.StartTicks)
+		tryVerifier(sv.PID, sv.PGID, sv.StartTicks, sv.JobName)
 	}
 	return signaled
 }

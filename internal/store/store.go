@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,17 @@ import (
 	sqlite "modernc.org/sqlite"
 )
 
+// SQLiteDriverName is intentionally distinct from modernc's default driver. Only
+// our connections understand the persistent v6 writer guard triggers.
+const SQLiteDriverName = "sqlite_agy_v6"
+
+var v6Driver sqlite.Driver
+
 func init() {
+	v6Driver.MustRegisterDeterministicScalarFunction("agy_v6_writer_ok", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		return int64(1), nil
+	})
+	sql.Register(SQLiteDriverName, &v6Driver)
 	// Use Linux Open File Description (OFD) locks when available so read-only file opens
 	// (such as WAL-aware snapshot preflights in the same process) never strip SQLite's
 	// transaction locks on database files.
@@ -63,9 +74,12 @@ var (
 	ErrStopDeadlineExceeded = errors.New("stop execution deadline exceeded")
 	ErrVerifySlotOccupied   = errors.New("verify process slot already occupied")
 	ErrWallBudgetExceeded   = errors.New("wall budget exceeded")
+	ErrTokenBudgetExceeded  = errors.New("token budget exceeded")
 )
 
-const latestSchemaVersion = 5
+var ErrSchemaTooNew = errors.New("database schema version is newer than this agy-persist binary supports")
+
+const latestSchemaVersion = 6
 
 // TokenUsage aggregates model token usage across steps or waves.
 type TokenUsage struct {
@@ -103,57 +117,71 @@ func CacheHitPct(inputTokens, cacheReadTokens int64) float64 {
 
 // Goal represents a persistent execution goal tracked in the SQLite ledger.
 type Goal struct {
-	ID                      string   `json:"id"`
-	Name                    string   `json:"name"`
-	Objective               string   `json:"objective"`
-	Cwd                     string   `json:"cwd"`
-	VerifyCmd               string   `json:"verify_cmd"`
-	Deliverables            []string `json:"deliverables"`
-	Model                   string   `json:"model"`
-	Effort                  string   `json:"effort"`
-	UseNativeGoal           bool     `json:"use_native_goal"`
-	Yolo                    bool     `json:"yolo"`
-	YoloExplicit            bool     `json:"yolo_explicit"`
-	AgyBin                  string   `json:"agy_bin"`
-	MaxWaves                int      `json:"max_waves"`
-	MaxContinuationsPerWave int      `json:"max_continuations_per_wave"`
-	MaxNoProgress           int      `json:"max_no_progress"`
-	VerifyTimeoutSec        int      `json:"verify_timeout_sec"`
-	WaveTimeoutSec          int      `json:"wave_timeout_sec"`
-	WallBudgetSec           int      `json:"wall_budget_sec"`
-	TokenBudget             int64    `json:"token_budget"`
-	MaskBytes               int      `json:"mask_bytes"`
-	QuotaBackoffMS          int64    `json:"quota_backoff_ms"`
-	MaxQuotaWaits           int      `json:"max_quota_waits"`
-	Status                  string   `json:"status"`
-	CurrentWave             int      `json:"current_wave"`
-	NoProgressStreak        int      `json:"no_progress_streak"`
-	LastErrorHash           string   `json:"last_error_hash"`
-	LastErrorTail           string   `json:"last_error_tail"`
-	LastWorkspaceFP         string   `json:"last_workspace_fp"`
-	LastVerifyStatus        string   `json:"last_verify_status"`
-	LastVerifyExitCode      int      `json:"last_verify_exit_code"`
-	LastVerifySummary       string   `json:"last_verify_summary"`
-	FalseDoneIntercepts     int      `json:"false_done_intercepts"`
-	MaskedToolOutputs       int      `json:"masked_tool_outputs"`
-	MaskedBytesSaved        int64    `json:"masked_bytes_saved"`
-	QuotaWaits              int      `json:"quota_waits"`
-	InputTokens             int64    `json:"input_tokens"`
-	OutputTokens            int64    `json:"output_tokens"`
-	ThinkingTokens          int64    `json:"thinking_tokens"`
-	CacheReadTokens         int64    `json:"cache_read_tokens"`
-	TotalTokens             int64    `json:"total_tokens"`
-	EffectiveTokens         int64    `json:"effective_tokens"`
-	CacheHitPct             float64  `json:"cache_hit_pct"`
-	WallSeconds             float64  `json:"wall_seconds"`
-	RunToken                string   `json:"-"` // Never expose cryptographic run token in JSON CLI outputs.
-	RunGen                  int64    `json:"run_gen"`
-	SupervisorPID           int      `json:"supervisor_pid,omitempty"`
-	SupervisorPGID          int      `json:"supervisor_pgid,omitempty"`
-	SupervisorStartTicks    string   `json:"-"`
-	CreatedAt               string   `json:"created_at"`
-	UpdatedAt               string   `json:"updated_at"`
-	CompletedAt             string   `json:"completed_at,omitempty"`
+	ID                      string        `json:"id"`
+	Name                    string        `json:"name"`
+	Objective               string        `json:"objective"`
+	Cwd                     string        `json:"cwd"`
+	VerifyCmd               string        `json:"-"`
+	VerifyCmds              []string      `json:"-"`
+	ExecutionMode           ExecutionMode `json:"execution_mode"`
+	ArmedBindingID          string        `json:"-"`
+	ArmedAtUnixNS           int64         `json:"armed_at_unix_ns,omitempty"`
+	SettlementEpoch         int64         `json:"settlement_epoch"`
+	ActiveLeaseBaseWallSec  float64       `json:"active_lease_base_wall_sec"`
+	ActiveLeaseStartedAt    string        `json:"active_lease_started_at,omitempty"`
+	ActiveLeaseDeadlineAt   string        `json:"active_lease_deadline_at,omitempty"`
+	ActiveLeaseGen          int64         `json:"active_lease_gen,omitempty"`
+	ActiveLeaseBootID       string        `json:"-"`
+	AdmissionIntentID       string        `json:"admission_intent_id,omitempty"`
+	AdmissionPrevGen        int64         `json:"admission_prev_gen"`
+	AdmissionExpiresAt      string        `json:"admission_expires_at,omitempty"`
+	UnknownProgressStreak   int           `json:"unknown_progress_streak"`
+	Deliverables            []string      `json:"deliverables"`
+	Model                   string        `json:"model"`
+	Effort                  string        `json:"effort"`
+	UseNativeGoal           bool          `json:"use_native_goal"`
+	Yolo                    bool          `json:"yolo"`
+	YoloExplicit            bool          `json:"yolo_explicit"`
+	AgyBin                  string        `json:"agy_bin"`
+	MaxWaves                int           `json:"max_waves"`
+	MaxContinuationsPerWave int           `json:"max_continuations_per_wave"`
+	MaxNoProgress           int           `json:"max_no_progress"`
+	VerifyTimeoutSec        int           `json:"verify_timeout_sec"`
+	WaveTimeoutSec          int           `json:"wave_timeout_sec"`
+	WallBudgetSec           int           `json:"wall_budget_sec"`
+	TokenBudget             int64         `json:"token_budget"`
+	MaskBytes               int           `json:"mask_bytes"`
+	QuotaBackoffMS          int64         `json:"quota_backoff_ms"`
+	MaxQuotaWaits           int           `json:"max_quota_waits"`
+	Status                  string        `json:"status"`
+	CurrentWave             int           `json:"current_wave"`
+	NoProgressStreak        int           `json:"no_progress_streak"`
+	LastErrorHash           string        `json:"last_error_hash"`
+	LastErrorTail           string        `json:"last_error_tail"`
+	LastWorkspaceFP         string        `json:"last_workspace_fp"`
+	LastVerifyStatus        string        `json:"last_verify_status"`
+	LastVerifyExitCode      int           `json:"last_verify_exit_code"`
+	LastVerifySummary       string        `json:"last_verify_summary"`
+	FalseDoneIntercepts     int           `json:"false_done_intercepts"`
+	MaskedToolOutputs       int           `json:"masked_tool_outputs"`
+	MaskedBytesSaved        int64         `json:"masked_bytes_saved"`
+	QuotaWaits              int           `json:"quota_waits"`
+	InputTokens             int64         `json:"input_tokens"`
+	OutputTokens            int64         `json:"output_tokens"`
+	ThinkingTokens          int64         `json:"thinking_tokens"`
+	CacheReadTokens         int64         `json:"cache_read_tokens"`
+	TotalTokens             int64         `json:"total_tokens"`
+	EffectiveTokens         int64         `json:"effective_tokens"`
+	CacheHitPct             float64       `json:"cache_hit_pct"`
+	WallSeconds             float64       `json:"wall_seconds"`
+	RunToken                string        `json:"-"` // Never expose cryptographic run token in JSON CLI outputs.
+	RunGen                  int64         `json:"run_gen"`
+	SupervisorPID           int           `json:"supervisor_pid,omitempty"`
+	SupervisorPGID          int           `json:"supervisor_pgid,omitempty"`
+	SupervisorStartTicks    string        `json:"-"`
+	CreatedAt               string        `json:"created_at"`
+	UpdatedAt               string        `json:"updated_at"`
+	CompletedAt             string        `json:"completed_at,omitempty"`
 }
 
 // Wave represents one fresh-context agy execution wave for a goal.
@@ -170,6 +198,11 @@ type Wave struct {
 	VerifyPID         int     `json:"verify_pid,omitempty"`
 	VerifyPGID        int     `json:"verify_pgid,omitempty"`
 	VerifyStartTicks  string  `json:"-"`
+	VerifyJobName     string  `json:"-"`
+	LastStopAttemptID string  `json:"last_stop_attempt_id,omitempty"`
+	LastStopTurns     int     `json:"last_stop_turns"`
+	LastStopFP        string  `json:"last_stop_fp,omitempty"`
+	LastStopErrorHash string  `json:"last_stop_error_hash,omitempty"`
 	Status            string  `json:"status"`
 	HandoffReason     string  `json:"handoff_reason"`
 	TerminationReason string  `json:"termination_reason"`
@@ -207,6 +240,7 @@ type CreateGoalParams struct {
 	Objective               string
 	Cwd                     string
 	VerifyCmd               string
+	VerifyCmds              []string
 	Deliverables            []string
 	Model                   string
 	Effort                  string
@@ -239,6 +273,8 @@ type ResumeOverrides struct {
 
 // StopReservation describes the outcome of reserving a Stop execution slot before side effects.
 type StopReservation struct {
+	Record          StopExecutionRecord
+	PriorVerifiers  []ProcessSnapshot
 	Reserved        bool
 	Pending         bool
 	Decision        string
@@ -250,6 +286,16 @@ type StopReservation struct {
 
 // StopExecutionRecord represents a row in stop_executions for replay polling and owner liveness checks.
 type StopExecutionRecord struct {
+	GoalID           string
+	WaveNum          int
+	RunGen           int64
+	ExecutionNum     int
+	BindingID        string
+	DeliveryKey      string
+	SettlementEpoch  int64
+	Revoked          bool
+	VerifyJobName    string
+	AttemptID        string
 	Decision         string
 	Reason           string
 	OwnerPID         int
@@ -262,6 +308,11 @@ type StopExecutionRecord struct {
 
 // StopFailParams configures an atomic Stop-hook verification failure update and continuation reservation.
 type StopFailParams struct {
+	BindingID       string
+	DeliveryKey     string
+	SettlementEpoch int64
+	AttemptID       string
+	NumTurns        int
 	GoalID          string
 	WaveNum         int
 	RunGen          int64
@@ -274,6 +325,7 @@ type StopFailParams struct {
 	Summary         string
 	ExitCode        int
 	Cached          bool
+	UnknownProgress bool
 	InSession       bool
 	BuildReason     func(streak, contNum int) string
 }
@@ -700,6 +752,10 @@ func statChanged(a, b os.FileInfo) bool {
 }
 
 func inspectSQLiteWorkspacesAndMeta(db *sql.DB, absDB, goalID string) (hasGoalsTable bool, schemaVer int, err error) {
+	schemaVer, err = ledgerVersion(context.Background(), db)
+	if err != nil {
+		return false, 0, err
+	}
 	var tbl string
 	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='goals'`).Scan(&tbl); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -741,15 +797,11 @@ func inspectSQLiteWorkspacesAndMeta(db *sql.DB, absDB, goalID string) (hasGoalsT
 			return true, 0, err
 		}
 	}
-	var maxVer int
-	if err := db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err == nil {
-		schemaVer = maxVer
-	}
 	return true, schemaVer, nil
 }
 
 func inspectSQLiteWorkspacesDSN(dsn, absDB, goalID string, setQueryOnly bool) error {
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(SQLiteDriverName, dsn)
 	if err != nil {
 		return fmt.Errorf("open sqlite read-only: %w", err)
 	}
@@ -1270,7 +1322,7 @@ func openReadOnlyViaTempSnapshot(absDB, goalID string) (*Store, error) {
 			return nil, fmt.Errorf("%w: read-only snapshot unstable (db or sidecar changed concurrently on all %d attempts)", ErrStorageIO, preflightSnapshotMaxAttempts)
 		}
 
-		db, openErr := sql.Open("sqlite", sqliteSnapshotInspectDSN(tmpDB))
+		db, openErr := sql.Open(SQLiteDriverName, sqliteSnapshotInspectDSN(tmpDB))
 		if openErr != nil {
 			return nil, fmt.Errorf("open read-only snapshot sqlite: %w", openErr)
 		}
@@ -1393,7 +1445,7 @@ func openExistingReadOnlyValidated(absDB, goalID string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		db, err := sql.Open("sqlite", sqliteReadOnlyDSN(absDB))
+		db, err := sql.Open(SQLiteDriverName, sqliteReadOnlyDSN(absDB))
 		if err != nil {
 			return nil, fmt.Errorf("open sqlite read-only: %w", err)
 		}
@@ -1524,12 +1576,19 @@ func OpenExistingForGoalWrite(dbPath, goalID string) (*Store, error) {
 }
 
 func openSQLite(path string, isMem bool, setWAL bool, walPreExisted, shmPreExisted bool) (*Store, error) {
-	db, err := sql.Open("sqlite", sqliteDSN(path, isMem))
+	db, err := sql.Open(SQLiteDriverName, sqliteDSN(path, isMem))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
+
+	// Reject future ledgers and finish a consistent private backup BEFORE changing
+	// journal mode, even on the initialization path (Open on an existing file).
+	if err := preflightUpgrade(db, path, isMem); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("preflight ledger: %w", err)
+	}
 
 	// CRITICAL ORDER: set busy_timeout BEFORE journal_mode=WAL so concurrent opens never fail fast.
 	pragmas := []string{
@@ -1964,16 +2023,174 @@ ALTER TABLE stop_executions ADD COLUMN verify_pgid INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE stop_executions ADD COLUMN verify_start_ticks TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{version: 6, name: "fenced_settlement_and_admission", sql: `
+ALTER TABLE goals ADD COLUMN verify_cmds_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE goals ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE goals ADD COLUMN armed_binding_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN armed_at_unix_ns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN settlement_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN active_lease_base_wall_sec REAL NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN active_lease_started_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN active_lease_deadline_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN active_lease_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN active_lease_boot_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN admission_intent_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN admission_prev_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE goals ADD COLUMN admission_expires_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE goals ADD COLUMN unknown_progress_streak INTEGER NOT NULL DEFAULT 0;
+UPDATE goals SET verify_cmds_json = CASE WHEN trim(verify_cmd) != '' THEN json_array(verify_cmd) ELSE '[]' END;
+
+ALTER TABLE waves ADD COLUMN verify_job_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE waves ADD COLUMN last_stop_attempt_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE waves ADD COLUMN last_stop_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE waves ADD COLUMN last_stop_fp TEXT NOT NULL DEFAULT '';
+ALTER TABLE waves ADD COLUMN last_stop_error_hash TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE stop_executions RENAME TO stop_executions_v5;
+CREATE TABLE stop_executions (
+	goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+	run_gen INTEGER NOT NULL, wave_num INTEGER NOT NULL, execution_num INTEGER NOT NULL,
+	binding_id TEXT NOT NULL DEFAULT '', delivery_key TEXT NOT NULL,
+	settlement_epoch INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0,
+	decision TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+	owner_pid INTEGER NOT NULL DEFAULT 0, owner_start_ticks TEXT NOT NULL DEFAULT '', deadline_at TEXT NOT NULL DEFAULT '',
+	verify_pid INTEGER NOT NULL DEFAULT 0, verify_pgid INTEGER NOT NULL DEFAULT 0, verify_start_ticks TEXT NOT NULL DEFAULT '',
+	verify_job_name TEXT NOT NULL DEFAULT '', attempt_id TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (goal_id, run_gen, wave_num, binding_id, delivery_key)
+);
+INSERT INTO stop_executions (goal_id, run_gen, wave_num, execution_num, binding_id, delivery_key,
+	decision, reason, created_at, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks)
+SELECT goal_id, run_gen, wave_num, execution_num, '',
+	CASE WHEN execution_num > 0 THEN 'exec:' || execution_num ELSE 'legacy:0:' || rowid END,
+	decision, reason, created_at, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks
+FROM stop_executions_v5;
+DROP TABLE stop_executions_v5;
+` + waveReceiptsDDL},
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// user_version was unset by legacy writers. Always check both markers; never
+// treat a malformed or unreadable migrations table as an empty database.
+func ledgerVersion(ctx context.Context, q rowQuerier) (int, error) {
+	var user, version int
+	if err := q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&user); err != nil {
+		return 0, err
+	}
+	if user > latestSchemaVersion {
+		return 0, ErrSchemaTooNew
+	}
+	var exists bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')`).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if exists {
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version); err != nil {
+			return 0, err
+		}
+		if version > latestSchemaVersion {
+			return 0, ErrSchemaTooNew
+		}
+	}
+	return version, nil
+}
+
+func preflightUpgrade(db *sql.DB, path string, isMem bool) error {
+	// One read snapshot avoids mistaking a concurrent first-time initialization
+	// for a legacy DB when checking the schema and presence of tables.
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	version, err := ledgerVersion(context.Background(), tx)
+	if err != nil || version == latestSchemaVersion || isMem {
+		return err
+	}
+	var populated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')`).Scan(&populated); err != nil {
+		return err
+	}
+	if !populated {
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	backup := path + ".v5.bak"
+	// Reserve the file exclusively with creation-time privacy. SQLite accepts
+	// an empty destination; never overwrite an earlier backup or follow a link.
+	f, err := OpenPrivateFile(backup, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+	if err != nil {
+		return fmt.Errorf("reserve upgrade backup: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(backup)
+		return err
+	}
+	if _, err := db.Exec(`VACUUM INTO ?`, backup); err != nil {
+		_ = os.Remove(backup)
+		return fmt.Errorf("backup legacy ledger: %w", err)
+	}
+	return ValidatePrivateFile(backup, "upgrade backup")
+}
+
+func finishV6(ctx context.Context, conn *sql.Conn, previous int) error {
+	if previous <= 4 {
+		if _, err := conn.ExecContext(ctx, `UPDATE goals SET execution_mode='supervised'`); err != nil {
+			return err
+		}
+	} else {
+		_, err := conn.ExecContext(ctx, `
+		WITH evidence AS (
+			SELECT g.id,
+			EXISTS(SELECT 1 FROM events e WHERE e.goal_id=g.id AND e.event_type IN ('goal_armed','goal_disarmed')) AS armed,
+			g.supervisor_pid > 0 OR EXISTS(SELECT 1 FROM events e WHERE e.goal_id=g.id AND e.event_type IN ('supervisor_started','wave_started','stop_wave_rotation')) AS supervised
+			FROM goals g
+		)
+		UPDATE goals SET execution_mode=CASE WHEN armed AND NOT supervised THEN 'in_session'
+			WHEN supervised AND NOT armed THEN 'supervised' ELSE 'unknown' END
+		FROM evidence WHERE goals.id=evidence.id`)
+		if err != nil {
+			return err
+		}
+		const reason = "migrated active v5 goal has unverified wall lease; explicit reconciliation required"
+		if _, err := conn.ExecContext(ctx, `INSERT INTO events(goal_id,wave_num,event_type,message,created_at)
+			SELECT id,current_wave,'wall_lease_unverified',?,? FROM goals
+			WHERE status='active' AND wall_budget_sec>0 AND active_lease_started_at=''`, reason, nowUTC()); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE goals SET status=?, last_verify_summary=?
+			WHERE status='active' AND wall_budget_sec>0 AND active_lease_started_at=''`, StatusBudgetLimited, reason); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"goals", "waves", "stop_executions", "events", "wave_receipts", "schema_migrations"} {
+		for _, operation := range []string{"INSERT", "UPDATE", "DELETE"} {
+			stmt := fmt.Sprintf(`CREATE TRIGGER agy_v6_%[1]s_%[2]s BEFORE %[2]s ON %[1]s BEGIN
+				SELECT CASE WHEN agy_v6_writer_ok() = 1 THEN 1 ELSE RAISE(ABORT, 'agy-persist schema v6 requires v0.3+ binary') END;
+			END`, table, operation)
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := conn.ExecContext(ctx, `PRAGMA user_version = 6`)
+	return err
 }
 
 func (s *Store) migrate() error {
-	// Fast read-only check: avoid acquiring any write lock when schema is already current.
-	var maxVer int
-	if err := s.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err == nil && maxVer >= latestSchemaVersion {
-		return nil
+	v, err := ledgerVersion(context.Background(), s.db)
+	if err != nil || v == latestSchemaVersion {
+		return err
 	}
-
 	return s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
+		previous, err := ledgerVersion(ctx, conn)
+		if err != nil || previous == latestSchemaVersion {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
 			CREATE TABLE IF NOT EXISTS schema_migrations (
 				version INTEGER PRIMARY KEY,
@@ -1994,6 +2211,11 @@ func (s *Store) migrate() error {
 			}
 			if _, err := conn.ExecContext(ctx, m.sql); err != nil {
 				return fmt.Errorf("migration %d (%s): %w", m.version, m.name, err)
+			}
+			if m.version == 6 {
+				if err := finishV6(ctx, conn, previous); err != nil {
+					return fmt.Errorf("install v6 guards: %w", err)
+				}
 			}
 			if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES(?, ?, ?)`,
 				m.version, m.name, nowUTC()); err != nil {
@@ -2039,6 +2261,10 @@ func boolToInt(b bool) int {
 // CreateGoal inserts a new persistent goal and logs goal_created.
 // Rejects goals with neither a verification command nor deliverables, or invalid deliverable paths.
 func (s *Store) CreateGoal(p CreateGoalParams) (*Goal, error) {
+	return s.createGoal(context.Background(), p, ModeSupervised, "")
+}
+
+func (s *Store) createGoal(ctx context.Context, p CreateGoalParams, mode ExecutionMode, intentID string) (*Goal, error) {
 	if strings.TrimSpace(p.Objective) == "" {
 		return nil, errors.New("objective is required")
 	}
@@ -2048,8 +2274,9 @@ func (s *Store) CreateGoal(p CreateGoalParams) (*Goal, error) {
 	if err := verify.ValidateDeliverables(p.Deliverables); err != nil {
 		return nil, fmt.Errorf("invalid deliverables: %w", err)
 	}
-	if strings.TrimSpace(p.VerifyCmd) == "" && len(p.Deliverables) == 0 {
-		return nil, errors.New("at least one verification gate is required (--verify or --deliverable)")
+	cmdJSON, err := p.encodeCommands()
+	if err != nil {
+		return nil, err
 	}
 
 	normCwd, err := NormalizeWorkspacePath(p.Cwd)
@@ -2120,7 +2347,16 @@ func (s *Store) CreateGoal(p CreateGoalParams) (*Goal, error) {
 	}
 
 	now := nowUTC()
-	err = s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
+	status, eventData := StatusActive, "{}"
+	if intentID != "" {
+		status = StatusStarting
+		eventData = fmt.Sprintf(`{"admission_intent_id":%q}`, intentID)
+	}
+	err = s.withWriteTxCtx(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		expires := ""
+		if intentID != "" {
+			expires = admissionExpiry()
+		}
 		if _, err := conn.ExecContext(ctx, `
 			INSERT INTO goals (
 				id, name, objective, cwd, verify_cmd, deliverables_json,
@@ -2128,28 +2364,31 @@ func (s *Store) CreateGoal(p CreateGoalParams) (*Goal, error) {
 				max_waves, max_continuations_per_wave, max_no_progress,
 				verify_timeout_sec, wave_timeout_sec, wall_budget_sec, token_budget,
 				mask_bytes, quota_backoff_ms, max_quota_waits,
-				status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				status, created_at, updated_at, verify_cmds_json, execution_mode, admission_intent_id, admission_expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			id, p.Name, p.Objective, normCwd, p.VerifyCmd, string(delivJSON),
 			model, p.Effort, boolToInt(p.UseNativeGoal), boolToInt(p.Yolo), boolToInt(p.Yolo), agyBin,
 			maxWaves, maxCont, maxNoProg,
 			verifyTimeout, waveTimeout, wallBudget, p.TokenBudget,
 			maskBytes, quotaBackoff, maxQuotaWaits,
-			StatusActive, now, now,
+			status, now, now, cmdJSON, mode, intentID, expires,
 		); err != nil {
 			return fmt.Errorf("insert goal: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `
 			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-			VALUES(?, 0, 'goal_created', ?, '{}', ?)
-		`, id, p.Name, now); err != nil {
+			VALUES(?, 0, 'goal_created', ?, ?, ?)
+		`, id, p.Name, eventData, now); err != nil {
 			return err
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if intentID != "" {
+		return s.pendingAdmission(id, intentID)
 	}
 	return s.GetGoal(id)
 }
@@ -2169,8 +2408,12 @@ func (s *Store) CreateArmedInSessionGoal(p CreateGoalParams, conversationID stri
 	if err := verify.ValidateDeliverables(p.Deliverables); err != nil {
 		return nil, nil, "", fmt.Errorf("invalid deliverables: %w", err)
 	}
-	if strings.TrimSpace(p.VerifyCmd) == "" && len(p.Deliverables) == 0 {
-		return nil, nil, "", errors.New("at least one verification gate is required (verify or deliverables)")
+	cmdJSON, err := p.encodeCommands()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if p.VerifyTimeoutSec > 150 {
+		return nil, nil, "", ErrArmedTimeout
 	}
 
 	normCwd, err := NormalizeWorkspacePath(p.Cwd)
@@ -2248,14 +2491,15 @@ func (s *Store) CreateArmedInSessionGoal(p CreateGoalParams, conversationID stri
 				max_waves, max_continuations_per_wave, max_no_progress,
 				verify_timeout_sec, wave_timeout_sec, wall_budget_sec, token_budget,
 				mask_bytes, quota_backoff_ms, max_quota_waits,
-				status, current_wave, run_token, run_gen, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 300000, 0, ?, 1, ?, 1, ?, ?)
+				status, current_wave, run_token, run_gen, created_at, updated_at,
+				verify_cmds_json, execution_mode, armed_binding_id, armed_at_unix_ns
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 300000, 0, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?)
 		`,
 			id, p.Name, p.Objective, normCwd, p.VerifyCmd, string(delivJSON),
 			model, p.Effort, 0, 0, 0, agyBin,
 			maxWaves, maxCont, maxNoProg,
 			verifyTimeout, maskBytes,
-			StatusActive, token, now, now,
+			StatusActive, token, now, now, cmdJSON, ModeInSession, newUUIDv4(), time.Now().UnixNano(),
 		); err != nil {
 			return fmt.Errorf("insert armed goal: %w", err)
 		}
@@ -2306,12 +2550,15 @@ const goalColumns = `
 	false_done_intercepts, masked_tool_outputs, masked_bytes_saved, quota_waits,
 	input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens, effective_tokens,
 	wall_seconds, run_token, run_gen, supervisor_pid, supervisor_pgid, supervisor_start_ticks,
-	created_at, updated_at, completed_at
+	created_at, updated_at, completed_at,
+	verify_cmds_json, execution_mode, armed_binding_id, armed_at_unix_ns, settlement_epoch,
+	active_lease_base_wall_sec, active_lease_started_at, active_lease_deadline_at, active_lease_gen, active_lease_boot_id,
+	admission_intent_id, admission_prev_gen, admission_expires_at, unknown_progress_streak
 `
 
 func scanGoal(scanner interface{ Scan(dest ...any) error }) (*Goal, error) {
 	var g Goal
-	var delivJSON string
+	var delivJSON, cmdJSON string
 	var useNative, yolo, yoloExplicit int
 	err := scanner.Scan(
 		&g.ID, &g.Name, &g.Objective, &g.Cwd, &g.VerifyCmd, &delivJSON,
@@ -2326,6 +2573,9 @@ func scanGoal(scanner interface{ Scan(dest ...any) error }) (*Goal, error) {
 		&g.InputTokens, &g.OutputTokens, &g.ThinkingTokens, &g.CacheReadTokens, &g.TotalTokens, &g.EffectiveTokens,
 		&g.WallSeconds, &g.RunToken, &g.RunGen, &g.SupervisorPID, &g.SupervisorPGID, &g.SupervisorStartTicks,
 		&g.CreatedAt, &g.UpdatedAt, &g.CompletedAt,
+		&cmdJSON, &g.ExecutionMode, &g.ArmedBindingID, &g.ArmedAtUnixNS, &g.SettlementEpoch,
+		&g.ActiveLeaseBaseWallSec, &g.ActiveLeaseStartedAt, &g.ActiveLeaseDeadlineAt, &g.ActiveLeaseGen, &g.ActiveLeaseBootID,
+		&g.AdmissionIntentID, &g.AdmissionPrevGen, &g.AdmissionExpiresAt, &g.UnknownProgressStreak,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2355,6 +2605,14 @@ func scanGoal(scanner interface{ Scan(dest ...any) error }) (*Goal, error) {
 	}
 	if err := verify.ValidateDeliverables(g.Deliverables); err != nil {
 		return nil, fmt.Errorf("invalid deliverables in ledger for goal %s: %w", g.ID, err)
+	}
+	if err := json.Unmarshal([]byte(cmdJSON), &g.VerifyCmds); err != nil || g.VerifyCmds == nil {
+		return nil, fmt.Errorf("corrupt verify_cmds_json for goal %s", g.ID)
+	}
+	if len(g.VerifyCmds) > 0 {
+		if err := g.GatePlan().Validate(); err != nil {
+			return nil, fmt.Errorf("invalid gate plan for goal %s: %w", g.ID, err)
+		}
 	}
 	g.CacheHitPct = CacheHitPct(g.InputTokens, g.CacheReadTokens)
 	return &g, nil
@@ -2432,7 +2690,10 @@ func (s *Store) StartSupervisorRun(goalID string, pid, pgid int, startTicks stri
 		var status string
 		var curGen int64
 		var curWave int
-		if err := conn.QueryRowContext(ctx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&status, &curGen, &curWave); err != nil {
+		var mode ExecutionMode
+		var binding, intent, lease string
+		var consentRequired bool
+		if err := conn.QueryRowContext(ctx, `SELECT status,run_gen,current_wave,execution_mode,armed_binding_id,admission_intent_id,active_lease_started_at,yolo AND NOT yolo_explicit FROM goals WHERE id=?`, goalID).Scan(&status, &curGen, &curWave, &mode, &binding, &intent, &lease, &consentRequired); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -2440,6 +2701,19 @@ func (s *Store) StartSupervisorRun(goalID string, pid, pgid int, startTicks stri
 		}
 		if status != StatusActive {
 			return fmt.Errorf("%w: goal %s has status %q", ErrGoalNotActive, goalID, status)
+		}
+		if mode != ModeSupervised || binding != "" {
+			return ErrModeMismatch
+		}
+		// Promoted runs use AttachSupervisor, not another generation bump.
+		if intent != "" {
+			return ErrAdmissionLost
+		}
+		if lease != "" {
+			return ErrInvalidWallLease
+		}
+		if consentRequired {
+			return errors.New("explicit --yolo consent required")
 		}
 		newGen = curGen + 1
 		res, err := conn.ExecContext(ctx, `
@@ -2512,7 +2786,9 @@ func (s *Store) StartWave(goalID string, runGen int64) (*Wave, error) {
 		var status string
 		var currentWave int
 		var goalGen int64
-		if err := conn.QueryRowContext(ctx, `SELECT status, current_wave, run_gen FROM goals WHERE id = ?`, goalID).Scan(&status, &currentWave, &goalGen); err != nil {
+		var mode ExecutionMode
+		var binding string
+		if err := conn.QueryRowContext(ctx, `SELECT status, current_wave, run_gen, execution_mode, armed_binding_id FROM goals WHERE id = ?`, goalID).Scan(&status, &currentWave, &goalGen, &mode, &binding); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -2523,6 +2799,9 @@ func (s *Store) StartWave(goalID string, runGen int64) (*Wave, error) {
 		}
 		if goalGen != runGen {
 			return fmt.Errorf("%w: expected run_gen %d, db has %d", ErrStaleGeneration, runGen, goalGen)
+		}
+		if mode != ModeSupervised || binding != "" {
+			return ErrModeMismatch
 		}
 		nextWave = currentWave + 1
 		res, err := conn.ExecContext(ctx, `UPDATE goals SET current_wave = ?, updated_at = ? WHERE id = ? AND status = ? AND run_gen = ?`,
@@ -2565,7 +2844,8 @@ const waveColumns = `
 	verify_pid, verify_pgid, verify_start_ticks,
 	status, handoff_reason, termination_reason, hook_continuations, hook_verify_passed, num_turns,
 	input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens, effective_tokens,
-	duration_seconds, verify_passed, error, started_at, ended_at
+	duration_seconds, verify_passed, error, started_at, ended_at,
+	verify_job_name, last_stop_attempt_id, last_stop_turns, last_stop_fp, last_stop_error_hash
 `
 
 func scanWave(scanner interface{ Scan(dest ...any) error }) (*Wave, error) {
@@ -2577,6 +2857,7 @@ func scanWave(scanner interface{ Scan(dest ...any) error }) (*Wave, error) {
 		&w.Status, &w.HandoffReason, &w.TerminationReason, &w.HookContinuations, &hookVerifyPassed, &w.NumTurns,
 		&w.InputTokens, &w.OutputTokens, &w.ThinkingTokens, &w.CacheReadTokens, &w.TotalTokens, &w.EffectiveTokens,
 		&w.DurationSeconds, &verifyPassed, &w.Error, &w.StartedAt, &w.EndedAt,
+		&w.VerifyJobName, &w.LastStopAttemptID, &w.LastStopTurns, &w.LastStopFP, &w.LastStopErrorHash,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2675,175 +2956,6 @@ func (s *Store) SetWaveProcessContext(ctx context.Context, goalID string, waveNu
 // SetWaveProcess records child PID, PGID, and Linux start ticks on an active wave fenced by runGen.
 func (s *Store) SetWaveProcess(goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
 	return s.SetWaveProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
-}
-
-// SetWaveVerifyProcessContext records outer supervisor verify_cmd PID, PGID, and Linux start ticks
-// on an active wave so SIGKILL during outer verification is recoverable on resume, honoring ctx
-// deadlines. Refuses to overwrite a slot occupied by a different verifier identity.
-func (s *Store) SetWaveVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
-	if startTicks == "" && pid > 0 {
-		startTicks = ProcessStartTicks(pid)
-	}
-	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		var curStatus string
-		var curGen int64
-		var curVPID, curVPGID int
-		var curVTicks string
-		if err := conn.QueryRowContext(txCtx, `
-			SELECT status, run_gen, verify_pid, verify_pgid, verify_start_ticks
-			FROM waves WHERE goal_id = ? AND wave_num = ?
-		`, goalID, waveNum).Scan(&curStatus, &curGen, &curVPID, &curVPGID, &curVTicks); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if curStatus != WaveActive || curGen != runGen {
-			return ErrStaleGeneration
-		}
-		if curVPGID > 0 && (curVPID != pid || curVPGID != pgid || curVTicks != startTicks) {
-			return fmt.Errorf("%w: wave %d already tracks verify pid=%d pgid=%d", ErrVerifySlotOccupied, waveNum, curVPID, curVPGID)
-		}
-		res, err := conn.ExecContext(txCtx, `
-			UPDATE waves
-			SET verify_pid = ?, verify_pgid = ?, verify_start_ticks = ?
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-			  AND (verify_pgid = 0 OR (verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?))
-		`, pid, pgid, startTicks, goalID, waveNum, runGen, WaveActive, pid, pgid, startTicks)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-		return nil
-	})
-}
-
-// SetWaveVerifyProcess records outer verify_cmd PID, PGID, and Linux start ticks on an active wave
-// so SIGKILL during outer verification is also cleaned up on resume.
-func (s *Store) SetWaveVerifyProcess(goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
-	return s.SetWaveVerifyProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
-}
-
-// ClearWaveVerifyProcessContext clears outer verify_cmd process metadata ONLY when the exact
-// recorded (pid, pgid, startTicks) identity matches, so one verifier can never clear another's slot.
-func (s *Store) ClearWaveVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
-	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		res, err := conn.ExecContext(txCtx, `
-			UPDATE waves
-			SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ?
-			  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
-		`, goalID, waveNum, runGen, pid, pgid, startTicks)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-		return nil
-	})
-}
-
-// ClearWaveVerifyProcess clears outer verify_cmd process metadata bound to its exact registered identity.
-func (s *Store) ClearWaveVerifyProcess(goalID string, waveNum int, runGen int64, pid, pgid int, startTicks string) error {
-	return s.ClearWaveVerifyProcessContext(context.Background(), goalID, waveNum, runGen, pid, pgid, startTicks)
-}
-
-// SetStopExecutionVerifyProcessContext binds a Stop-hook verifier process identity strictly to its
-// owning (goal_id, wave_num, run_gen, execution_num, owner_pid, owner_start_ticks) row in
-// stop_executions so concurrent or sequential executions can never overwrite, clear, or kill one
-// another's verifiers or outer supervisor verifiers.
-func (s *Store) SetStopExecutionVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, pid, pgid int, startTicks string) error {
-	if waveNum <= 0 || runGen <= 0 || ownerPID <= 0 || pid <= 0 || pgid <= 0 {
-		return ErrStaleGeneration
-	}
-	if startTicks == "" {
-		startTicks = ProcessStartTicks(pid)
-	}
-	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		var goalStatus string
-		var goalGen int64
-		var curWave int
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if goalStatus != StatusActive || goalGen != runGen || curWave != waveNum {
-			return ErrStaleGeneration
-		}
-
-		var waveStatus string
-		var waveGen int64
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if waveStatus != WaveActive || waveGen != runGen {
-			return ErrStaleGeneration
-		}
-
-		var decision, curOwnerTicks, curVTicks string
-		var curOwnerPID, curVPID, curVPGID int
-		if err := conn.QueryRowContext(txCtx, `
-			SELECT decision, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks
-			FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-		`, goalID, waveNum, runGen, executionNum).Scan(&decision, &curOwnerPID, &curOwnerTicks, &curVPID, &curVPGID, &curVTicks); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if decision != "pending" || curOwnerPID != ownerPID || curOwnerTicks != ownerStartTicks {
-			return ErrStaleGeneration
-		}
-		if curVPGID > 0 && (curVPID != pid || curVPGID != pgid || curVTicks != startTicks) {
-			return fmt.Errorf("%w: stop execution %d already tracks verify pid=%d pgid=%d", ErrVerifySlotOccupied, executionNum, curVPID, curVPGID)
-		}
-
-		res, err := conn.ExecContext(txCtx, `
-			UPDATE stop_executions
-			SET verify_pid = ?, verify_pgid = ?, verify_start_ticks = ?
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-			  AND decision = 'pending' AND owner_pid = ? AND owner_start_ticks = ?
-			  AND (verify_pgid = 0 OR (verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?))
-		`, pid, pgid, startTicks, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, pid, pgid, startTicks)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-		return nil
-	})
-}
-
-// ClearStopExecutionVerifyProcessContext clears a Stop-hook verifier process identity ONLY when
-// the exact (execution_num, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks)
-// tuple matches, after process group exit (ESRCH) is confirmed.
-func (s *Store) ClearStopExecutionVerifyProcessContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, pid, pgid int, startTicks string) error {
-	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		res, err := conn.ExecContext(txCtx, `
-			UPDATE stop_executions
-			SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-			  AND owner_pid = ? AND owner_start_ticks = ?
-			  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
-		`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, pid, pgid, startTicks)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-		return nil
-	})
 }
 
 // RecordSessionStart atomically records conversation_id (if empty) and appends the session_start
@@ -2997,9 +3109,6 @@ func (s *Store) FinishWave(goalID string, waveNum int, runGen int64, status, han
 				termination_reason = CASE WHEN ? != '' THEN ? ELSE termination_reason END,
 				error = CASE WHEN ? != '' THEN ? ELSE error END,
 				verify_passed = CASE WHEN ? != 0 THEN 1 ELSE 0 END,
-				verify_pid = 0,
-				verify_pgid = 0,
-				verify_start_ticks = '',
 				duration_seconds = CASE WHEN ? > duration_seconds THEN ? ELSE duration_seconds END,
 				ended_at = ?
 			WHERE goal_id = ? AND wave_num = ? AND run_gen = ?
@@ -3020,6 +3129,19 @@ func (s *Store) FinishWave(goalID string, waveNum int, runGen int64, status, han
 // (and again before commit), returning ErrWallBudgetExceeded so writer contention can never move a
 // success commit past the goal's hard wall-clock budget.
 func (s *Store) CommitWaveAndGoalCompleteContext(ctx context.Context, goalID string, waveNum int, runGen int64, workspaceFP, termReason string, durationSec float64, wallDeadline time.Time) error {
+	ref, err := s.legacyOuterRef(ctx, goalID, waveNum, runGen)
+	if err != nil {
+		return err
+	}
+	return s.CommitOuterVerifyPass(ctx, ref, workspaceFP, termReason, durationSec, wallDeadline)
+}
+
+// CommitOuterVerifyPass accepts the epoch captured before the uncached plan.
+func (s *Store) CommitOuterVerifyPass(ctx context.Context, ref StopExecutionRecord, workspaceFP, termReason string, durationSec float64, wallDeadline time.Time) error {
+	goalID, waveNum, runGen := ref.GoalID, ref.WaveNum, ref.RunGen
+	if ref.AttemptID == "" {
+		ref.AttemptID = newUUIDv4()
+	}
 	if !wallDeadline.IsZero() && !time.Now().Before(wallDeadline) {
 		return ErrWallBudgetExceeded
 	}
@@ -3029,33 +3151,26 @@ func (s *Store) CommitWaveAndGoalCompleteContext(ctx context.Context, goalID str
 			return ErrWallBudgetExceeded
 		}
 		now := nowUTC()
-		var status string
-		var curGen int64
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM goals WHERE id = ?`, goalID).Scan(&status, &curGen); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
+		g, err := outerCommitHead(txCtx, conn, ref)
+		if err != nil {
 			return err
 		}
-		if curGen != runGen {
-			return ErrStaleGeneration
+		if g.WallBudgetSec > 0 && g.WallSeconds >= float64(g.WallBudgetSec) {
+			return ErrWallBudgetExceeded
 		}
-		if status != StatusActive {
-			return fmt.Errorf("%w: goal %s is %q", ErrGoalNotActive, goalID, status)
+		if g.TokenBudget > 0 && g.EffectiveTokens >= g.TokenBudget {
+			return ErrTokenBudgetExceeded
 		}
-
 		wRes, err := conn.ExecContext(txCtx, `
 			UPDATE waves
 			SET status = ?,
 				handoff_reason = 'verified',
 				termination_reason = CASE WHEN ? != '' THEN ? ELSE termination_reason END,
 				verify_passed = 1,
-				verify_pid = 0,
-				verify_pgid = 0,
-				verify_start_ticks = '',
 				duration_seconds = CASE WHEN ? > duration_seconds THEN ? ELSE duration_seconds END,
 				ended_at = ?
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ?
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status='active'
+			AND verify_pid=0 AND verify_pgid=0 AND verify_job_name=''
 		`, WaveCompleted, termReason, termReason, durationSec, durationSec, now, goalID, waveNum, runGen)
 		if err != nil {
 			return err
@@ -3071,7 +3186,7 @@ func (s *Store) CommitWaveAndGoalCompleteContext(ctx context.Context, goalID str
 				last_verify_status = 'pass',
 				last_verify_exit_code = 0,
 				last_verify_summary = 'PASS',
-				no_progress_streak = 0,
+				`+clearLastErrorSQL+`, settlement_epoch=settlement_epoch+1,
 				updated_at = ?,
 				completed_at = ?
 			WHERE id = ? AND status = ? AND run_gen = ?
@@ -3083,10 +3198,10 @@ func (s *Store) CommitWaveAndGoalCompleteContext(ctx context.Context, goalID str
 			return ErrGoalNotActive
 		}
 
-		if _, err := conn.ExecContext(txCtx, `
-			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-			VALUES(?, ?, 'outer_verify_pass', 'Verification passed and all deliverables present', '{}', ?)
-		`, goalID, waveNum, now); err != nil {
+		if err := revokePending(txCtx, conn, goalID, runGen, waveNum); err != nil {
+			return err
+		}
+		if err := attemptEvent(txCtx, conn, ref, "outer_verify_pass", "Verification passed and all deliverables present", nil); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(txCtx, `
@@ -3107,874 +3222,6 @@ func (s *Store) CommitWaveAndGoalCompleteContext(ctx context.Context, goalID str
 // is still active with matching runGen.
 func (s *Store) CommitWaveAndGoalComplete(goalID string, waveNum int, runGen int64, workspaceFP, termReason string, durationSec float64) error {
 	return s.CommitWaveAndGoalCompleteContext(context.Background(), goalID, waveNum, runGen, workspaceFP, termReason, durationSec, time.Time{})
-}
-
-// ReserveStopExecution atomically deduplicates and reserves (goal_id, wave_num, run_gen, execution_num)
-// in stop_executions (including execution_num == 0) BEFORE running verify_cmd so duplicate Stop hooks
-// never re-execute side effects. Stores owner_pid, owner_start_ticks, and deadline_at so waiting
-// duplicates track the full bounded operation and can safely reclaim abandoned pending rows whose
-// reserving owner process is confirmed dead (cleaning up ONLY that exact execution's orphaned
-// verify PGID bound to its dead owner identity, never touching another execution or waves.verify_*).
-func (s *Store) ReserveStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, deadline time.Time) (StopReservation, error) {
-	if waveNum <= 0 || runGen <= 0 {
-		return StopReservation{}, ErrStaleGeneration
-	}
-	if !deadline.IsZero() && !time.Now().Before(deadline) {
-		return StopReservation{}, ErrStopDeadlineExceeded
-	}
-	if ownerStartTicks == "" && ownerPID > 0 {
-		ownerStartTicks = ProcessStartTicks(ownerPID)
-	}
-	deadlineStr := ""
-	if !deadline.IsZero() {
-		deadlineStr = deadline.UTC().Format(time.RFC3339Nano)
-	}
-
-	var (
-		cleanedDeadOwnerPID   int
-		cleanedDeadOwnerTicks string
-		cleanedVerifyPID      int
-		cleanedVerifyPGID     int
-		cleanedVerifyTicks    string
-		hasCleanedVerify      bool
-	)
-
-	for attempt := 0; attempt < 4; attempt++ {
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
-			return StopReservation{}, ErrStopDeadlineExceeded
-		}
-		now := nowUTC()
-		var (
-			resv              StopReservation
-			needVerifyCleanup bool
-			deadOwnerPID      int
-			deadOwnerTicks    string
-			orphanVerifyPID   int
-			orphanVerifyPGID  int
-			orphanVerifyTicks string
-			reclaimLostRace   bool
-		)
-		err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-			if !deadline.IsZero() && !time.Now().Before(deadline) {
-				return ErrStopDeadlineExceeded
-			}
-			var goalStatus string
-			var goalGen int64
-			var curWave int
-			if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrNotFound
-				}
-				return err
-			}
-			if goalStatus != StatusActive || goalGen != runGen || curWave != waveNum {
-				return ErrStaleGeneration
-			}
-
-			var waveStatus string
-			var waveGen int64
-			if err := conn.QueryRowContext(txCtx, `
-				SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?
-			`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrStaleGeneration
-				}
-				return err
-			}
-			if waveStatus != WaveActive || waveGen != runGen {
-				return ErrStaleGeneration
-			}
-
-			var existingDecision, existingReason, existingOwnerTicks, existingDeadline, existingVerifyTicks string
-			var existingOwnerPID, existingVerifyPID, existingVerifyPGID int
-			err := conn.QueryRowContext(txCtx, `
-				SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks
-				FROM stop_executions
-				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-			`, goalID, waveNum, runGen, executionNum).Scan(
-				&existingDecision, &existingReason, &existingOwnerPID, &existingOwnerTicks, &existingDeadline,
-				&existingVerifyPID, &existingVerifyPGID, &existingVerifyTicks,
-			)
-			if err == nil {
-				if existingDecision != "pending" {
-					resv = StopReservation{
-						Reserved:        false,
-						Decision:        existingDecision,
-						Reason:          existingReason,
-						OwnerPID:        existingOwnerPID,
-						OwnerStartTicks: existingOwnerTicks,
-						DeadlineAt:      existingDeadline,
-					}
-					return nil
-				}
-				// Existing pending row: reclaim ONLY if the reserving owner process is confirmed dead!
-				if !IsProcessConfirmedDead(existingOwnerPID, existingOwnerTicks) {
-					resv = StopReservation{
-						Pending:         true,
-						OwnerPID:        existingOwnerPID,
-						OwnerStartTicks: existingOwnerTicks,
-						DeadlineAt:      existingDeadline,
-					}
-					return nil
-				}
-				// Owner is confirmed dead (abandoned pending row). If THIS exact row still records an
-				// uncleaned Stop verify PGID that we haven't already confirmed ESRCH on, terminate & confirm
-				// ESRCH outside the write lock FIRST without touching any other execution or waves.verify_*.
-				alreadyCleanedSame := hasCleanedVerify &&
-					existingOwnerPID == cleanedDeadOwnerPID &&
-					existingOwnerTicks == cleanedDeadOwnerTicks &&
-					existingVerifyPID == cleanedVerifyPID &&
-					existingVerifyPGID == cleanedVerifyPGID &&
-					existingVerifyTicks == cleanedVerifyTicks
-				if existingVerifyPGID > 1 && !alreadyCleanedSame {
-					needVerifyCleanup = true
-					deadOwnerPID = existingOwnerPID
-					deadOwnerTicks = existingOwnerTicks
-					orphanVerifyPID = existingVerifyPID
-					orphanVerifyPGID = existingVerifyPGID
-					orphanVerifyTicks = existingVerifyTicks
-					return nil
-				}
-				reclaimRes, err := conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET owner_pid = ?, owner_start_ticks = ?, deadline_at = ?,
-					    verify_pid = 0, verify_pgid = 0, verify_start_ticks = '',
-					    created_at = ?
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending'
-					  AND owner_pid = ? AND owner_start_ticks = ?
-					  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
-				`, ownerPID, ownerStartTicks, deadlineStr, now,
-					goalID, waveNum, runGen, executionNum,
-					existingOwnerPID, existingOwnerTicks,
-					existingVerifyPID, existingVerifyPGID, existingVerifyTicks)
-				if err != nil {
-					return err
-				}
-				if n, _ := reclaimRes.RowsAffected(); n == 0 {
-					reclaimLostRace = true
-					return nil
-				}
-				resv = StopReservation{
-					Reserved:        true,
-					OwnerPID:        ownerPID,
-					OwnerStartTicks: ownerStartTicks,
-					DeadlineAt:      deadlineStr,
-				}
-				return nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-
-			insRes, err := conn.ExecContext(txCtx, `
-				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks, created_at)
-				VALUES(?, ?, ?, ?, 'pending', '', ?, ?, ?, 0, 0, '', ?)
-			`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, deadlineStr, now)
-			if err != nil {
-				return err
-			}
-			if n, _ := insRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-			resv = StopReservation{
-				Reserved:        true,
-				OwnerPID:        ownerPID,
-				OwnerStartTicks: ownerStartTicks,
-				DeadlineAt:      deadlineStr,
-			}
-			return nil
-		})
-		if err != nil {
-			return StopReservation{}, err
-		}
-		if reclaimLostRace {
-			continue
-		}
-		if !needVerifyCleanup {
-			return resv, nil
-		}
-
-		// Clean up ONLY the dead owner's orphaned Stop-hook verify process group for THIS execution before reclaiming.
-		if _, termErr := TerminateProcessGroup(orphanVerifyPID, orphanVerifyPGID, orphanVerifyTicks, 800*time.Millisecond); termErr != nil {
-			return StopReservation{}, fmt.Errorf("cannot reclaim abandoned stop execution %d while verify group %d is unresolved: %w", executionNum, orphanVerifyPGID, termErr)
-		}
-		cleanedDeadOwnerPID = deadOwnerPID
-		cleanedDeadOwnerTicks = deadOwnerTicks
-		cleanedVerifyPID = orphanVerifyPID
-		cleanedVerifyPGID = orphanVerifyPGID
-		cleanedVerifyTicks = orphanVerifyTicks
-		hasCleanedVerify = true
-	}
-	return StopReservation{}, ErrStopInFlight
-}
-
-// ReleasePendingStopExecution removes an uncommitted 'pending' reservation owned by (ownerPID, ownerStartTicks)
-// when the reserving hook aborts cleanly before verification or commit without leaving live verifiers behind.
-func (s *Store) ReleasePendingStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string) error {
-	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		_, err := conn.ExecContext(txCtx, `
-			DELETE FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-			  AND decision = 'pending' AND owner_pid = ? AND owner_start_ticks = ?
-			  AND verify_pgid = 0
-		`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks)
-		return err
-	})
-}
-
-// GetStopExecution fetches a stop_executions record (decision, reason, owner identity, deadline, verify identity)
-// for replay polling, abandoned-owner detection, and verification tracking.
-func (s *Store) GetStopExecution(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int) (StopExecutionRecord, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var rec StopExecutionRecord
-	err := s.db.QueryRowContext(ctx, `
-		SELECT decision, reason, owner_pid, owner_start_ticks, deadline_at, verify_pid, verify_pgid, verify_start_ticks
-		FROM stop_executions
-		WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-	`, goalID, waveNum, runGen, executionNum).Scan(
-		&rec.Decision, &rec.Reason, &rec.OwnerPID, &rec.OwnerStartTicks, &rec.DeadlineAt,
-		&rec.VerifyPID, &rec.VerifyPGID, &rec.VerifyStartTicks,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return StopExecutionRecord{}, false, nil
-	}
-	if err != nil {
-		return StopExecutionRecord{}, false, err
-	}
-	return rec, true, nil
-}
-
-// RecordHookVerifyPass records a provisional Stop-hook verification pass on the active wave.
-// It NEVER marks the goal complete, NEVER sets completed_at, and NEVER sets waves.verify_passed=1.
-func (s *Store) RecordHookVerifyPass(goalID string, waveNum int, runGen int64, executionNum int, workspaceFP string) (bool, error) {
-	return s.RecordHookVerifyPassOwnedContext(context.Background(), goalID, waveNum, runGen, executionNum, 0, "", workspaceFP, time.Time{})
-}
-
-// RecordHookVerifyPassOwned commits a provisional Stop-hook verification pass while verifying
-// pending reservation ownership when ownerPID > 0.
-func (s *Store) RecordHookVerifyPassOwned(goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, workspaceFP string) (bool, error) {
-	return s.RecordHookVerifyPassOwnedContext(context.Background(), goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, workspaceFP, time.Time{})
-}
-
-// RecordHookVerifyPassOwnedContext commits a provisional Stop-hook verification pass honoring ctx
-// cancellation/deadlines and enforcing opDeadline BEFORE and INSIDE BEGIN IMMEDIATE so an owner
-// can NEVER stall behind background busy retries or commit past its recorded Stop deadline.
-func (s *Store) RecordHookVerifyPassOwnedContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, workspaceFP string, opDeadline time.Time) (bool, error) {
-	if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-		return false, ErrStopDeadlineExceeded
-	}
-	var deduped bool
-	err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		now := nowUTC()
-		var goalStatus string
-		var goalGen int64
-		var curWave int
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if goalGen != runGen || goalStatus != StatusActive || curWave != waveNum {
-			return ErrStaleGeneration
-		}
-
-		var waveStatus string
-		var waveGen int64
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if waveGen != runGen || waveStatus != WaveActive {
-			return ErrStaleGeneration
-		}
-
-		var existingDecision string
-		qErr := conn.QueryRowContext(txCtx, `
-			SELECT decision FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-		`, goalID, waveNum, runGen, executionNum).Scan(&existingDecision)
-		if qErr == nil {
-			if existingDecision != "pending" {
-				deduped = true
-				return nil
-			}
-			var sRes sql.Result
-			var err error
-			if ownerPID > 0 {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = 'provisional_pass', reason = ''
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-					  AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
-				`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks)
-			} else {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = 'provisional_pass', reason = ''
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-				`, goalID, waveNum, runGen, executionNum)
-			}
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		} else if errors.Is(qErr, sql.ErrNoRows) {
-			sRes, err := conn.ExecContext(txCtx, `
-				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, created_at)
-				VALUES(?, ?, ?, ?, 'provisional_pass', '', ?, ?, ?)
-			`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, now)
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		} else {
-			return qErr
-		}
-
-		wRes, err := conn.ExecContext(txCtx, `
-			UPDATE waves
-			SET hook_verify_passed = 1,
-				termination_reason = 'NO_TOOL_CALL'
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-		`, goalID, waveNum, runGen, WaveActive)
-		if err != nil {
-			return err
-		}
-		if n, _ := wRes.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-
-		gRes, err := conn.ExecContext(txCtx, `
-			UPDATE goals
-			SET last_workspace_fp = ?,
-				last_verify_status = 'provisional_pass',
-				last_verify_exit_code = 0,
-				last_verify_summary = 'PROVISIONAL_PASS (awaiting outer verify)',
-				no_progress_streak = 0,
-				updated_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-		`, workspaceFP, now, goalID, StatusActive, runGen, waveNum)
-		if err != nil {
-			return err
-		}
-		if n, _ := gRes.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-
-		if _, err := conn.ExecContext(txCtx, `
-			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-			VALUES(?, ?, 'stop_verify_pass', 'Stop hook verification passed (provisional; awaiting outer supervisor verification)', '{}', ?)
-		`, goalID, waveNum, now); err != nil {
-			return err
-		}
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		return nil
-	})
-	return deduped, err
-}
-
-// CommitInSessionStopCompleteOwnedContext atomically commits wave completed + verify_passed=1 +
-// goal complete + completed_at inside ONE BEGIN IMMEDIATE transaction for an armed in-session
-// persistent goal (mode == "in_session"), enforcing opDeadline and stop_executions ownership.
-func (s *Store) CommitInSessionStopCompleteOwnedContext(ctx context.Context, goalID string, waveNum int, runGen int64, executionNum int, ownerPID int, ownerStartTicks string, workspaceFP string, opDeadline time.Time) (bool, error) {
-	if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-		return false, ErrStopDeadlineExceeded
-	}
-	var deduped bool
-	err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		now := nowUTC()
-		var goalStatus string
-		var goalGen int64
-		var curWave int
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen, current_wave FROM goals WHERE id = ?`, goalID).Scan(&goalStatus, &goalGen, &curWave); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if goalGen != runGen || goalStatus != StatusActive || curWave != waveNum {
-			return ErrStaleGeneration
-		}
-
-		var waveStatus string
-		var waveGen int64
-		if err := conn.QueryRowContext(txCtx, `SELECT status, run_gen FROM waves WHERE goal_id = ? AND wave_num = ?`, goalID, waveNum).Scan(&waveStatus, &waveGen); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if waveGen != runGen || waveStatus != WaveActive {
-			return ErrStaleGeneration
-		}
-
-		var existingDecision string
-		qErr := conn.QueryRowContext(txCtx, `
-			SELECT decision FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-		`, goalID, waveNum, runGen, executionNum).Scan(&existingDecision)
-		if qErr == nil {
-			if existingDecision != "pending" {
-				deduped = true
-				return nil
-			}
-			var sRes sql.Result
-			var err error
-			if ownerPID > 0 {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = 'complete', reason = ''
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-					  AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
-				`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks)
-			} else {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = 'complete', reason = ''
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-				`, goalID, waveNum, runGen, executionNum)
-			}
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		} else if errors.Is(qErr, sql.ErrNoRows) {
-			sRes, err := conn.ExecContext(txCtx, `
-				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, created_at)
-				VALUES(?, ?, ?, ?, 'complete', '', ?, ?, ?)
-			`, goalID, waveNum, runGen, executionNum, ownerPID, ownerStartTicks, now)
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		} else {
-			return qErr
-		}
-
-		wRes, err := conn.ExecContext(txCtx, `
-			UPDATE waves
-			SET status = ?,
-				handoff_reason = 'verified',
-				termination_reason = 'NO_TOOL_CALL',
-				hook_verify_passed = 1,
-				verify_passed = 1,
-				verify_pid = 0,
-				verify_pgid = 0,
-				verify_start_ticks = '',
-				ended_at = ?
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-		`, WaveCompleted, now, goalID, waveNum, runGen, WaveActive)
-		if err != nil {
-			return err
-		}
-		if n, _ := wRes.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-
-		gRes, err := conn.ExecContext(txCtx, `
-			UPDATE goals
-			SET status = ?,
-				last_workspace_fp = ?,
-				last_verify_status = 'pass',
-				last_verify_exit_code = 0,
-				last_verify_summary = 'PASS',
-				no_progress_streak = 0,
-				updated_at = ?,
-				completed_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-		`, StatusComplete, workspaceFP, now, now, goalID, StatusActive, runGen, waveNum)
-		if err != nil {
-			return err
-		}
-		if n, _ := gRes.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-
-		if _, err := conn.ExecContext(txCtx, `
-			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-			VALUES(?, ?, 'stop_verify_pass', 'In-session Stop hook verification passed and all deliverables present', '{}', ?)
-		`, goalID, waveNum, now); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(txCtx, `
-			INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-			VALUES(?, ?, 'goal_complete', 'In-session goal verified complete', '{}', ?)
-		`, goalID, waveNum, now); err != nil {
-			return err
-		}
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		return nil
-	})
-	return deduped, err
-}
-
-// ProcessStopFailure atomically deduplicates Stop executionNum (including 0), updates failure state &
-// no-progress streak, checks circuit breaker / wave rotation, and reserves a continuation slot in ONE BEGIN IMMEDIATE tx.
-func (s *Store) ProcessStopFailure(p StopFailParams) (*StopFailOutcome, error) {
-	return s.ProcessStopFailureContext(context.Background(), p, time.Time{})
-}
-
-// ProcessStopFailureContext atomically commits a Stop-hook failure decision honoring ctx cancellation/deadlines
-// and enforcing opDeadline BEFORE and INSIDE BEGIN IMMEDIATE so an owner can NEVER stall behind background
-// busy retries or commit past its recorded Stop deadline.
-func (s *Store) ProcessStopFailureContext(ctx context.Context, p StopFailParams, opDeadline time.Time) (*StopFailOutcome, error) {
-	if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-		return nil, ErrStopDeadlineExceeded
-	}
-	var out StopFailOutcome
-	err := s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		now := nowUTC()
-		var (
-			status         string
-			goalGen        int64
-			curWave        int
-			lastHash       string
-			streak         int
-			maxNoProgress  int
-			maxContPerWave int
-		)
-		if err := conn.QueryRowContext(txCtx, `
-			SELECT status, run_gen, current_wave, last_error_hash, no_progress_streak, max_no_progress, max_continuations_per_wave
-			FROM goals WHERE id = ?
-		`, p.GoalID).Scan(&status, &goalGen, &curWave, &lastHash, &streak, &maxNoProgress, &maxContPerWave); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if goalGen != p.RunGen || status != StatusActive || curWave != p.WaveNum {
-			out = StopFailOutcome{Decision: "noop"}
-			return ErrStaleGeneration
-		}
-
-		var waveStatus string
-		var waveGen int64
-		var curConts int
-		if err := conn.QueryRowContext(txCtx, `
-			SELECT status, run_gen, hook_continuations
-			FROM waves WHERE goal_id = ? AND wave_num = ?
-		`, p.GoalID, p.WaveNum).Scan(&waveStatus, &waveGen, &curConts); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrStaleGeneration
-			}
-			return err
-		}
-		if waveGen != p.RunGen || waveStatus != WaveActive {
-			out = StopFailOutcome{Decision: "noop"}
-			return ErrStaleGeneration
-		}
-
-		// Deduplicate repeated Stop hook invocations for the exact same (goal_id, wave_num, run_gen, execution_num),
-		// including execution_num == 0.
-		hadPending := false
-		var prevDecision, prevReason string
-		qErr := conn.QueryRowContext(txCtx, `
-			SELECT decision, reason FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-		`, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum).Scan(&prevDecision, &prevReason)
-		if qErr == nil {
-			if prevDecision != "pending" {
-				out = StopFailOutcome{
-					Deduplicated:    true,
-					Decision:        prevDecision,
-					Reason:          prevReason,
-					NewStreak:       streak,
-					ContinuationNum: curConts,
-				}
-				return nil
-			}
-			hadPending = true
-		} else if !errors.Is(qErr, sql.ErrNoRows) {
-			return qErr
-		}
-
-		newStreak := 1
-		if lastHash != "" && lastHash == p.ErrorHash {
-			newStreak = streak + 1
-		}
-
-		gRes, err := conn.ExecContext(txCtx, `
-			UPDATE goals
-			SET last_workspace_fp = ?,
-				last_error_hash = ?,
-				last_error_tail = ?,
-				last_verify_status = 'fail',
-				last_verify_exit_code = ?,
-				last_verify_summary = ?,
-				no_progress_streak = ?,
-				false_done_intercepts = false_done_intercepts + 1,
-				updated_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-		`, p.WorkspaceFP, p.ErrorHash, p.ErrorTail, p.ExitCode, p.Summary, newStreak, now, p.GoalID, StatusActive, p.RunGen, p.WaveNum)
-		if err != nil {
-			return err
-		}
-		if n, _ := gRes.RowsAffected(); n == 0 {
-			return ErrStaleGeneration
-		}
-
-		// Decision 1: Circuit breaker trips -> blocked.
-		if newStreak >= maxNoProgress {
-			bgRes, err := conn.ExecContext(txCtx, `
-				UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-			`, StatusBlocked, now, p.GoalID, StatusActive, p.RunGen, p.WaveNum)
-			if err != nil {
-				return err
-			}
-			if n, _ := bgRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-			var bwRes sql.Result
-			if p.InSession {
-				bwRes, err = conn.ExecContext(txCtx, `
-					UPDATE waves SET status = ?, handoff_reason = 'blocked', ended_at = ? WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-				`, WaveCompleted, now, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-			} else {
-				bwRes, err = conn.ExecContext(txCtx, `
-					UPDATE waves SET handoff_reason = 'blocked' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-				`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-			}
-			if err != nil {
-				return err
-			}
-			if n, _ := bwRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-			dataJSON, _ := json.Marshal(map[string]any{
-				"error_hash": p.ErrorHash,
-				"streak":     newStreak,
-				"cached":     p.Cached,
-			})
-			if _, err := conn.ExecContext(txCtx, `
-				INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-				VALUES(?, ?, 'stop_blocked', ?, ?, ?)
-			`, p.GoalID, p.WaveNum, fmt.Sprintf("Circuit breaker tripped: identical failure %d/%d", newStreak, maxNoProgress), string(dataJSON), now); err != nil {
-				return err
-			}
-			out = StopFailOutcome{
-				Decision:        "blocked",
-				NewStreak:       newStreak,
-				ContinuationNum: curConts,
-			}
-		} else if curConts >= maxContPerWave {
-			// Decision 2: Continuation cap reached -> pause in-session goal or hand off for outer wave rotation.
-			if p.InSession {
-				pgRes, err := conn.ExecContext(txCtx, `
-					UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-				`, StatusPaused, now, p.GoalID, StatusActive, p.RunGen, p.WaveNum)
-				if err != nil {
-					return err
-				}
-				if n, _ := pgRes.RowsAffected(); n == 0 {
-					return ErrStaleGeneration
-				}
-				pwRes, err := conn.ExecContext(txCtx, `
-					UPDATE waves SET status = ?, handoff_reason = 'max_continuations_reached', ended_at = ? WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-				`, WaveInterrupted, now, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-				if err != nil {
-					return err
-				}
-				if n, _ := pwRes.RowsAffected(); n == 0 {
-					return ErrStaleGeneration
-				}
-				dataJSON, _ := json.Marshal(map[string]any{
-					"continuations": curConts,
-					"streak":        newStreak,
-					"mode":          ModeInSession,
-				})
-				if _, err := conn.ExecContext(txCtx, `
-					INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-					VALUES(?, ?, 'stop_paused_max_continuations', ?, ?, ?)
-				`, p.GoalID, p.WaveNum, fmt.Sprintf("In-session goal paused after reaching %d/%d Stop continuations; disarm and review progress before re-arming", curConts, maxContPerWave), string(dataJSON), now); err != nil {
-					return err
-				}
-				out = StopFailOutcome{
-					Decision:        "paused",
-					NewStreak:       newStreak,
-					ContinuationNum: curConts,
-				}
-			} else {
-				rwRes, err := conn.ExecContext(txCtx, `
-					UPDATE waves SET handoff_reason = 'wave_rotation' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-				`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-				if err != nil {
-					return err
-				}
-				if n, _ := rwRes.RowsAffected(); n == 0 {
-					return ErrStaleGeneration
-				}
-				dataJSON, _ := json.Marshal(map[string]any{
-					"continuations": curConts,
-					"streak":        newStreak,
-				})
-				if _, err := conn.ExecContext(txCtx, `
-					INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-					VALUES(?, ?, 'stop_wave_rotation', ?, ?, ?)
-				`, p.GoalID, p.WaveNum, fmt.Sprintf("Wave %d reached %d/%d hook continuations; requesting outer wave rotation", p.WaveNum, curConts, maxContPerWave), string(dataJSON), now); err != nil {
-					return err
-				}
-				out = StopFailOutcome{
-					Decision:        "wave_rotation",
-					NewStreak:       newStreak,
-					ContinuationNum: curConts,
-				}
-			}
-		} else {
-			// Decision 3: Atomically reserve continuation slot inside the same BEGIN IMMEDIATE tx.
-			res, err := conn.ExecContext(txCtx, `
-				UPDATE waves
-				SET hook_continuations = hook_continuations + 1
-				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ? AND hook_continuations < ?
-			`, p.GoalID, p.WaveNum, p.RunGen, WaveActive, maxContPerWave)
-			if err != nil {
-				return err
-			}
-			n, _ := res.RowsAffected()
-			if n == 0 {
-				if p.InSession {
-					pgRes, err := conn.ExecContext(txCtx, `
-						UPDATE goals SET status = ?, updated_at = ? WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
-					`, StatusPaused, now, p.GoalID, StatusActive, p.RunGen, p.WaveNum)
-					if err != nil {
-						return err
-					}
-					if gn, _ := pgRes.RowsAffected(); gn == 0 {
-						return ErrStaleGeneration
-					}
-					fwRes, err := conn.ExecContext(txCtx, `
-						UPDATE waves SET status = ?, handoff_reason = 'max_continuations_reached', ended_at = ? WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-					`, WaveInterrupted, now, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-					if err != nil {
-						return err
-					}
-					if fn, _ := fwRes.RowsAffected(); fn == 0 {
-						return ErrStaleGeneration
-					}
-					out = StopFailOutcome{
-						Decision:        "paused",
-						NewStreak:       newStreak,
-						ContinuationNum: curConts,
-					}
-				} else {
-					fwRes, err := conn.ExecContext(txCtx, `
-						UPDATE waves SET handoff_reason = 'wave_rotation' WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND status = ?
-					`, p.GoalID, p.WaveNum, p.RunGen, WaveActive)
-					if err != nil {
-						return err
-					}
-					if fn, _ := fwRes.RowsAffected(); fn == 0 {
-						return ErrStaleGeneration
-					}
-					out = StopFailOutcome{
-						Decision:        "wave_rotation",
-						NewStreak:       newStreak,
-						ContinuationNum: curConts,
-					}
-				}
-			} else {
-				nextCont := curConts + 1
-				reason := ""
-				if p.BuildReason != nil {
-					reason = p.BuildReason(newStreak, nextCont)
-				}
-				dataJSON, _ := json.Marshal(map[string]any{
-					"error_hash":    p.ErrorHash,
-					"streak":        newStreak,
-					"continuations": nextCont,
-					"cached":        p.Cached,
-				})
-				if _, err := conn.ExecContext(txCtx, `
-					INSERT INTO events(goal_id, wave_num, event_type, message, data_json, created_at)
-					VALUES(?, ?, 'stop_continue', ?, ?, ?)
-				`, p.GoalID, p.WaveNum, fmt.Sprintf("Intercepted premature stop (continuation %d/%d, streak %d/%d)", nextCont, maxContPerWave, newStreak, maxNoProgress), string(dataJSON), now); err != nil {
-					return err
-				}
-				out = StopFailOutcome{
-					Decision:        "continue",
-					Reason:          reason,
-					NewStreak:       newStreak,
-					ContinuationNum: nextCont,
-				}
-			}
-		}
-
-		if hadPending {
-			var sRes sql.Result
-			var err error
-			if p.OwnerPID > 0 {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = ?, reason = ?
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-					  AND (owner_pid = 0 OR (owner_pid = ? AND owner_start_ticks = ?))
-				`, out.Decision, out.Reason, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum, p.OwnerPID, p.OwnerStartTicks)
-			} else {
-				sRes, err = conn.ExecContext(txCtx, `
-					UPDATE stop_executions
-					SET decision = ?, reason = ?
-					WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-					  AND decision = 'pending' AND verify_pgid = 0
-				`, out.Decision, out.Reason, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum)
-			}
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		} else {
-			sRes, err := conn.ExecContext(txCtx, `
-				INSERT INTO stop_executions(goal_id, wave_num, run_gen, execution_num, decision, reason, owner_pid, owner_start_ticks, created_at)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, p.GoalID, p.WaveNum, p.RunGen, p.ExecutionNum, out.Decision, out.Reason, p.OwnerPID, p.OwnerStartTicks, now)
-			if err != nil {
-				return err
-			}
-			if n, _ := sRes.RowsAffected(); n == 0 {
-				return ErrStaleGeneration
-			}
-		}
-		if !opDeadline.IsZero() && !time.Now().Before(opDeadline) {
-			return ErrStopDeadlineExceeded
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
 }
 
 // CancelGoalFromHook atomically transitions an active goal to canceled when Stop receives USER_CANCELED,
@@ -4001,14 +3248,17 @@ func (s *Store) CancelGoalFromHook(goalID string, waveNum int, runGen int64, err
 
 		res, err := conn.ExecContext(ctx, `
 			UPDATE goals
-			SET status = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
+			SET status = ?, updated_at = ?, settlement_epoch=settlement_epoch+1
+			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ? AND execution_mode='supervised' AND armed_binding_id=''
 		`, StatusCanceled, now, goalID, StatusActive, runGen, waveNum)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrStaleGeneration
+		}
+		if err := revokePending(ctx, conn, goalID, runGen, waveNum); err != nil {
+			return err
 		}
 
 		wRes, err := conn.ExecContext(ctx, `
@@ -4063,14 +3313,17 @@ func (s *Store) CancelInSessionGoalFromHook(goalID string, waveNum int, runGen i
 
 		res, err := conn.ExecContext(ctx, `
 			UPDATE goals
-			SET status = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ?
+			SET status = ?, updated_at = ?, settlement_epoch=settlement_epoch+1
+			WHERE id = ? AND status = ? AND run_gen = ? AND current_wave = ? AND execution_mode='in_session' AND armed_binding_id!=''
 		`, StatusCanceled, now, goalID, StatusActive, runGen, waveNum)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrStaleGeneration
+		}
+		if err := revokePending(ctx, conn, goalID, runGen, waveNum); err != nil {
+			return err
 		}
 
 		wRes, err := conn.ExecContext(ctx, `
@@ -4111,6 +3364,16 @@ func (s *Store) CancelGoalFromSupervisor(goalID string, waveNum int, runGen int6
 	now := nowUTC()
 	var transitioned bool
 	err := s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
+		var status string
+		if err := conn.QueryRowContext(ctx, `SELECT status FROM goals WHERE id=? AND run_gen=? AND execution_mode='supervised' AND armed_binding_id=''`, goalID, runGen).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStaleGeneration
+			}
+			return err
+		}
+		if status == StatusComplete {
+			return nil
+		}
 		if waveNum > 0 {
 			if _, err := conn.ExecContext(ctx, `
 				UPDATE waves
@@ -4119,9 +3382,6 @@ func (s *Store) CancelGoalFromSupervisor(goalID string, waveNum int, runGen int6
 					termination_reason = 'USER_CANCELED',
 					error = CASE WHEN ? != '' THEN ? ELSE error END,
 					verify_passed = 0,
-					verify_pid = 0,
-					verify_pgid = 0,
-					verify_start_ticks = '',
 					duration_seconds = CASE WHEN ? > duration_seconds THEN ? ELSE duration_seconds END,
 					ended_at = ?
 				WHERE goal_id = ? AND wave_num = ? AND run_gen = ?
@@ -4131,14 +3391,19 @@ func (s *Store) CancelGoalFromSupervisor(goalID string, waveNum int, runGen int6
 		}
 		res, err := conn.ExecContext(ctx, `
 			UPDATE goals
-			SET status = ?, updated_at = ?
-			WHERE id = ? AND run_gen = ? AND status NOT IN (?, ?)
+			SET status = ?, updated_at = ?,settlement_epoch=settlement_epoch+1
+			WHERE id = ? AND run_gen = ? AND status NOT IN (?, ?) AND execution_mode='supervised' AND armed_binding_id=''
 		`, StatusCanceled, now, goalID, runGen, StatusComplete, StatusCanceled)
 		if err != nil {
 			return err
 		}
+		// A hook may already have canceled this generation. Finish the wave
+		// but do not emit a second goal_canceled event.
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
+		}
+		if err := revokePending(ctx, conn, goalID, runGen, waveNum); err != nil {
+			return err
 		}
 		transitioned = true
 		dataJSON, _ := json.Marshal(map[string]any{
@@ -4252,63 +3517,26 @@ func (s *Store) RecordToolMask(goalID string, waveNum int, runGen int64, bytesSa
 // RecordOuterVerifyFail records a failing outer verification on an active goal fenced by runGen,
 // ensuring completed_at remains cleared and wave verify_passed remains 0.
 func (s *Store) RecordOuterVerifyFail(goalID string, waveNum int, runGen int64, workspaceFP, errorHash, errorTail, summary string, exitCode int, updateStreak bool) (int, error) {
-	now := nowUTC()
-	var newStreak int
-	err := s.withWriteTx(func(ctx context.Context, conn *sql.Conn) error {
-		var status string
-		var curGen int64
-		var lastHash string
-		var streak int
-		if err := conn.QueryRowContext(ctx, `SELECT status, run_gen, last_error_hash, no_progress_streak FROM goals WHERE id = ?`, goalID).Scan(&status, &curGen, &lastHash, &streak); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-		if curGen != runGen {
-			return ErrStaleGeneration
-		}
-		if status != StatusActive {
-			return fmt.Errorf("%w: goal %s is %q", ErrGoalNotActive, goalID, status)
-		}
-
-		newStreak = streak
-		if updateStreak {
-			if lastHash != "" && lastHash == errorHash {
-				newStreak = streak + 1
-			} else {
-				newStreak = 1
-			}
-		}
-
-		res, err := conn.ExecContext(ctx, `
-			UPDATE goals
-			SET last_workspace_fp = ?,
-				last_error_hash = ?,
-				last_error_tail = ?,
-				last_verify_status = 'fail',
-				last_verify_exit_code = ?,
-				last_verify_summary = ?,
-				no_progress_streak = ?,
-				completed_at = '',
-				updated_at = ?
-			WHERE id = ? AND status = ? AND run_gen = ?
-		`, workspaceFP, errorHash, errorTail, exitCode, summary, newStreak, now, goalID, StatusActive, runGen)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrGoalNotActive
-		}
-		return nil
-	})
-	return newStreak, err
+	ctx := context.Background()
+	ref, err := s.legacyOuterRef(ctx, goalID, waveNum, runGen)
+	if err != nil {
+		return 0, err
+	}
+	return s.recordOuterFailure(ctx, ref, StopFailParams{WorkspaceFP: workspaceFP, ErrorHash: errorHash, ErrorTail: errorTail, Summary: summary, ExitCode: exitCode}, updateStreak)
 }
 
 // TransitionGoalStatusIf conditionally transitions a goal's status when matching runGen and allowedFrom.
 func (s *Store) TransitionGoalStatusIf(goalID string, runGen int64, allowedFrom []string, toStatus string) (bool, error) {
 	if len(allowedFrom) == 0 {
 		return false, nil
+	}
+	if toStatus == StatusStarting {
+		return false, ErrAdmissionLost
+	}
+	for _, from := range allowedFrom {
+		if from == StatusStarting {
+			return false, ErrAdmissionLost
+		}
 	}
 	now := nowUTC()
 	var transitioned bool
@@ -4466,8 +3694,7 @@ func (s *Store) AddWallSecondsContext(ctx context.Context, goalID string, delta 
 	}
 	now := nowUTC()
 	return s.withWriteTxCtx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		_, err := conn.ExecContext(txCtx, `UPDATE goals SET wall_seconds = wall_seconds + ?, updated_at = ? WHERE id = ?`, delta, now, goalID)
-		return err
+		return exactUpdate(txCtx, conn, `UPDATE goals SET wall_seconds = wall_seconds + ?, updated_at = ? WHERE id = ? AND active_lease_started_at=''`, delta, now, goalID)
 	})
 }
 
@@ -4492,9 +3719,9 @@ func loadProcessSnapshotTx(ctx context.Context, conn *sql.Conn, goalID string) (
 	var cpid, cpgid, vpid, vpgid int
 	var cticks, vticks string
 	err := conn.QueryRowContext(ctx, `
-		SELECT wave_num, run_gen, child_pid, child_pgid, child_start_ticks, verify_pid, verify_pgid, verify_start_ticks
+		SELECT wave_num, run_gen, child_pid, child_pgid, child_start_ticks, verify_pid, verify_pgid, verify_start_ticks, verify_job_name
 		FROM waves WHERE goal_id = ? AND status = ? ORDER BY wave_num DESC LIMIT 1
-	`, goalID, WaveActive).Scan(&activeWaveNum, &activeRunGen, &cpid, &cpgid, &cticks, &vpid, &vpgid, &vticks)
+	`, goalID, WaveActive).Scan(&activeWaveNum, &activeRunGen, &cpid, &cpgid, &cticks, &vpid, &vpgid, &vticks, &snap.JobName)
 	if err == nil {
 		snap.ChildPID = cpid
 		snap.ChildPGID = cpgid
@@ -4504,16 +3731,16 @@ func loadProcessSnapshotTx(ctx context.Context, conn *sql.Conn, goalID string) (
 		snap.VerifyStartTicks = vticks
 
 		svRows, svErr := conn.QueryContext(ctx, `
-			SELECT verify_pid, verify_pgid, verify_start_ticks
+			SELECT verify_pid, verify_pgid, verify_start_ticks, verify_job_name
 			FROM stop_executions
-			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND verify_pgid > 1
+			WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND (verify_pgid > 1 OR verify_job_name!='')
 		`, goalID, activeWaveNum, activeRunGen)
 		if svErr != nil {
 			return snap, svErr
 		}
 		for svRows.Next() {
 			var sv ProcessIdentity
-			if err := svRows.Scan(&sv.PID, &sv.PGID, &sv.StartTicks); err != nil {
+			if err := svRows.Scan(&sv.PID, &sv.PGID, &sv.StartTicks, &sv.JobName); err != nil {
 				_ = svRows.Close()
 				return snap, err
 			}
@@ -4524,6 +3751,9 @@ func loadProcessSnapshotTx(ctx context.Context, conn *sql.Conn, goalID string) (
 			return snap, err
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
+		return snap, err
+	}
+	if err := revokePending(ctx, conn, goalID, activeRunGen, activeWaveNum); err != nil {
 		return snap, err
 	}
 	return snap, nil
@@ -4551,7 +3781,7 @@ func (s *Store) PauseGoalWithProcesses(goalID string) (*Goal, ProcessSnapshot, e
 
 		res, err := conn.ExecContext(ctx, `
 			UPDATE goals
-			SET status = ?, updated_at = ?
+			SET status = ?, updated_at = ?, settlement_epoch=settlement_epoch+1
 			WHERE id = ? AND status IN (?, ?)
 		`, StatusPaused, now, goalID, StatusActive, StatusUsageLimited)
 		if err != nil {
@@ -4601,7 +3831,7 @@ func (s *Store) CancelGoalWithProcesses(goalID string) (*Goal, ProcessSnapshot, 
 
 		res, err := conn.ExecContext(ctx, `
 			UPDATE goals
-			SET status = ?, updated_at = ?
+			SET status = ?, updated_at = ?, settlement_epoch=settlement_epoch+1
 			WHERE id = ? AND status NOT IN (?, ?)
 		`, StatusCanceled, now, goalID, StatusComplete, StatusCanceled)
 		if err != nil {
@@ -4636,34 +3866,21 @@ func (s *Store) CancelGoal(goalID string) (*Goal, error) {
 	return g, err
 }
 
-type stopVerifierEntry struct {
-	waveNum         int
-	runGen          int64
-	executionNum    int
-	ownerPID        int
-	ownerStartTicks string
-	verifyPID       int
-	verifyPGID      int
-	verifyTicks     string
-}
-
-func (s *Store) listStopVerifiersForWave(goalID string, waveNum int, runGen int64) ([]stopVerifierEntry, error) {
-	rows, err := s.db.Query(`
-		SELECT execution_num, owner_pid, owner_start_ticks, verify_pid, verify_pgid, verify_start_ticks
+func (s *Store) listStopVerifiersForWave(ctx context.Context, goalID string, waveNum int, runGen int64) ([]StopExecutionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+stopColumns+`
 		FROM stop_executions
-		WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND verify_pgid > 1
+		WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND (verify_pgid > 1 OR verify_job_name!='')
 		ORDER BY execution_num ASC
 	`, goalID, waveNum, runGen)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []stopVerifierEntry
+	var out []StopExecutionRecord
 	for rows.Next() {
-		var e stopVerifierEntry
-		e.waveNum = waveNum
-		e.runGen = runGen
-		if err := rows.Scan(&e.executionNum, &e.ownerPID, &e.ownerStartTicks, &e.verifyPID, &e.verifyPGID, &e.verifyTicks); err != nil {
+		e, err := scanStop(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -4675,19 +3892,16 @@ func (s *Store) listStopVerifiersForWave(goalID string, waveNum int, runGen int6
 // on (goalID, waveNum, runGen) whose owning Stop hook process is confirmed dead (e.g., after a wave
 // timeout killed agy + its Stop hook while the hook's Setpgid verify_cmd survived).
 func (s *Store) CleanupDeadStopVerifiers(ctx context.Context, goalID string, waveNum int, runGen int64) error {
-	entries, err := s.listStopVerifiersForWave(goalID, waveNum, runGen)
+	entries, err := s.listStopVerifiersForWave(ctx, goalID, waveNum, runGen)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if !IsProcessConfirmedDead(e.ownerPID, e.ownerStartTicks) {
+		if !IsProcessConfirmedDead(e.OwnerPID, e.OwnerStartTicks) {
 			continue
 		}
-		if _, termErr := TerminateProcessGroup(e.verifyPID, e.verifyPGID, e.verifyTicks, 800*time.Millisecond); termErr != nil {
-			return fmt.Errorf("cannot confirm termination of orphaned stop execution %d verify group %d: %w", e.executionNum, e.verifyPGID, termErr)
-		}
-		if clearErr := s.ClearStopExecutionVerifyProcessContext(ctx, goalID, waveNum, runGen, e.executionNum, e.ownerPID, e.ownerStartTicks, e.verifyPID, e.verifyPGID, e.verifyTicks); clearErr != nil && !errors.Is(clearErr, ErrStaleGeneration) {
-			return fmt.Errorf("clear orphaned stop execution %d verify process: %w", e.executionNum, clearErr)
+		if err := s.TerminateVerifiers(ctx, []ProcessSnapshot{e.snapshot()}); err != nil {
+			return fmt.Errorf("clean orphaned stop execution %d: %w", e.ExecutionNum, err)
 		}
 	}
 	return nil
@@ -4704,7 +3918,6 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 		return 0, err
 	}
 	killedPGIDs := make(map[int]bool)
-	var cleanedStopVerifiers []stopVerifierEntry
 	for _, w := range waves {
 		if w.Status != WaveActive {
 			continue
@@ -4726,28 +3939,19 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 				killedPGIDs[w.WaveNum] = true
 			}
 		}
-		if w.VerifyPGID > 1 {
-			signaled, termErr := TerminateProcessGroup(w.VerifyPID, w.VerifyPGID, w.VerifyStartTicks, 800*time.Millisecond)
-			if termErr != nil {
-				return 0, fmt.Errorf("cannot confirm termination of orphaned wave %d verify group %d: %w", w.WaveNum, w.VerifyPGID, termErr)
-			}
-			if signaled {
-				killedPGIDs[w.WaveNum] = true
-			}
+		ctx := context.Background()
+		entries, err := s.listStopVerifiersForWave(ctx, goalID, w.WaveNum, w.RunGen)
+		if err != nil {
+			return 0, err
 		}
-		svEntries, svErr := s.listStopVerifiersForWave(goalID, w.WaveNum, w.RunGen)
-		if svErr != nil {
-			return 0, svErr
+		if w.VerifyPGID > 1 || w.VerifyJobName != "" {
+			entries = append(entries, StopExecutionRecord{GoalID: goalID, WaveNum: w.WaveNum, RunGen: w.RunGen, VerifyPID: w.VerifyPID, VerifyPGID: w.VerifyPGID, VerifyStartTicks: w.VerifyStartTicks, VerifyJobName: w.VerifyJobName})
 		}
-		for _, sv := range svEntries {
-			signaled, termErr := TerminateProcessGroup(sv.verifyPID, sv.verifyPGID, sv.verifyTicks, 800*time.Millisecond)
-			if termErr != nil {
-				return 0, fmt.Errorf("cannot confirm termination of orphaned wave %d stop exec %d verify group %d: %w", w.WaveNum, sv.executionNum, sv.verifyPGID, termErr)
+		for _, sv := range entries {
+			if err := s.TerminateVerifiers(ctx, []ProcessSnapshot{sv.snapshot()}); err != nil {
+				return 0, fmt.Errorf("cannot confirm termination of orphaned wave %d verifier: %w", w.WaveNum, err)
 			}
-			if signaled {
-				killedPGIDs[w.WaveNum] = true
-			}
-			cleanedStopVerifiers = append(cleanedStopVerifiers, sv)
+			killedPGIDs[w.WaveNum] = true
 		}
 	}
 
@@ -4778,23 +3982,10 @@ func (s *Store) RecoverOrphanedWaves(goalID string) (int, error) {
 			UPDATE waves
 			SET status = ?,
 				handoff_reason = 'interrupted',
-				verify_pid = 0,
-				verify_pgid = 0,
-				verify_start_ticks = '',
 				ended_at = ?
 			WHERE goal_id = ? AND status = ?
 		`, WaveInterrupted, now, goalID, WaveActive); err != nil {
 			return err
-		}
-		for _, sv := range cleanedStopVerifiers {
-			if _, err := conn.ExecContext(ctx, `
-				UPDATE stop_executions
-				SET verify_pid = 0, verify_pgid = 0, verify_start_ticks = ''
-				WHERE goal_id = ? AND wave_num = ? AND run_gen = ? AND execution_num = ?
-				  AND verify_pid = ? AND verify_pgid = ? AND verify_start_ticks = ?
-			`, goalID, sv.waveNum, sv.runGen, sv.executionNum, sv.verifyPID, sv.verifyPGID, sv.verifyTicks); err != nil {
-				return err
-			}
 		}
 		for _, wn := range orphaned {
 			msg := "Recovered orphaned active wave after crash/SIGKILL"
@@ -4828,10 +4019,19 @@ func (s *Store) PrepareResume(goalID string, opts ResumeOverrides) (*Goal, int, 
 	if s.dbPath != "" && s.dbPath != ":memory:" && !strings.HasPrefix(s.dbPath, "file::memory:") && PathWithinDir(s.dbPath, g.Cwd) {
 		return nil, 0, fmt.Errorf("%w: ledger path %q must be outside goal workspace %q", ErrInvalidPath, s.dbPath, g.Cwd)
 	}
+	if g.ExecutionMode != ModeSupervised || g.ArmedBindingID != "" {
+		return nil, 0, ErrModeMismatch
+	}
+	if g.ActiveLeaseStartedAt != "" {
+		return nil, 0, ErrInvalidWallLease
+	}
+	if g.Status == StatusStarting || g.AdmissionIntentID != "" {
+		return nil, 0, ErrAdmissionLost
+	}
 	if g.Status == StatusComplete || g.Status == StatusCanceled {
 		return nil, 0, fmt.Errorf("cannot resume goal %s in terminal status %q", goalID, g.Status)
 	}
-	if strings.TrimSpace(g.VerifyCmd) == "" && len(g.Deliverables) == 0 {
+	if len(g.GatePlan().VerifyCmds) == 0 && len(g.Deliverables) == 0 {
 		return nil, 0, fmt.Errorf("cannot resume goal %s: no verification gate configured (verify_cmd and deliverables are empty)", goalID)
 	}
 	if err := verify.ValidateDeliverables(g.Deliverables); err != nil {
@@ -4890,6 +4090,7 @@ func (s *Store) PrepareResume(goalID string, opts ResumeOverrides) (*Goal, int, 
 			UPDATE goals
 			SET status = ?,
 				no_progress_streak = 0,
+				unknown_progress_streak = 0,
 				last_error_hash = '',
 				quota_waits = 0,
 				completed_at = '',

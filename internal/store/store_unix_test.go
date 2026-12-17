@@ -16,6 +16,40 @@ import (
 	"time"
 )
 
+func TestTerminateVerifyProcessFencesRecycledIdentityAndConfirmsExit(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer cmd.Process.Kill()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ticks := ProcessStartTicks(pid)
+	if ticks == "" {
+		t.Fatal("cannot identify verifier")
+	}
+	snap := ProcessSnapshot{VerifyPID: pid, VerifyPGID: pid, VerifyStartTicks: ticks + "0"}
+	if err := TerminateVerifyProcess(ctx, snap); !errors.Is(err, ErrUnresolvedProcessOwnership) || !ProcessGroupAlive(pid) {
+		t.Fatalf("signaled recycled identity: %v", err)
+	}
+	snap.VerifyStartTicks = ticks
+	if err := TerminateVerifyProcess(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("verifier did not exit")
+	}
+	if ProcessGroupAlive(pid) {
+		t.Fatal("surviving verifier group")
+	}
+}
+
 func TestP1CustomDBDoesNotChmodExistingParentAndRejectsSymlink(t *testing.T) {
 	// P1 #7: Existing parent dir of custom --db must NOT be chmodded.
 	customParent := filepath.Join(t.TempDir(), "custom-parent")
@@ -847,14 +881,17 @@ func TestR4Group3And5PerExecutionVerifySlotIsolationAndReclaim(t *testing.T) {
 		t.Fatalf("expected ErrStaleGeneration when clearing exec 2 with wrong verify identity, got %v", err)
 	}
 
-	// Owner A dies; a new caller reclaims exec=1.
-	// Reclaiming A MUST terminate ONLY VA and MUST NOT kill or clear live VB (exec=2) or VO (outer wave)!
+	// Owner A dies after supersession. Its epoch cannot be reclaimed. The
+	// orphan sweep must still terminate ONLY VA, leaving VB and VO intact.
 	_ = ownerACmd.Process.Kill()
 	_ = ownerACmd.Wait()
 
 	reclaimResv, err := s.ReserveStopExecution(context.Background(), g.ID, w.WaveNum, gen, 1, os.Getpid(), ProcessStartTicks(os.Getpid()), dl)
-	if err != nil || !reclaimResv.Reserved {
-		t.Fatalf("reclaim A failed: resv=%+v err=%v", reclaimResv, err)
+	if !errors.Is(err, ErrStaleGeneration) || reclaimResv.Reserved {
+		t.Fatalf("revoked A was reclaimable: resv=%+v err=%v", reclaimResv, err)
+	}
+	if err := s.CleanupDeadStopVerifiers(context.Background(), g.ID, w.WaveNum, gen); err != nil {
+		t.Fatalf("clean up revoked A: %v", err)
 	}
 	if ProcessGroupAlive(vaPID) {
 		t.Fatalf("expected dead owner A's orphaned verifier VA (%d) to be terminated on reclaim", vaPID)

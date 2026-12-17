@@ -3,14 +3,52 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
+	"agy-persist/internal/verify"
 	"golang.org/x/sys/windows"
 )
+
+func TestTerminateVerifyProcessNamedWindowsJob(t *testing.T) {
+	if os.Getenv("AGY_TEST_JOB_CHILD") == "1" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+	job, err := verify.NewProcessJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer job.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTerminateVerifyProcessNamedWindowsJob$")
+	cmd.Env = append(os.Environ(), "AGY_TEST_JOB_CHILD=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	if err := job.AssignPID(cmd.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+	snap := ProcessSnapshot{VerifyPID: cmd.Process.Pid, JobName: job.JobName()}
+	if err := TerminateVerifyProcess(context.Background(), snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("job child was not terminated")
+	}
+	if err := job.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := TerminateVerifyProcess(context.Background(), snap); err != nil {
+		t.Fatalf("closed Job should be gone: %v", err)
+	}
+}
 
 func grantExtraSIDForTest(t *testing.T, target string, extraSID *windows.SID, mask windows.ACCESS_MASK, isDir bool) {
 	t.Helper()

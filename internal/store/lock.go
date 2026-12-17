@@ -1,14 +1,14 @@
 package store
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ErrWorkspaceLocked indicates another active supervisor already holds the exclusive workspace lock.
@@ -16,9 +16,10 @@ var ErrWorkspaceLocked = errors.New("workspace is locked by another active agy-p
 
 // WorkspaceLock holds an OS-level exclusive lock for a normalized workspace path.
 type WorkspaceLock struct {
-	file *os.File
-	path string
-	cwd  string
+	file     *os.File
+	identity *os.File // Optional v0.2 device/inode alias lock, acquired second.
+	path     string
+	cwd      string
 }
 
 // NormalizeWorkspacePath resolves symlinks and canonical filesystem case (including via deepest
@@ -141,14 +142,99 @@ func workspaceLockKey(normCwd string) string {
 // state locks directory (<stateDir>/locks/<sha256(normCwd)>.lock), never inside cwd and never
 // falling back to a relative path.
 func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
-	normCwd, err := NormalizeWorkspacePath(cwd)
-	if err != nil {
-		return nil, err
-	}
-
 	lockDir, stateDir, err := resolveLockDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve locks dir: %w", err)
+	}
+	return acquireWorkspaceLock(nil, stateDir, lockDir, cwd)
+}
+
+// Lock order: workspace, conversation, verifier gate, SQLite. nil ctx is
+// reserved for the legacy single-try AcquireWorkspaceLock adapter.
+func pollFileLock(ctx context.Context, try func() (*os.File, error)) (*os.File, error) {
+	if ctx == nil {
+		return try()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f, err := try()
+		if err == nil && ctx.Err() != nil {
+			_ = f.Close()
+			return nil, ctx.Err()
+		}
+		if !errors.Is(err, ErrWorkspaceLocked) {
+			return f, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+func validateStatePath(stateDir string) error {
+	if !filepath.IsAbs(stateDir) || hasDotDotSegment(stateDir) || strings.TrimSpace(stateDir) != stateDir {
+		return fmt.Errorf("%w: state directory must be a clean absolute path", ErrInvalidPath)
+	}
+	return nil
+}
+
+func privateSubdir(stateDir, name string) (string, error) {
+	if err := validateStatePath(stateDir); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(stateDir, name)
+	for _, p := range []string{stateDir, dir} {
+		if err := CreateMissingDirs0700(p); err != nil {
+			return "", err
+		}
+		if err := ValidatePrivateDir(p, true); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+func AcquireWorkspaceLockContext(ctx context.Context, stateDir, cwd string) (*WorkspaceLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateStatePath(stateDir); err != nil {
+		return nil, err
+	}
+	return acquireWorkspaceLock(ctx, stateDir, filepath.Join(stateDir, "locks"), cwd)
+}
+
+// AcquireVerifyGateLockContext serializes final release against revoke+kill.
+func AcquireVerifyGateLockContext(ctx context.Context, stateDir, goalID string) (*WorkspaceLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if goalID == "" {
+		return nil, ErrInvalidPath
+	}
+	dir, err := privateSubdir(stateDir, "locks")
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "gate-"+armedHashHex(goalID)+".lock")
+	f, err := pollFileLock(ctx, func() (*os.File, error) { return openAndLockArmedFile(path) })
+	if err != nil {
+		return nil, err
+	}
+	return &WorkspaceLock{file: f, path: path}, nil
+}
+
+func acquireWorkspaceLock(ctx context.Context, stateDir, lockDir, cwd string) (*WorkspaceLock, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return nil, ErrInvalidPath
+	}
+	normCwd, err := NormalizeWorkspacePath(cwd)
+	if err != nil {
+		return nil, err
 	}
 	if !filepath.IsAbs(lockDir) {
 		return nil, fmt.Errorf("%w: locks directory must be absolute (%q)", ErrInvalidPath, lockDir)
@@ -172,13 +258,21 @@ func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 		return nil, fmt.Errorf("validate locks dir: %w", err)
 	}
 
-	hashInput := workspaceLockKey(normCwd)
-	sum := sha256.Sum256([]byte(hashInput))
-	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
-
-	f, err := openAndLockWorkspaceFile(lockPath, normCwd)
+	// Keep the path lock stable even if the final directory is created after
+	// acquisition. Keep compatibility with existing v0.2 identity locks too.
+	lockPath := filepath.Join(lockDir, armedHashHex(normCwd)+".lock")
+	f, err := pollFileLock(ctx, func() (*os.File, error) { return openAndLockWorkspaceFile(lockPath, normCwd) })
 	if err != nil {
 		return nil, err
+	}
+	var identity *os.File
+	if key := workspaceLockKey(normCwd); key != normCwd {
+		aliasPath := filepath.Join(lockDir, armedHashHex(key)+".lock")
+		identity, err = pollFileLock(ctx, func() (*os.File, error) { return openAndLockWorkspaceFile(aliasPath, normCwd) })
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 
 	// Best-effort diagnostic metadata inside the held lock file.
@@ -187,9 +281,10 @@ func AcquireWorkspaceLock(cwd string) (*WorkspaceLock, error) {
 	_, _ = fmt.Fprintf(f, "pid=%d\ncwd=%s\n", os.Getpid(), normCwd)
 
 	return &WorkspaceLock{
-		file: f,
-		path: lockPath,
-		cwd:  normCwd,
+		file:     f,
+		identity: identity,
+		path:     lockPath,
+		cwd:      normCwd,
 	}, nil
 }
 
@@ -208,10 +303,10 @@ func (l *WorkspaceLock) Release() error {
 	}
 	f := l.file
 	l.file = nil
-	unlockErr := unlockWorkspaceFile(f)
-	closeErr := f.Close()
-	if unlockErr != nil {
-		return unlockErr
+	var err error
+	if l.identity != nil {
+		err = errors.Join(unlockWorkspaceFile(l.identity), l.identity.Close())
+		l.identity = nil
 	}
-	return closeErr
+	return errors.Join(err, unlockWorkspaceFile(f), f.Close())
 }

@@ -75,7 +75,7 @@ func openAndLockArmedFile(lockPath string) (*os.File, error) {
 	}
 
 	for {
-		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		flockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if flockErr == nil {
 			return f, nil
 		}
@@ -83,6 +83,9 @@ func openAndLockArmedFile(lockPath string) (*os.File, error) {
 			continue
 		}
 		_ = f.Close()
+		if errors.Is(flockErr, syscall.EWOULDBLOCK) || errors.Is(flockErr, syscall.EAGAIN) {
+			return nil, ErrWorkspaceLocked
+		}
 		return nil, fmt.Errorf("flock armed lock %s: %w", lockPath, flockErr)
 	}
 }

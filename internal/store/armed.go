@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,13 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"time"
 )
 
 const (
-	// ModeInSession identifies an in-session persistent goal bound to a live Antigravity chat.
-	ModeInSession = "in_session"
-
 	armedDirName     = "armed"
 	maxArmedFileSize = 64 * 1024
 	maxConvIDLength  = 128
@@ -36,6 +34,8 @@ type ArmedSession struct {
 	Cwd            string `json:"cwd"`
 	Mode           string `json:"mode"`
 	ArmedAt        string `json:"armed_at"`
+	BindingID      string `json:"binding_id"`
+	ArmedAtUnixNS  int64  `json:"armed_at_unix_ns"`
 }
 
 // ValidateConversationID validates a conversationId for safe armed-registry use:
@@ -79,45 +79,35 @@ func armedLockFilename(conversationID string) string {
 	return armedHashHex(conversationID) + ".lock"
 }
 
-var (
-	armedProcMuMapMu sync.Mutex
-	armedProcMuMap   = make(map[string]*sync.Mutex)
-)
-
-func getArmedProcMutex(lockPath string) *sync.Mutex {
-	armedProcMuMapMu.Lock()
-	defer armedProcMuMapMu.Unlock()
-	mu, ok := armedProcMuMap[lockPath]
-	if !ok {
-		mu = &sync.Mutex{}
-		armedProcMuMap[lockPath] = mu
-	}
-	return mu
-}
-
 // ArmedLock holds an exclusive cross-process (and intra-process) lock for a single
 // conversation's armed session binding at <stateDir>/armed/<sha256_hex(conversationId)>.lock.
 type ArmedLock struct {
 	stateDir       string
 	conversationID string
 	lockPath       string
-	procMu         *sync.Mutex
 	file           *os.File
 }
 
 // AcquireArmedLock creates/validates <stateDir>/armed and acquires the exclusive per-conversation
 // lock file <stateDir>/armed/<sha256_hex(conversationId)>.lock.
 func AcquireArmedLock(stateDir, conversationID string) (*ArmedLock, error) {
-	return acquireArmedLock(stateDir, conversationID, true)
+	return AcquireArmedLockContext(context.Background(), stateDir, conversationID)
+}
+
+func AcquireArmedLockContext(ctx context.Context, stateDir, conversationID string) (*ArmedLock, error) {
+	return acquireArmedLock(ctx, stateDir, conversationID, true)
 }
 
 // AcquireArmedLockIfExists acquires the exclusive per-conversation lock file only if
 // <stateDir>/armed already exists (returning ErrNotFound without creating directories if absent).
 func AcquireArmedLockIfExists(stateDir, conversationID string) (*ArmedLock, error) {
-	return acquireArmedLock(stateDir, conversationID, false)
+	return acquireArmedLock(context.Background(), stateDir, conversationID, false)
 }
 
-func acquireArmedLock(stateDir, conversationID string, createDir bool) (*ArmedLock, error) {
+func acquireArmedLock(ctx context.Context, stateDir, conversationID string, createDir bool) (*ArmedLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	trimmedDir := strings.TrimSpace(stateDir)
 	if trimmedDir == "" || !filepath.IsAbs(trimmedDir) || hasDotDotSegment(trimmedDir) {
 		return nil, fmt.Errorf("%w: state dir must be a clean absolute path (%q)", ErrInvalidPath, stateDir)
@@ -157,23 +147,16 @@ func acquireArmedLock(stateDir, conversationID string, createDir bool) (*ArmedLo
 	}
 
 	lockPath := filepath.Join(armedDir, armedLockFilename(conversationID))
-	muKey := lockPath
-	if normLock, err := NormalizeWorkspacePath(lockPath); err == nil {
-		muKey = normLock
-	}
-	procMu := getArmedProcMutex(muKey)
-	procMu.Lock()
-
-	f, err := openAndLockArmedFile(lockPath)
+	// Both flock and LockFileEx exclude independent opens in this process too.
+	// A blocking process mutex here would bypass ctx cancellation.
+	f, err := pollFileLock(ctx, func() (*os.File, error) { return openAndLockArmedFile(lockPath) })
 	if err != nil {
-		procMu.Unlock()
 		return nil, err
 	}
 	return &ArmedLock{
 		stateDir:       cleanState,
 		conversationID: conversationID,
 		lockPath:       lockPath,
-		procMu:         procMu,
 		file:           f,
 	}, nil
 }
@@ -184,14 +167,9 @@ func (l *ArmedLock) Release() error {
 		return nil
 	}
 	f := l.file
-	procMu := l.procMu
 	l.file = nil
-	l.procMu = nil
 	unlockErr := unlockWorkspaceFile(f)
 	closeErr := f.Close()
-	if procMu != nil {
-		procMu.Unlock()
-	}
 	if unlockErr != nil {
 		return unlockErr
 	}
@@ -216,6 +194,25 @@ func (l *ArmedLock) RemoveIfMatch(goalID string, runGen int64, runToken string) 
 		return false, errors.New("armed lock is not held")
 	}
 	return removeArmedSessionIfMatchUnlocked(l.stateDir, l.conversationID, goalID, runGen, runToken)
+}
+
+// RemoveIfMatches never re-enters the conversation lock. The capability token
+// is read only from the matching private file and never used as a binding ID.
+func (l *ArmedLock) RemoveIfMatches(goalID string, runGen int64, bindingID string) (bool, error) {
+	if l == nil || l.file == nil {
+		return false, errors.New("armed lock is not held")
+	}
+	sess, err := LoadArmedSession(l.stateDir, l.conversationID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if bindingID == "" || sess.BindingID != bindingID || sess.GoalID != goalID || sess.RunGen != runGen {
+		return false, nil
+	}
+	return l.RemoveIfMatch(goalID, runGen, sess.RunToken)
 }
 
 // ArmedSessionPath computes the private armed registry file path for conversationID.
@@ -314,8 +311,34 @@ func saveArmedSessionUnlocked(stateDir string, sess ArmedSession) (string, error
 	if sess.Mode != ModeInSession {
 		return "", fmt.Errorf("unsupported armed session mode %q", sess.Mode)
 	}
+	if (sess.BindingID == "") != (sess.ArmedAtUnixNS == 0) {
+		return "", ErrModeMismatch
+	}
+	if sess.BindingID == "" {
+		// v0.2 callers supply the private run token but not the new binding
+		// fields. Recover those fields from the same authenticated generation.
+		st, openErr := OpenExistingForGoal(sess.DBPath, sess.GoalID)
+		if openErr == nil {
+			g, err := st.GetGoal(sess.GoalID)
+			if err != nil {
+				st.Close()
+				return "", err
+			}
+			sess.BindingID, sess.ArmedAtUnixNS = g.ArmedBindingID, g.ArmedAtUnixNS
+			err = st.ValidateArmedBinding(g, &sess)
+			st.Close()
+			if err != nil || g.Status != StatusActive {
+				return "", ErrModeMismatch
+			}
+		} else if errors.Is(openErr, ErrNotFound) || errors.Is(openErr, os.ErrNotExist) {
+			// Preserve the standalone registry API for an as-yet absent ledger.
+			sess.BindingID, sess.ArmedAtUnixNS = newUUIDv4(), time.Now().UnixNano()
+		} else {
+			return "", openErr
+		}
+	}
 	if sess.ArmedAt == "" {
-		sess.ArmedAt = nowUTC()
+		sess.ArmedAt = time.Unix(0, sess.ArmedAtUnixNS).UTC().Format(time.RFC3339Nano)
 	}
 
 	cleanState := filepath.Clean(trimmedDir)
@@ -677,7 +700,10 @@ func isArmedGoalConfirmedStale(sess *ArmedSession) bool {
 	if err != nil {
 		return errors.Is(err, ErrNotFound)
 	}
-	if g.Status != StatusActive || g.RunGen != sess.RunGen || g.CurrentWave != sess.Wave {
+	if g.Status == StatusStarting {
+		return false
+	}
+	if g.Status != StatusActive || g.RunGen != sess.RunGen || g.CurrentWave != sess.Wave || (sess.BindingID != "" && g.ArmedBindingID != sess.BindingID) {
 		return true
 	}
 	w, err := st.GetWave(sess.GoalID, sess.Wave)

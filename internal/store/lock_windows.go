@@ -96,13 +96,16 @@ func openAndLockArmedFile(lockPath string) (*os.File, error) {
 	ol := &windows.Overlapped{Offset: windowsLockOffset}
 	if err := windows.LockFileEx(
 		windows.Handle(f.Fd()),
-		windows.LOCKFILE_EXCLUSIVE_LOCK,
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
 		0,
 		1,
 		0,
 		ol,
 	); err != nil {
 		_ = f.Close()
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, ErrWorkspaceLocked
+		}
 		return nil, fmt.Errorf("LockFileEx armed lock %s: %w", lockPath, err)
 	}
 	return f, nil
